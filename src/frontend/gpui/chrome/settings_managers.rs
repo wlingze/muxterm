@@ -152,9 +152,10 @@ pub(super) fn shortcuts(
     cx: &mut gpui::Context<GpuiApp>,
 ) -> AnyElement {
     /// 键位列固定宽度：不同行绑定数量不同，列也不能左右跳。
-    const KEYS_COLUMN: f32 = 168.0;
+    /// 宽到能容下 Linux/Windows 上四枚 “Alt + …” 键帽。
+    const KEYS_COLUMN: f32 = 208.0;
     /// 行尾操作区固定宽度：悬停时出现 Restore / Disable 也不挤动键位。
-    const ACTIONS_COLUMN: f32 = 104.0;
+    const ACTIONS_COLUMN: f32 = 120.0;
     let map = shortcut_editor::ShortcutMap::from_values(app.settings_draft.values());
     let overrides = app
         .settings_value("/shortcuts/overrides")
