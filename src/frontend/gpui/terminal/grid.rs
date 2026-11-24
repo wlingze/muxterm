@@ -124,7 +124,7 @@ pub struct Grid {
     scrollback_limit: usize,
     cursor_row: usize,
     cursor_col: usize,
-    saved_cursor: Option<(usize, usize, Pen)>,
+    saved_cursor: Option<SavedCursor>,
     pen: Pen,
     /// 延迟换行：写满最后一列后光标仍停在该列，下一个字符才换行。
     wrap_pending: bool,
@@ -146,10 +146,46 @@ pub struct Grid {
     link: u16,
 }
 
+#[derive(Clone, Copy)]
+struct SavedCursor {
+    row: usize,
+    col: usize,
+    pen: Pen,
+}
+
+impl SavedCursor {
+    fn clamp_to(&mut self, cols: usize, rows: usize) {
+        self.row = self.row.min(rows - 1);
+        self.col = self.col.min(cols - 1);
+    }
+}
+
+/// 在备用屏工作时暂存的主屏；两个屏幕始终使用同一个行列数。
 struct AltScreen {
     cells: Vec<Cell>,
-    cursor: (usize, usize),
-    pen: Pen,
+    cursor: SavedCursor,
+    saved_cursor: Option<SavedCursor>,
+}
+
+fn resize_cells(cells: &mut Vec<Cell>, old_cols: usize, cols: usize, rows: usize) {
+    if cols == old_cols {
+        cells.resize(cols * rows, Cell::default());
+        return;
+    }
+    let mut resized = vec![Cell::default(); cols * rows];
+    let keep = old_cols.min(cols);
+    for (old, new) in cells
+        .chunks_exact(old_cols)
+        .zip(resized.chunks_exact_mut(cols))
+    {
+        new[..keep].copy_from_slice(&old[..keep]);
+        // 缩窄恰好裁去双宽字的占位格时，不把半个字重新画到下一格。
+        if old.get(cols).is_some_and(|cell| cell.ch == FILLER) && char_width(new[keep - 1].ch) == 2
+        {
+            new[keep - 1].ch = char::REPLACEMENT_CHARACTER;
+        }
+    }
+    *cells = resized;
 }
 
 impl Grid {
@@ -266,15 +302,17 @@ impl Grid {
         if cols == self.cols && rows == self.rows {
             return;
         }
-        let mut cells = vec![Cell::default(); cols * rows];
-        let copy_rows = rows.min(self.rows);
-        let copy_cols = cols.min(self.cols);
-        for row in 0..copy_rows {
-            let src = row * self.cols;
-            let dst = row * cols;
-            cells[dst..dst + copy_cols].copy_from_slice(&self.cells[src..src + copy_cols]);
+        resize_cells(&mut self.cells, self.cols, cols, rows);
+        if let Some(cursor) = &mut self.saved_cursor {
+            cursor.clamp_to(cols, rows);
         }
-        self.cells = cells;
+        if let Some(main) = &mut self.alt_screen {
+            resize_cells(&mut main.cells, self.cols, cols, rows);
+            main.cursor.clamp_to(cols, rows);
+            if let Some(cursor) = &mut main.saved_cursor {
+                cursor.clamp_to(cols, rows);
+            }
+        }
         self.cols = cols;
         self.rows = rows;
         self.scroll_top = 0;
@@ -292,6 +330,12 @@ impl Grid {
             // SwiftTerm 的 grapheme 缓存测试不在移植范围（见 README §6）。
             return;
         }
+        // 只剩一列时，下一行也容不下双宽字。用单格替代符，不跨行写占位格。
+        let (ch, width) = if width > self.cols {
+            (char::REPLACEMENT_CHARACTER, 1)
+        } else {
+            (ch, width)
+        };
         if self.wrap_pending {
             self.cursor_col = 0;
             self.line_feed();
@@ -365,12 +409,9 @@ impl Grid {
     fn scroll_region_up(&mut self, top: usize, bottom: usize, count: usize, keep_history: bool) {
         let count = count.min(bottom - top + 1);
         for _ in 0..count {
-            let start = top * self.cols;
-            let end = (top + 1) * self.cols;
-            let row: Vec<Cell> = self.cells[start..end].to_vec();
             // 只有整屏滚动才进历史；分区滚动与应用内的 IL/DL 不是历史。
             if keep_history && top == 0 && bottom + 1 == self.rows {
-                self.push_scrollback(row);
+                self.push_scrollback(self.row(top).to_vec());
             }
             self.cells.copy_within(
                 (top + 1) * self.cols..(bottom + 1) * self.cols,
@@ -395,18 +436,20 @@ impl Grid {
 
     /// 回填一批比现有 scrollback 更老的历史行（Core 的 `PaneHistory`）。
     ///
-    /// 顺序按传入顺序（最老在前）；超出上限时丢最老的行，返回丢掉的条数，
-    /// 调用方据此修正视口偏移。
-    pub(crate) fn prepend_history(&mut self, rows: Vec<Vec<Cell>>) -> usize {
-        if self.scrollback_limit == 0 || rows.is_empty() {
-            return rows.len();
+    /// 最老的行在前。只为仍有空间的行分配格子，返回实际保留的行数；
+    /// 已有行距 live 屏幕的偏移不变。
+    pub(crate) fn prepend_history(
+        &mut self,
+        rows: impl DoubleEndedIterator<Item = Vec<Cell>>,
+    ) -> usize {
+        let before = self.scrollback.len();
+        for row in rows
+            .rev()
+            .take(self.scrollback_limit.saturating_sub(before))
+        {
+            self.scrollback.push_front(row);
         }
-        let mut all = rows;
-        all.extend(self.scrollback.drain(..));
-        let dropped = all.len().saturating_sub(self.scrollback_limit);
-        all.drain(..dropped);
-        self.scrollback = all.into();
-        dropped
+        self.scrollback.len() - before
     }
 
     /// 追加一行历史（实时滚出屏幕的行）。只由 VT 路径调用。
@@ -522,24 +565,14 @@ impl Grid {
 
     /// IL：光标行起向下腾出 `count` 行，新行用当前画笔。
     pub(crate) fn insert_lines(&mut self, count: usize) {
-        let count = count.min(self.scroll_bottom - self.cursor_row + 1);
-        let top = self.cursor_row;
-        let bottom = self.scroll_bottom;
-        self.scroll_region_down(top, bottom, count);
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_down(self.cursor_row, self.scroll_bottom, count);
+        }
     }
 
     pub(crate) fn delete_lines(&mut self, count: usize) {
-        let count = count.min(self.scroll_bottom - self.cursor_row + 1);
-        let top = self.cursor_row;
-        let bottom = self.scroll_bottom;
-        for _ in 0..count {
-            self.cells.copy_within(
-                (top + 1) * self.cols..(bottom + 1) * self.cols,
-                top * self.cols,
-            );
-            for col in 0..self.cols {
-                self.cells[bottom * self.cols + col] = self.pen.cell(' ');
-            }
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_up(self.cursor_row, self.scroll_bottom, count, false);
         }
     }
 
@@ -567,14 +600,22 @@ impl Grid {
         self.clear_range(start, start + count);
     }
 
+    fn cursor_state(&self) -> SavedCursor {
+        SavedCursor {
+            row: self.cursor_row,
+            col: self.cursor_col,
+            pen: self.pen,
+        }
+    }
+
     pub(crate) fn save_cursor(&mut self) {
-        self.saved_cursor = Some((self.cursor_row, self.cursor_col, self.pen));
+        self.saved_cursor = Some(self.cursor_state());
     }
 
     pub(crate) fn restore_cursor(&mut self) {
-        if let Some((row, col, pen)) = self.saved_cursor {
-            self.pen = pen;
-            self.set_cursor(row, col);
+        if let Some(cursor) = self.saved_cursor {
+            self.pen = cursor.pen;
+            self.set_cursor(cursor.row, cursor.col);
         }
     }
 
@@ -609,8 +650,8 @@ impl Grid {
             }
             let saved = AltScreen {
                 cells: self.cells.clone(),
-                cursor: (self.cursor_row, self.cursor_col),
-                pen: self.pen,
+                cursor: self.cursor_state(),
+                saved_cursor: self.saved_cursor.take(),
             };
             self.alt_screen = Some(saved);
             for cell in &mut self.cells {
@@ -621,12 +662,9 @@ impl Grid {
             }
         } else if let Some(saved) = self.alt_screen.take() {
             self.cells = saved.cells;
-            self.cursor_row = saved.cursor.0.min(self.rows - 1);
-            self.cursor_col = saved.cursor.1.min(self.cols - 1);
-            self.pen = saved.pen;
-            if mode == 1049 {
-                self.restore_cursor();
-            }
+            self.set_cursor(saved.cursor.row, saved.cursor.col);
+            self.pen = saved.cursor.pen;
+            self.saved_cursor = saved.saved_cursor;
         }
     }
 
@@ -965,6 +1003,62 @@ mod tests {
         assert_eq!(grid.cell(0, 1).unwrap().ch, 'b');
         assert_eq!(grid.cols(), 6);
         assert_eq!(grid.rows(), 3);
+    }
+
+    #[test]
+    fn wide_glyph_on_a_one_column_grid_does_not_write_into_the_next_row() {
+        let mut grid = grid(6, 3);
+        grid.resize(1, 2);
+        grid.print('中');
+        assert_eq!(grid.row(0)[0].ch, '\u{fffd}');
+        assert_eq!(grid.row(1)[0].ch, ' ');
+        grid.print('文');
+        assert_eq!(grid.row(1)[0].ch, '\u{fffd}');
+        assert_eq!(grid.scrollback_len(), 0);
+    }
+
+    #[test]
+    fn narrowing_either_screen_does_not_leave_half_a_wide_glyph() {
+        let mut grid = grid(3, 1);
+        grid.print('a');
+        grid.print('中');
+        grid.set_private_mode(47, true);
+        grid.set_cursor(0, 0);
+        grid.print('b');
+        grid.print('文');
+        grid.resize(2, 1);
+        assert_eq!(grid.screen_lines(), ["b�"]);
+        grid.set_private_mode(47, false);
+        assert_eq!(grid.screen_lines(), ["a�"]);
+    }
+
+    #[test]
+    fn line_edits_only_operate_between_the_cursor_and_the_bottom_margin() {
+        for (insert, edit) in [
+            (true, Grid::insert_lines as fn(&mut Grid, usize)),
+            (false, Grid::delete_lines),
+        ] {
+            let mut grid = grid(2, 5);
+            for (row, ch) in "ABCDE".chars().enumerate() {
+                grid.set_cursor(row, 0);
+                grid.print(ch);
+            }
+            grid.set_scroll_region(1, 3);
+            for row in [4, 0] {
+                grid.set_cursor(row, 0);
+                edit(&mut grid, 2);
+                assert_eq!(grid.screen_lines(), ["A", "B", "C", "D", "E"]);
+            }
+            grid.set_cursor(2, 0);
+            edit(&mut grid, 1);
+            let expected = if insert {
+                ["A", "B", "", "C", "E"]
+            } else {
+                ["A", "B", "D", "", "E"]
+            };
+            assert_eq!(grid.screen_lines(), expected);
+            assert_eq!(grid.scrollback_len(), 0);
+        }
     }
 
     #[test]
