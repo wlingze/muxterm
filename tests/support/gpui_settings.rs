@@ -41,6 +41,46 @@ fn projects_fill_the_settings_page_not_the_control_column(cx: &mut TestAppContex
     assert!(cx.debug_bounds("settings-project-delete-0").is_some());
 }
 
+/// 设置页盖在终端上时，滚轮归设置页：不能把下面的终端历史一起滚了。
+#[gpui::test]
+fn wheel_inside_the_settings_page_does_not_scroll_the_pane(cx: &mut TestAppContext) {
+    let (view, cx) = mount(two_tab_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.feed_pane_for_tests(
+                "local@@dev@tmux@dev",
+                10,
+                40,
+                10,
+                "line\n".repeat(30).as_bytes(),
+                cx,
+            );
+            app.open_settings(&settings_manifest(), &project_values(), cx);
+        })
+    });
+    cx.run_until_parked();
+    let page = cx.debug_bounds("settings-page").expect("设置页要渲染");
+    let pane = cx.debug_bounds("pane-text-10").expect("活动 pane 要渲染");
+    assert!(
+        pane.contains(&page.center()),
+        "设置页中心必须压在 pane 上，否则测不到穿透"
+    );
+    cx.simulate_mouse_move(page.center(), None, gpui::Modifiers::none());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: page.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(40.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let offset = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.history_offset_for_tests("local@@dev@tmux@dev", 10)
+        })
+    });
+    assert_eq!(offset, 0, "滚轮在设置页里，不能滚到终端历史");
+}
+
 /// 对照 `testProjectsPageEditsAndPersistsProjectFromGUI` / `testProjectEditorPreservesSSHHostWhenEditing`。
 #[gpui::test]
 fn editing_a_settings_project_preserves_metadata_and_never_opens_a_workspace(

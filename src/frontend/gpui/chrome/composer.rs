@@ -84,6 +84,7 @@ impl GpuiApp {
         Some(
             div()
                 .id("composer-overlay")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

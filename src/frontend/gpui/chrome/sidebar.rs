@@ -234,6 +234,7 @@ impl GpuiApp {
         div()
             .id("sidebar-drag-overlay")
             .debug_selector(|| "sidebar-drag-overlay".to_string())
+            .occlude()
             .absolute()
             .left_0()
             .top_0()

@@ -103,6 +103,7 @@ impl GpuiApp {
         Some(
             div()
                 .id("pane-menu-layer")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

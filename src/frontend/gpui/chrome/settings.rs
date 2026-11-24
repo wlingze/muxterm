@@ -39,6 +39,7 @@ impl GpuiApp {
             div()
                 .id("settings-overlay")
                 .debug_selector(|| "settings-overlay".into())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .size_full()

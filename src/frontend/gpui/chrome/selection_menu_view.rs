@@ -62,6 +62,7 @@ impl GpuiApp {
         Some(
             div()
                 .id("selection-menu-layer")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

@@ -141,6 +141,7 @@ impl GpuiApp {
         Some(
             div()
                 .id("target-editor-overlay")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()
