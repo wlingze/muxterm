@@ -344,19 +344,29 @@ impl ConfigDocument {
     }
 
     pub fn manifest_json() -> Value {
+        // 主题下拉的选项由 Core 发现（内置 + `~/.config/muxterm/themes/*.toml`），
+        // 前端只消费 manifest，不自己扫目录。
+        let theme_options = crate::config::theme::Theme::available_names();
+        let concrete_themes: Vec<String> = theme_options
+            .iter()
+            .filter(|name| name.as_str() != "system")
+            .cloned()
+            .collect();
         serde_json::json!({
             "manifest_version": 1,
             "schema_id": "muxterm.config.v1",
             "groups": [
                 {"id":"appearance","title_key":"settings.appearance","fields":[
+                    {"path":"/theme/name","control":"theme_picker","options":theme_options,"apply":"immediate","title_key":"settings.theme"},
+                    {"path":"/theme/light","control":"theme_picker","options":concrete_themes,"apply":"immediate","title_key":"settings.theme.light"},
+                    {"path":"/theme/dark","control":"theme_picker","options":concrete_themes,"apply":"immediate","title_key":"settings.theme.dark"}
+                ]},
+                {"id":"font","title_key":"settings.font","fields":[
                     {"path":"/font/family","control":"font_picker","apply":"immediate","title_key":"settings.font.family"},
                     {"path":"/font/size","control":"number","apply":"immediate","title_key":"settings.font.size"},
                     {"path":"/font/line_spacing","control":"number","apply":"immediate","title_key":"settings.font.line_spacing"},
                     {"path":"/font/column_spacing","control":"number","apply":"immediate","title_key":"settings.font.column_spacing"},
-                    {"path":"/font/fallback","control":"font_fallback","apply":"immediate","title_key":"settings.font.fallback"},
-                    {"path":"/theme/name","control":"theme_picker","options":["system","black","white"],"apply":"immediate","title_key":"settings.theme"},
-                    {"path":"/theme/light","control":"theme_picker","options":["white","black"],"apply":"immediate","title_key":"settings.theme.light"},
-                    {"path":"/theme/dark","control":"theme_picker","options":["black","white"],"apply":"immediate","title_key":"settings.theme.dark"}
+                    {"path":"/font/fallback","control":"font_fallback","apply":"immediate","title_key":"settings.font.fallback"}
                 ]},
                 {"id":"runtime","title_key":"settings.runtime","fields":[
                     {"path":"/tmux/auto_mouse","control":"switch","apply":"next_workspace","title_key":"settings.tmux.auto_mouse"},
