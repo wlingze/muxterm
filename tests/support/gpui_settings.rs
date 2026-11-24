@@ -208,9 +208,17 @@ fn selects_open_a_list_and_only_pick_changes_the_draft(cx: &mut TestAppContext) 
         gpui::Modifiers::none(),
     );
     cx.run_until_parked();
+    let menu = cx
+        .debug_bounds("settings-menu")
+        .expect("点击下拉必须弹出列表");
+    // 面板必须真的挂在触发点下方，而不是画到窗口角上。
     assert!(
-        cx.debug_bounds("settings-menu").is_some(),
-        "点击下拉必须弹出列表"
+        menu.origin.y >= trigger.origin.y,
+        "下拉面板要落在触发控件下方：menu={menu:?} trigger={trigger:?}"
+    );
+    assert!(
+        menu.size.width > px(100.0) && menu.size.height > px(20.0),
+        "下拉面板尺寸不能塌成 0：{menu:?}"
     );
     assert_eq!(
         cx.update(|_, cx| {
