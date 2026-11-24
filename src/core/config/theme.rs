@@ -116,6 +116,40 @@ impl Theme {
             _ => "dark",
         }
     }
+
+    /// 设置页可选的主题名：`system` + 内置 + 用户主题目录里的 `*.toml`。
+    ///
+    /// Core 持有主题发现（前端不自己扫目录）。返回值有固定顺序：
+    /// `system`、内置四个，其余按名字排序；去重且忽略大小写。
+    pub fn available_names() -> Vec<String> {
+        let mut names: Vec<String> = vec!["system".into()];
+        for name in ["white", "black", "light", "dark"] {
+            names.push(name.to_string());
+        }
+        if let Some(dir) = super::dirs_themes() {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                let mut user: Vec<String> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        (path.extension().and_then(|ext| ext.to_str()) == Some("toml"))
+                            .then(|| path.file_stem()?.to_str().map(str::to_string))
+                            .flatten()
+                    })
+                    .collect();
+                user.sort();
+                for name in user {
+                    if !names
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(&name))
+                    {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names
+    }
 }
 
 fn default_theme_version() -> u32 {
