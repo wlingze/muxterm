@@ -62,8 +62,7 @@ impl Surface {
         }
         let cols = self.grid.cols();
         let text = String::from_utf8_lossy(data);
-        let mut rows = Vec::new();
-        for line in text.split('\n') {
+        let rows = text.split('\n').map(|line| {
             // `capture-pane` 的行不带 `\r`，历史也可能从 CRLF 文本来。
             let line = line.strip_suffix('\r').unwrap_or(line);
             let mut row = vec![
@@ -95,17 +94,9 @@ impl Surface {
                 }
                 col += width;
             }
-            rows.push(row);
-        }
-        let added = rows.len();
-        let dropped = self.grid.prepend_history(rows);
-        if dropped > 0 {
-            // 上限裁掉了最老的行：视口跟着往上补，内容不动。
-            self.scroll_offset = self
-                .scroll_offset
-                .saturating_add(u32::try_from(dropped).unwrap_or(u32::MAX));
-        }
-        added
+            row
+        });
+        self.grid.prepend_history(rows)
     }
 
     /// 回到 live 屏幕底部。
@@ -195,9 +186,8 @@ impl Surface {
 
     /// 权威 baseline：只有新 Surface 或明确的 full frame 才允许重置后整体 feed。
     pub fn feed_full(&mut self, bytes: &[u8]) {
-        let cols = self.grid.cols();
-        let rows = self.grid.rows();
-        self.grid = Grid::new(cols, rows);
+        // 新基线不继承上一帧的半条转义序列，也没有旧 scrollback 可供定位。
+        *self = Self::new(self.grid.cols(), self.grid.rows());
         self.feed(bytes);
     }
 }
@@ -580,6 +570,88 @@ mod tests {
             "行内 URL 的列范围"
         );
         assert_eq!(surface.url_at(5, 0), None, "空行/越界不能恐慌");
+    }
+
+    /// 现场：主屏 96×11（1056 格），备用屏长高一行后，绘制主屏需要 1152 格。
+    #[test]
+    fn growing_an_alternate_screen_keeps_every_restored_row_drawable() {
+        for mode in [47, 1047, 1049] {
+            let mut surface = surface(96, 11);
+            surface.feed(b"main\x1b[11;94H\x1b[1mabc");
+            let cursor = surface.grid().cursor();
+            surface.feed(format!("\x1b[?{mode}h\x1b[Halternate").as_bytes());
+            surface.resize(96, 12);
+            assert_eq!(line(surface.visible_row(0)), "alternate");
+            surface.feed(format!("\x1b[?{mode}l").as_bytes());
+            for row in 0..12 {
+                assert_eq!(
+                    surface.visible_row(row).unwrap().len(),
+                    96,
+                    "mode {mode}, row {row}"
+                );
+            }
+            assert_eq!(line(surface.visible_row(0)), "main");
+            let saved = surface.grid().cell(10, 95).unwrap();
+            assert_eq!(saved.ch, 'c');
+            assert!(saved.attrs.bold);
+            assert_eq!(surface.grid().cursor(), cursor);
+            assert_eq!(line(surface.visible_row(11)), "");
+            surface.feed(b"\x1b[12;96HZ");
+            assert_eq!(surface.grid().cell(11, 95).unwrap().ch, 'Z');
+        }
+    }
+
+    #[test]
+    fn shrinking_and_regrowing_alternate_screens_restrides_both_buffers() {
+        let mut surface = surface(6, 3);
+        surface.feed(b"abcdef\r\nghijkl\r\nmnopqr");
+        surface.feed(b"\x1b[?1049hABCDEF\r\nGHIJKL\r\nMNOPQR");
+        surface.resize(3, 2);
+        surface.resize(5, 4);
+        assert_eq!(line(surface.visible_row(1)), "GHI");
+        surface.feed(b"\x1b[?1049l");
+        let rows: Vec<_> = (0..4).map(|r| line(surface.visible_row(r))).collect();
+        assert_eq!(rows, ["abc", "ghi", "", ""]);
+        assert_eq!(surface.grid().cursor(), (1, 2));
+        surface.resize(2, 1);
+        surface.feed(b"\x1b[2J\x1b[Hok");
+        assert_eq!(line(surface.visible_row(0)), "ok");
+    }
+
+    #[test]
+    fn restoring_the_main_screen_does_not_use_the_alternate_screens_saved_cursor() {
+        let mut surface = surface(8, 4);
+        surface.feed(b"\x1b[4;8H\x1b[?1049h\x1b[2;2H\x1b7");
+        surface.resize(5, 3);
+        surface.feed(b"\x1b[?1049l");
+        assert_eq!(surface.grid().cursor(), (2, 4));
+        surface.feed(b"\x1b[H\x1b8");
+        assert_eq!(surface.grid().cursor(), (2, 4));
+    }
+
+    #[test]
+    fn full_frame_replaces_the_viewport_as_well_as_its_old_history() {
+        let mut surface = surface(8, 2);
+        surface.feed_history(b"old1\nold2");
+        surface.scroll_by(2);
+        surface.feed(b"\x1b]0;unfinished title");
+        surface.feed_full(b"new");
+        assert_eq!(surface.scroll_offset(), 0);
+        assert_eq!(line(surface.visible_row(0)), "new");
+    }
+
+    #[test]
+    fn capped_history_backfill_preserves_the_live_or_scrolled_anchor() {
+        let mut surface = surface(4, 1);
+        surface.grid = surface.grid.with_scrollback_limit(2);
+        surface.feed(b"live");
+        assert_eq!(surface.feed_history(b"a\nb\nc"), 2, "只计实际保留的行");
+        assert_eq!(surface.scroll_offset(), 0);
+        assert_eq!(line(surface.visible_row(0)), "live");
+        surface.scroll_by(2);
+        assert_eq!(surface.feed_history(b"x\ny\nz"), 0);
+        assert_eq!(surface.scroll_offset(), 2);
+        assert_eq!(line(surface.visible_row(0)), "b");
     }
 
     #[test]

@@ -94,19 +94,16 @@ impl Selection {
                 continue;
             };
             let from = if row == start.row { start.col } else { 0 };
-            let to = if row == end.row {
-                end.col.min(cells.len().saturating_sub(1))
+            let limit = if row == end.row {
+                end.col.saturating_add(1).min(cells.len())
             } else {
-                cells.len().saturating_sub(1)
+                cells.len()
             };
-            let mut text = String::new();
-            if from <= to {
-                for ch in &cells[from..=to.min(cells.len().saturating_sub(1))] {
-                    if *ch != '\0' {
-                        text.push(*ch);
-                    }
-                }
-            }
+            // 左闭右开：空行，以及 resize 前在更宽行里起选，都是合法的空切片。
+            let text: String = cells[from.min(limit)..limit]
+                .iter()
+                .filter(|&&ch| ch != '\0')
+                .collect();
             rows.push(text.trim_end().to_string());
         }
         rows.join("\n")
@@ -189,6 +186,13 @@ mod tests {
         let grid = grid(&["hello   ", "world  ", "tail"], 10);
         let selection = Selection::new(CellPos::new(0, 0), CellPos::new(2, 3), Kind::Simple);
         assert_eq!(text_of(&selection, &grid), "hello\nworld\ntail");
+    }
+
+    #[test]
+    fn copying_across_empty_or_shortened_rows_preserves_line_breaks() {
+        let rows = [vec!['a'], vec![], vec!['z']];
+        let selection = Selection::new(CellPos::new(0, 3), CellPos::new(2, 50), Kind::Simple);
+        assert_eq!(text_of(&selection, &rows), "\n\nz");
     }
 
     /// 宽字符的第二个格子（`\0`）不能进剪贴板。
