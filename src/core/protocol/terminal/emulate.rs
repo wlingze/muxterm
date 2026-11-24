@@ -1132,13 +1132,7 @@ impl TerminalState {
                     .min(soft_len.saturating_sub(1))
                     .max(top);
                 if top < rows && bottom < rows && top < soft_len && bottom < soft_len {
-                    self.grid.remove(top);
-                    self.grid_soft_wrapped.remove(top);
-                    self.grid_line_ids.remove(top);
-                    self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-                    self.grid_soft_wrapped.insert(bottom, false);
-                    let id = self.alloc_line_id();
-                    self.grid_line_ids.insert(bottom, id);
+                    self.scroll_region_lines(top, bottom, 1, false);
                 }
             }
         }
@@ -1469,56 +1463,36 @@ impl TerminalState {
     }
 
     fn scroll_up_n(&mut self, n: usize) {
-        let span = self.scroll_bottom.saturating_sub(self.scroll_top) + 1;
-        let n = n.min(span);
-        for _ in 0..n {
-            let rows = self.grid.len();
-            let soft_len = self.grid_soft_wrapped.len();
-            let top = self
-                .scroll_top
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1));
-            let bottom = self
-                .scroll_bottom
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1))
-                .max(top);
-            if top < rows && bottom < rows && top < soft_len && bottom < soft_len {
-                self.grid.remove(top);
-                self.grid_soft_wrapped.remove(top);
-                self.grid_line_ids.remove(top);
-                self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-                self.grid_soft_wrapped.insert(bottom, false);
-                let id = self.alloc_line_id();
-                self.grid_line_ids.insert(bottom, id);
-            }
-        }
+        self.scroll_region_lines(self.scroll_top, self.scroll_bottom, n, false);
     }
 
     fn scroll_down_n(&mut self, n: usize) {
-        let span = self.scroll_bottom.saturating_sub(self.scroll_top) + 1;
-        let n = n.min(span);
-        for _ in 0..n {
-            let rows = self.grid.len();
-            let soft_len = self.grid_soft_wrapped.len();
-            let top = self
-                .scroll_top
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1));
-            let bottom = self
-                .scroll_bottom
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1))
-                .max(top);
-            if top < rows && bottom < rows && top < soft_len && bottom < soft_len {
-                self.grid.remove(bottom);
-                self.grid_soft_wrapped.remove(bottom);
-                self.grid_line_ids.remove(bottom);
-                self.grid.insert(top, vec![Cell::blank(); self.cols()]);
-                self.grid_soft_wrapped.insert(top, false);
-                let id = self.alloc_line_id();
-                self.grid_line_ids.insert(top, id);
-            }
+        self.scroll_region_lines(self.scroll_top, self.scroll_bottom, n, true);
+    }
+
+    /// 在原有行上轮转格子和元数据，再清空腾出的行。即使只剩一行，
+    /// 网格也不会暂时变空，列宽不会在补行时被读成零。
+    fn scroll_region_lines(&mut self, top: usize, bottom: usize, n: usize, down: bool) {
+        if top > bottom || bottom >= self.rows() {
+            return;
+        }
+        let count = n.min(bottom - top + 1);
+        let region = top..=bottom;
+        let blank = if down {
+            self.grid[region.clone()].rotate_right(count);
+            self.grid_soft_wrapped[region.clone()].rotate_right(count);
+            self.grid_line_ids[region].rotate_right(count);
+            top..top + count
+        } else {
+            self.grid[region.clone()].rotate_left(count);
+            self.grid_soft_wrapped[region.clone()].rotate_left(count);
+            self.grid_line_ids[region].rotate_left(count);
+            bottom + 1 - count..bottom + 1
+        };
+        for row in blank {
+            self.grid[row].fill(Cell::blank());
+            self.grid_soft_wrapped[row] = false;
+            self.grid_line_ids[row] = self.alloc_line_id();
         }
     }
 
@@ -1627,52 +1601,14 @@ impl TerminalState {
     }
 
     fn insert_blank_lines(&mut self, n: usize) {
-        let n = n.min(self.rows());
-        for _ in 0..n {
-            let rows = self.grid.len();
-            let soft_len = self.grid_soft_wrapped.len();
-            let top = self.scroll_top.min(rows).min(soft_len);
-            let bottom = self
-                .scroll_bottom
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1));
-            if soft_len > bottom && bottom < rows {
-                self.grid.remove(bottom);
-                self.grid_soft_wrapped.remove(bottom);
-                self.grid_line_ids.remove(bottom);
-            }
-            if top <= rows && top <= soft_len {
-                self.grid.insert(top, vec![Cell::blank(); self.cols()]);
-                self.grid_soft_wrapped.insert(top, false);
-                let id = self.alloc_line_id();
-                self.grid_line_ids.insert(top, id);
-            }
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_lines(self.cursor_row, self.scroll_bottom, n, true);
         }
     }
 
     fn delete_lines(&mut self, n: usize) {
-        let n = n.min(self.rows());
-        for _ in 0..n {
-            let rows = self.grid.len();
-            let soft_len = self.grid_soft_wrapped.len();
-            let top = self
-                .scroll_top
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1));
-            let bottom = self
-                .scroll_bottom
-                .min(rows.saturating_sub(1))
-                .min(soft_len.saturating_sub(1))
-                .max(top);
-            if top < rows && bottom < rows && top < soft_len && bottom < soft_len {
-                self.grid.remove(top);
-                self.grid_soft_wrapped.remove(top);
-                self.grid_line_ids.remove(top);
-                self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-                self.grid_soft_wrapped.insert(bottom, false);
-                let id = self.alloc_line_id();
-                self.grid_line_ids.insert(bottom, id);
-            }
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_lines(self.cursor_row, self.scroll_bottom, n, false);
         }
     }
 }
@@ -4154,6 +4090,36 @@ mod resize_tests {
         t.feed(b"\x1b[2;58r");
         t.feed(b"\x1b[58;1H\n");
         assert_eq!(t.rows(), t.soft_wrap_row_count());
+    }
+
+    #[test]
+    fn one_row_after_resize_keeps_width_through_scroll_and_line_edits() {
+        for op in ["\n", "\x1b[S", "\x1b[T", "\x1b[L", "\x1b[M"] {
+            let mut t = TerminalState::new(7, 3);
+            t.resize(7, 1);
+            t.feed(op.as_bytes());
+            assert_eq!((t.cols(), t.rows()), (7, 1), "{op:?}");
+            assert_eq!((t.grid_line_ids.len(), t.soft_wrap_row_count()), (1, 1));
+            t.feed(b"last");
+            assert_eq!(snap(&t), ["last"]);
+        }
+    }
+
+    #[test]
+    fn line_edits_respect_cursor_and_margins() {
+        for (op, expected) in [
+            ("\x1b[L", ["A", "B", "", "C", "E"]),
+            ("\x1b[M", ["A", "B", "D", "", "E"]),
+        ] {
+            let mut t = TerminalState::new(4, 5);
+            t.feed(b"A\r\nB\r\nC\r\nD\r\nE\x1b[2;4r");
+            for row in [1, 5] {
+                t.feed(format!("\x1b[{row};1H{op}").as_bytes());
+                assert_eq!(snap(&t), ["A", "B", "C", "D", "E"]);
+            }
+            t.feed(format!("\x1b[3;1H{op}").as_bytes());
+            assert_eq!(snap(&t), expected);
+        }
     }
 
     /// W19a：先 resize 制造 desync，再 CSI IL / DL，两 vec 仍等长，LF 不得 panic。

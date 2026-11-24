@@ -323,10 +323,7 @@ impl TerminalState {
             .scroll_bottom
             .min(self.rows().saturating_sub(1))
             .max(top);
-        if top < self.rows() && bottom < self.rows() {
-            self.grid.remove(top);
-            self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-        }
+        self.scroll_region_lines(top, bottom, 1, false);
     }
 
     fn carriage_return_inner(&mut self) {
@@ -335,32 +332,28 @@ impl TerminalState {
     }
 
     fn scroll_up_rows(&mut self, count: usize) {
-        let span = self.scroll_bottom.saturating_sub(self.scroll_top) + 1;
-        for _ in 0..count.min(span) {
-            let top = self.scroll_top.min(self.rows().saturating_sub(1));
-            let bottom = self
-                .scroll_bottom
-                .min(self.rows().saturating_sub(1))
-                .max(top);
-            if top < self.rows() && bottom < self.rows() {
-                self.grid.remove(top);
-                self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-            }
-        }
+        self.scroll_region_lines(self.scroll_top, self.scroll_bottom, count, false);
     }
 
     fn scroll_down_rows(&mut self, count: usize) {
-        let span = self.scroll_bottom.saturating_sub(self.scroll_top) + 1;
-        for _ in 0..count.min(span) {
-            let top = self.scroll_top.min(self.rows().saturating_sub(1));
-            let bottom = self
-                .scroll_bottom
-                .min(self.rows().saturating_sub(1))
-                .max(top);
-            if top < self.rows() && bottom < self.rows() {
-                self.grid.remove(bottom);
-                self.grid.insert(top, vec![Cell::blank(); self.cols()]);
-            }
+        self.scroll_region_lines(self.scroll_top, self.scroll_bottom, count, true);
+    }
+
+    fn scroll_region_lines(&mut self, top: usize, bottom: usize, count: usize, down: bool) {
+        let Some(lines) = self.grid.get_mut(top..=bottom) else {
+            return;
+        };
+        let count = count.min(lines.len());
+        let blank = if down {
+            lines.rotate_right(count);
+            &mut lines[..count]
+        } else {
+            lines.rotate_left(count);
+            let start = lines.len() - count;
+            &mut lines[start..]
+        };
+        for row in blank {
+            row.fill(Cell::blank());
         }
     }
 
@@ -459,26 +452,14 @@ impl TerminalState {
     }
 
     fn insert_blank_lines_impl(&mut self, count: usize) {
-        let start = self.cursor_row.clamp(self.scroll_top, self.scroll_bottom);
-        let count = count.min(self.scroll_bottom.saturating_sub(start) + 1);
-        for _ in 0..count {
-            let bottom = self.scroll_bottom.min(self.rows().saturating_sub(1));
-            if start < self.rows() && bottom < self.rows() {
-                self.grid.remove(bottom);
-                self.grid.insert(start, vec![Cell::blank(); self.cols()]);
-            }
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_lines(self.cursor_row, self.scroll_bottom, count, true);
         }
     }
 
     fn delete_lines_impl(&mut self, count: usize) {
-        let start = self.cursor_row.clamp(self.scroll_top, self.scroll_bottom);
-        let count = count.min(self.scroll_bottom.saturating_sub(start) + 1);
-        for _ in 0..count {
-            let bottom = self.scroll_bottom.min(self.rows().saturating_sub(1));
-            if start < self.rows() && bottom < self.rows() {
-                self.grid.remove(start);
-                self.grid.insert(bottom, vec![Cell::blank(); self.cols()]);
-            }
+        if (self.scroll_top..=self.scroll_bottom).contains(&self.cursor_row) {
+            self.scroll_region_lines(self.cursor_row, self.scroll_bottom, count, false);
         }
     }
 
@@ -916,6 +897,47 @@ mod tests {
         assert!(reply.windows(7).any(|part| part == b"]10;rgb"));
         assert!(reply.windows(3).any(|part| part == b"65;"));
         assert!(terminal.take_reply().is_empty());
+    }
+
+    #[test]
+    fn one_row_after_resize_keeps_width_through_scroll_and_line_edits() {
+        for op in ["\n", "\x1b[S", "\x1b[T", "\x1b[L", "\x1b[M"] {
+            let mut t = TerminalState::new(7, 3);
+            t.resize(7, 1);
+            t.feed(op.as_bytes());
+            assert_eq!((t.cols(), t.rows()), (7, 1), "{op:?}");
+            t.feed(b"last");
+            assert_eq!(t.snapshot()[0].trim_end(), "last");
+        }
+    }
+
+    #[test]
+    fn line_edits_respect_cursor_and_margins() {
+        for (op, expected) in [
+            ("\x1b[L", ["A", "B", "", "C", "E"]),
+            ("\x1b[M", ["A", "B", "D", "", "E"]),
+        ] {
+            let mut t = TerminalState::new(4, 5);
+            t.feed(b"A\r\nB\r\nC\r\nD\r\nE\x1b[2;4r");
+            for row in [1, 5] {
+                t.feed(format!("\x1b[{row};1H{op}").as_bytes());
+                assert_eq!(
+                    t.snapshot()
+                        .iter()
+                        .map(|s| s.trim_end())
+                        .collect::<Vec<_>>(),
+                    ["A", "B", "C", "D", "E"]
+                );
+            }
+            t.feed(format!("\x1b[3;1H{op}").as_bytes());
+            assert_eq!(
+                t.snapshot()
+                    .iter()
+                    .map(|s| s.trim_end())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
     }
 
     #[test]
