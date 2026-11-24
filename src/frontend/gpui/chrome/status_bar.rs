@@ -38,41 +38,6 @@ pub fn connection_color(status: u32, theme: &Theme) -> gpui::Rgba {
     }
 }
 
-/// 一个右侧图标按钮。`id` 同时是 debug selector，测试按它点击。
-fn status_button(
-    id: &'static str,
-    glyph: impl Into<gpui::SharedString>,
-    color: gpui::Rgba,
-    width: f32,
-    theme: &Theme,
-    cx: &mut gpui::Context<GpuiApp>,
-    on_click: impl Fn(&mut GpuiApp, &mut gpui::Window, &mut gpui::Context<GpuiApp>) + 'static,
-) -> AnyElement {
-    div()
-        .id(SharedString::from(id))
-        .debug_selector(move || id.to_string())
-        .flex_none()
-        .w(px(width))
-        .h(px(STATUS_BAR_HEIGHT - 4.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .text_size(px(TAB_BAR_FONT_SIZE + 1.0))
-        .text_color(color)
-        .hover(|style| style.bg(theme.active_bg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |app, _, window, cx| {
-                cx.stop_propagation();
-                on_click(app, window, cx);
-            }),
-        )
-        .child(glyph.into())
-        .into_any_element()
-}
-
 /// 图标版状态栏按钮的规格。
 struct IconButtonSpec {
     id: &'static str,
