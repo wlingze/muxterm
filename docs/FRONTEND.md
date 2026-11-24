@@ -231,10 +231,20 @@ frontend **不直接读写文件**。读 = FFI 配置快照；写 = draft transa
 `ConfigChanged` → EventPump → ViewStore 热应用主题 / 快捷键 / 字号，不重启、不重建 Scene。
 
 设置页只渲染 Schema + Settings Manifest。新增配置项不改前端代码。
-设置窗口是模态浮层，关闭路径只有两条：Cancel（有改动先确认「放弃修改」）与 Apply
-（写 Core 事务后关闭）；Esc = 取消、⏎ = 应用。打开期间浮层独占无修饰键，
-可打印字符进搜索框，绝不漏进 PTY。布局与 macOS 对齐（680×680 / 左栏 200pt /
-底部 52pt：dirty 摘要 + Cancel + Apply）。
+
+**入口只在菜单栏**（2026-11 起）：状态栏不再有齿轮 / 全屏按钮，也没有 workspace 名与
+pane 尺寸文字。macOS 用原生 NSMenu，Linux / Windows 用窗口内自绘菜单条，两者读同一份
+`model::menu`：顶层 `Settings` 菜单固定给出 `Appearance & Theme…` / `Font…` /
+`Keyboard Shortcuts…` / `Projects…` / `All Settings…`，外加 `Light / Dark / Follow System`
+三项互斥外观（`KeyAction::Appearance` 写 `theme.name`）。`⌘,` 仍挂在应用菜单上。
+
+设置窗口是独立窗口（900×720，左栏 236pt），关闭路径只有两条：Cancel（有改动先确认
+「放弃修改」）与 Apply（写 Core 事务后关闭）；Esc = 取消、⏎ = 应用。所有枚举控件（主题、
+标签栏样式、语言、快捷键预设 / 命令键…）都是真下拉：点开一张锚在触发点的列表，方向键 +
+回车可选，点外面关闭；`font_picker` 列出 TextSystem 的全部家族（等宽优先、可输入过滤、
+每行用自身字体预览）；`theme_picker` 的选项来自 Core manifest（内置 + 用户主题目录）。
+打开期间窗口独占无修饰键，可打印字符进搜索框，绝不漏进 PTY。
+
 相关节：`[theme]`、`[shortcuts]`、`[platform.*]`、`[[templates]]`。详见 [`CONFIG.md`](CONFIG.md)。
 
 ---
