@@ -294,6 +294,8 @@ impl GpuiApp {
         Some(
             div()
                 .id("panel-overlay")
+                // 面板是个模态层：滚轮/点击都不许穿透到下面的终端。
+                .occlude()
                 .absolute()
                 .inset_0()
                 .size_full()

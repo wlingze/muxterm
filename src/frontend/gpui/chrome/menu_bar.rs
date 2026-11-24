@@ -209,6 +209,8 @@ impl GpuiApp {
             div()
                 .id("menu-bar-layer")
                 .debug_selector(|| "menu-bar-layer".into())
+                // 菜单开着时整窗归菜单：滚轮不能滚到下面的终端。
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

@@ -57,6 +57,7 @@ impl GpuiApp {
             div()
                 .id("info-overlay")
                 .debug_selector(|| "info-overlay".into())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .size_full()
@@ -308,6 +309,7 @@ pub fn render_image_paste_banner(
     Some(
         div()
             .id("image-paste-banner")
+            .occlude()
             .debug_selector(|| "image-paste-banner".into())
             .absolute()
             .right(px(16.0))

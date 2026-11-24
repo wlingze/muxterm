@@ -22,6 +22,7 @@ impl GpuiApp {
             div()
                 .id("prompt-overlay")
                 .debug_selector(|| "prompt-overlay".into())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .size_full()

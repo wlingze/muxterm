@@ -166,6 +166,10 @@ AppWindow
   拖动中所有标题条保持可见，落点 pane 有强调色描边。
 - 本机 shell 退出：`shell` + `local`、状态 `exited`、且没有 tab/pane 时，前端自动补一次
   `NewTab`（只发一次，Core 回包后复位），窗口始终留着一个活着的本机 shell。
+- 浮层都算模态层：Quick Connect / 设置 / 命令面板 / 信息 / 输入 / 组合器 / 目标编辑器 /
+  菜单 / 拖拽遮罩的根元素必须 `occlude()`。少了这一条，滚轮会穿透到下面的终端历史
+  （用户报障：在 Quick Connect 里滚列表，外层终端跟着滚）。`block_mouse_except_scroll()`
+  不够——它只挡 hover，不挡 scroll。
 - 关闭：close workspace 是 Scene 的唯一销毁点。detach ≠ destroy。
 - 嵌套分割：每次只替换当前叶子 pane，不重新平铺全树。
 - 焦点操作后回到终端，不落到工具栏。不要底部输入框发 send-keys。

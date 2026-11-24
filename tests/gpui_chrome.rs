@@ -2110,6 +2110,52 @@ fn wheel_over_a_pane_scrolls_its_history(cx: &mut TestAppContext) {
     assert_eq!(offset, 2, "上滚两格要进入历史");
 }
 
+/// 面板盖在终端上时，滚轮归面板：不能穿透到下面的 pane 历史。
+///
+/// 用户报障：在 Quick Connect 里滚列表，外层终端跟着一起滚。
+#[gpui::test]
+fn wheel_inside_the_quick_panel_does_not_scroll_the_pane(cx: &mut TestAppContext) {
+    let (view, cx) = mount(two_tab_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            // 30 行输出、10 行视口：足够的历史，滚轮才会真的动。
+            app.feed_pane_for_tests(
+                DEV_WORKSPACE,
+                10,
+                40,
+                10,
+                "line\n".repeat(30).as_bytes(),
+                cx,
+            );
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app
+            .history_offset_for_tests(DEV_WORKSPACE, 10))),
+        0
+    );
+    cx.simulate_keystrokes(&keys("cmd-p"));
+    cx.run_until_parked();
+    let list = cx.debug_bounds("panel-list").expect("面板要渲染列表");
+    let pane = cx.debug_bounds("pane-text-10").expect("活动 pane 要渲染");
+    assert!(
+        pane.contains(&list.center()),
+        "列表中心必须压在 pane 上，否则测不到穿透"
+    );
+    cx.simulate_mouse_move(list.center(), None, gpui::Modifiers::none());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(40.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let offset = cx
+        .update(|_, cx| view.update(cx, |app, _| app.history_offset_for_tests(DEV_WORKSPACE, 10)));
+    assert_eq!(offset, 0, "滚轮在面板里，不能滚到终端历史");
+}
+
 // ---------------------------------------------------------------------------
 // 鼠标：点击 / 拖动 / 悬停都必须走应用鼠标上报（DECSET 1000/1002/1003）
 // ---------------------------------------------------------------------------

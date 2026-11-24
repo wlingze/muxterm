@@ -47,6 +47,7 @@ impl GpuiApp {
         Some(
             div()
                 .id("palette-overlay")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

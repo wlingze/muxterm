@@ -303,6 +303,7 @@ impl GpuiApp {
             return div()
                 .id("pane-resize-overlay")
                 .debug_selector(|| "pane-resize-overlay".into())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .cursor(if horizontal {
@@ -349,6 +350,7 @@ impl GpuiApp {
             return div()
                 .id("pane-drag-overlay")
                 .debug_selector(|| "pane-drag-overlay".into())
+                .occlude()
                 .absolute()
                 .inset_0()
                 .cursor(CursorStyle::ClosedHand)
