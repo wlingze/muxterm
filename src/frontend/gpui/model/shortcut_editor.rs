@@ -78,6 +78,8 @@ pub struct ShortcutRow {
     pub action: KeyAction,
     pub id: String,
     pub title: String,
+    /// 设置页分组（Tabs / Panes / Workspaces / …）。
+    pub category: &'static str,
     pub defaults: Vec<KeyChord>,
 }
 
@@ -87,7 +89,7 @@ pub fn catalog() -> Vec<ShortcutRow> {
     for key in [
         "t", "d", "s", "w", "p", "f", "r", "k", "i", "b", "c", "v", "a", "q", "l", "1", "2", "3",
         "4", "5", "6", "7", "8", "9", "0", "left", "right", "up", "down", "[", "]", "\r", ",", "=",
-        "+", "-",
+        "+", "-", "tab",
     ] {
         for (command, shift, option, control) in [
             (true, false, false, false),
@@ -96,6 +98,7 @@ pub fn catalog() -> Vec<ShortcutRow> {
             (true, false, true, false),
             (false, false, true, false),
             (false, false, false, true),
+            (false, true, false, true),
         ] {
             let chord = KeyChord::new(command, shift, option, control, key);
             let Some(action) = shortcuts::builtin_action(&chord) else {
@@ -113,13 +116,72 @@ pub fn catalog() -> Vec<ShortcutRow> {
                 rows.push(ShortcutRow {
                     action,
                     title: super::settings::humanize(&id),
+                    category: category(action),
                     id,
                     defaults: vec![chord],
                 });
             }
         }
     }
+    rows.sort_by_key(|row| (category_order(row.category), row.title.clone()));
     rows
+}
+
+/// 设置页的分组标题（Rex / VS Code 的分区习惯）。
+pub fn category(action: KeyAction) -> &'static str {
+    match action {
+        KeyAction::NewTab
+        | KeyAction::CloseTab
+        | KeyAction::SwitchTab(_)
+        | KeyAction::SwitchLastTab
+        | KeyAction::PreviousTab
+        | KeyAction::NextTab
+        | KeyAction::RenameTab
+        | KeyAction::MoveTabLeft
+        | KeyAction::MoveTabRight => "Tabs",
+        KeyAction::SplitHorizontal
+        | KeyAction::SplitVertical
+        | KeyAction::SplitAuto
+        | KeyAction::ClosePane
+        | KeyAction::NextPane
+        | KeyAction::PrevPane
+        | KeyAction::TogglePaneFullscreen
+        | KeyAction::MovePaneToNewTab
+        | KeyAction::CycleLayout => "Panes",
+        KeyAction::SwitchWorkspace(_)
+        | KeyAction::OpenShells
+        | KeyAction::OpenAgents
+        | KeyAction::ToggleSidebar => "Workspaces",
+        KeyAction::CommandPalette
+        | KeyAction::QuickConnect
+        | KeyAction::Attention
+        | KeyAction::OpenComposer
+        | KeyAction::SearchWorkspace
+        | KeyAction::SearchGlobal
+        | KeyAction::PreviousCommand
+        | KeyAction::NextCommand => "Panels",
+        KeyAction::Copy | KeyAction::Paste | KeyAction::SelectAll => "Edit",
+        KeyAction::OpenSettings
+        | KeyAction::About
+        | KeyAction::CheckForUpdates
+        | KeyAction::Quit
+        | KeyAction::Appearance(_)
+        | KeyAction::OpenSettingsSection(_) => "Application",
+        _ => "Window",
+    }
+}
+
+/// 分组的显示顺序：越常用越靠前。
+pub fn category_order(category: &str) -> u8 {
+    match category {
+        "Tabs" => 0,
+        "Panes" => 1,
+        "Workspaces" => 2,
+        "Panels" => 3,
+        "Edit" => 4,
+        "Window" => 5,
+        _ => 6,
+    }
 }
 
 /// 快捷键的显示文本。

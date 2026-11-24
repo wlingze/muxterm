@@ -1,6 +1,7 @@
 //! Chrome：侧边栏、tab 栏、状态栏、pane 网格。只读 ViewStore 的投影。
 
 pub mod composer;
+pub mod fonts;
 pub mod icons;
 pub mod info;
 pub mod input_line;
@@ -15,6 +16,7 @@ pub mod panel_view;
 pub mod prompt;
 pub mod selection_menu_view;
 pub mod settings;
+mod settings_controls;
 mod settings_managers;
 pub mod settings_window;
 pub mod sidebar;

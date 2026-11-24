@@ -11,6 +11,63 @@
 
 use std::collections::{HashMap, HashSet};
 
+/// 设置窗口的直达分区：菜单 `Settings ▸ …` 点开就落在这一页。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsSection {
+    /// 打开并停在第一页（`⌘,` 的老行为）。
+    All,
+    /// Appearance & Theme：字体、字号、主题。
+    Appearance,
+    /// Font：只要字体那一段。
+    Font,
+    /// Keyboard Shortcuts。
+    Shortcuts,
+    /// Projects（连接配置）。
+    Projects,
+}
+
+impl SettingsSection {
+    /// 分区对应的 manifest group id；`All` 不回退到固定分类。
+    pub fn category(self) -> Option<&'static str> {
+        match self {
+            Self::All => None,
+            Self::Appearance => Some("appearance"),
+            Self::Font => Some("font"),
+            Self::Shortcuts => Some("shortcuts"),
+            Self::Projects => Some("projects"),
+        }
+    }
+}
+
+/// 外观偏好：菜单 `Settings ▸ Appearance` 的三个互斥项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AppearanceMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl AppearanceMode {
+    /// 配置里 `theme.name` 对应的取值。
+    pub fn config_value(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "white",
+            Self::Dark => "black",
+        }
+    }
+
+    /// `theme.name` → 外观偏好。未知名字按「跟随系统」处理。
+    pub fn from_config(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "white" | "light" => Self::Light,
+            "black" | "dark" => Self::Dark,
+            _ => Self::System,
+        }
+    }
+}
+
 /// macOS 客户端快捷键动作（与菜单 / Cmd 映射一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KeyAction {
@@ -79,6 +136,10 @@ pub enum KeyAction {
     /// 菜单 App → About Muxterm / Check for Updates…。
     About,
     CheckForUpdates,
+    /// 菜单 `Settings ▸ …`：打开设置并直接落在某个分区。
+    OpenSettingsSection(SettingsSection),
+    /// 菜单 `Settings ▸ Appearance`：跟随系统 / 浅色 / 深色。
+    Appearance(AppearanceMode),
 }
 
 impl KeyAction {
@@ -295,6 +356,24 @@ pub fn builtin_action(chord: &KeyChord) -> Option<KeyAction> {
         if !chord.shift && key == "," {
             return Some(KeyAction::OpenSettings);
         }
+        // Rex / gorex 习惯：Cmd-Shift-[ / ] 切相邻 tab，Cmd-Shift-R 重命名 tab。
+        if chord.shift && key == "[" {
+            return Some(KeyAction::PreviousTab);
+        }
+        if chord.shift && key == "]" {
+            return Some(KeyAction::NextTab);
+        }
+        if chord.shift && key == "r" {
+            return Some(KeyAction::RenameTab);
+        }
+    }
+    // Ctrl-Tab / Ctrl-Shift-Tab：相邻 tab（Rex、VS Code、iTerm2 的通用习惯）。
+    if chord.control && !chord.command && !chord.option && key == "tab" {
+        return Some(if chord.shift {
+            KeyAction::PreviousTab
+        } else {
+            KeyAction::NextTab
+        });
     }
     if (key == "\r" || key == "\n")
         && !chord.shift
@@ -512,7 +591,9 @@ pub fn action_name(action: KeyAction) -> Option<String> {
         | KeyAction::TabBarTop
         | KeyAction::TabBarBottom
         | KeyAction::About
-        | KeyAction::CheckForUpdates => return None,
+        | KeyAction::CheckForUpdates
+        | KeyAction::OpenSettingsSection(_)
+        | KeyAction::Appearance(_) => return None,
     };
     Some(fixed.to_string())
 }
@@ -822,7 +903,8 @@ mod tests {
         );
     }
 
-    /// 对照 `testCmdBracketIgnoresShift`。
+    /// 对照 `testCmdBracketIgnoresShift`；但 Rex / gorex 习惯用 `Shift-Cmd-[ / ]`
+    /// 切相邻 tab，所以带 shift 时落的是 tab 动作而不是 pane 动作。
     #[test]
     fn command_bracket_ignores_shift() {
         // 中文键盘布局下就是全角括号，必须同样触发。
@@ -834,8 +916,36 @@ mod tests {
             builtin_action(&KeyChord::command("】")),
             Some(KeyAction::NextPane)
         );
-        assert_eq!(builtin_action(&KeyChord::command_shift("[")), None);
-        assert_eq!(builtin_action(&KeyChord::command_shift("]")), None);
+        assert_eq!(
+            builtin_action(&KeyChord::command_shift("[")),
+            Some(KeyAction::PreviousTab)
+        );
+        assert_eq!(
+            builtin_action(&KeyChord::command_shift("]")),
+            Some(KeyAction::NextTab)
+        );
+    }
+
+    /// Ctrl-Tab / Ctrl-Shift-Tab：相邻 tab（Rex、VS Code、iTerm2 通用习惯）。
+    #[test]
+    fn control_tab_switches_tabs() {
+        let next = KeyChord::new(false, false, false, true, "tab");
+        let previous = KeyChord::new(false, true, false, true, "tab");
+        assert_eq!(builtin_action(&next), Some(KeyAction::NextTab));
+        assert_eq!(builtin_action(&previous), Some(KeyAction::PreviousTab));
+    }
+
+    /// Shift-Cmd-R 重命名当前 tab（Rex 习惯）；Cmd-R 仍是 Attention。
+    #[test]
+    fn shift_command_r_renames_the_tab() {
+        assert_eq!(
+            builtin_action(&KeyChord::command_shift("r")),
+            Some(KeyAction::RenameTab)
+        );
+        assert_eq!(
+            builtin_action(&KeyChord::command("r")),
+            Some(KeyAction::Attention)
+        );
     }
 
     /// 对照 `testAltBracketAlsoSwitchesPane`。

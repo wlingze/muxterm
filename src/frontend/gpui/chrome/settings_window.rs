@@ -13,7 +13,14 @@ pub struct SettingsWindow {
 
 impl SettingsWindow {
     pub fn open(owner: Entity<GpuiApp>, cx: &mut gpui::App) -> anyhow::Result<WindowHandle<Self>> {
-        let bounds = Bounds::centered(None, size(px(840.0), px(680.0)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(crate::frontend::gpui::chrome::settings::SETTINGS_WIDTH),
+                px(crate::frontend::gpui::chrome::settings::SETTINGS_HEIGHT),
+            ),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -21,7 +28,7 @@ impl SettingsWindow {
                 appears_transparent: true,
                 ..Default::default()
             }),
-            window_min_size: Some(size(px(680.0), px(520.0))),
+            window_min_size: Some(size(px(760.0), px(560.0))),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {

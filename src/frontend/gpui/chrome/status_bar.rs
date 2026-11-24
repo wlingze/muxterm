@@ -1,13 +1,13 @@
-//! 状态栏：Swift 只有一条 24pt 的 bar，里面同时放 workspace、tab 和右侧状态。
+//! 状态栏：一条 24pt 的 bar，放 tab 单元与右侧状态。
 //!
-//! 对照 macOS `UI/StatusBarView.swift`：
-//! - 高度 `FlatChrome.tabBarHeight`（24pt），左右内边距 6pt；
-//! - 左段：workspace 名（活动 tab 之外唯一的身份提示）；
+//! 用户报障（截图 4）：左端的 `workspace · runtime`、右端的 `pane N · cols×rows`
+//! 和全屏按钮都是噪音；齿轮又把设置塞进工具栏。现在这条 bar 只保留：
+//! - 左端：侧栏开关（Swift `sidebarToggleButton`）；
 //! - 中段：tab 单元，`TabBarPosition` 决定整条 bar 在上还是在下；
-//! - 右段：焦点 pane 的网格尺寸与注意力徽标（`StatusBarAttention`）。
+//! - 右端：连接状态点、注意力铃铛、新建 tab。
 //!
-//! 之前 gpui 把 tab 栏和状态栏拆成两条（24 + 18pt），比 Swift 多一条分隔线和
-//! 一行重复文字；这里合并成一条，视觉与 `ContentView` 一致。
+//! 设置入口统一在菜单栏（macOS 原生菜单 / 自绘菜单条），状态栏不再有齿轮。
+//! tmux 自己的 status-left / status-right 只在 `statusbar.mode = tmux` 时出现。
 
 use gpui::{div, prelude::*, px, AnyElement, MouseButton, SharedString};
 
@@ -19,8 +19,7 @@ use crate::frontend::gpui::theme::{Theme, TAB_BAR_FONT_SIZE};
 /// 状态栏高度 = tab 栏高度：一条 bar 承担两者。
 pub const STATUS_BAR_HEIGHT: f32 = TAB_BAR_HEIGHT;
 
-/// 右侧控制按钮尺寸（对照 Swift `StatusBarView.updateTrailingButtonsVisibility`）：
-/// 状态点 18、铃铛 / 全屏 / 设置各 24、新建 28。
+/// 右侧控制按钮尺寸：状态点 18、铃铛 24、新建 28。
 pub const STATUS_DOT_WIDTH: f32 = 18.0;
 pub const STATUS_BUTTON_WIDTH: f32 = 24.0;
 pub const NEW_TAB_BUTTON_WIDTH: f32 = 28.0;
@@ -135,22 +134,13 @@ fn icon_status_button(
 }
 
 impl GpuiApp {
-    /// 唯一的窗口底（或顶）栏杆：workspace 名 + tab 单元 + 右侧状态。
+    /// 唯一的窗口底（或顶）栏杆：tab 单元 + 右侧状态。
+    ///
+    /// 不再有 workspace 名与 pane 网格尺寸（用户报障截图 4 的红框内容）。
     pub(crate) fn render_status_bar(&self, cx: &mut gpui::Context<Self>) -> AnyElement {
         let theme = self.theme().clone();
-        let workspace = self.visible_workspace().unwrap_or_default().to_string();
-        let name = self.workspace_name(&workspace);
-        let runtime = self.workspace_runtime(&workspace);
-        let left = if runtime.is_empty() {
-            name
-        } else {
-            format!("{name} · {runtime}")
-        };
-        // 直接读 Surface 的实时网格：store 里的 cols/rows 要等 Core 下一个快照，
-        // 窗口刚变大时会停在旧值（状态栏看起来「不更新」）。
-        let right_text = self.pane_geometry_label();
-        // `statusbar.mode = tmux` 时右侧换成 tmux 自己的 status-right；
-        // `theme` 模式用前端主题文案（下面 right_text）。
+        // `statusbar.mode = tmux` 时显示 tmux 自己的 status 左右段；
+        // `theme` 模式不显示右端网格尺寸。
         let (tmux_left, tmux_right) = self
             .tmux_status_segments()
             .map(|(left, right)| (Some(left), Some(right)))
@@ -197,43 +187,6 @@ impl GpuiApp {
                 app.open_info(cx);
             },
         );
-        let fullscreen_button = icon_status_button(
-            IconButtonSpec {
-                id: "status-fullscreen",
-                icon: crate::frontend::gpui::chrome::icons::Icon::Fullscreen,
-                color: theme.muted,
-                width: STATUS_BUTTON_WIDTH,
-                badge: None,
-            },
-            &theme,
-            cx,
-            |app, window, cx| {
-                app.run_action(
-                    crate::frontend::gpui::model::shortcuts::KeyAction::ToggleWindowFullscreen,
-                    window,
-                    cx,
-                );
-            },
-        );
-        let settings_button = icon_status_button(
-            IconButtonSpec {
-                id: "status-settings",
-                icon: crate::frontend::gpui::chrome::icons::Icon::Gear,
-                color: theme.muted,
-                width: STATUS_BUTTON_WIDTH,
-                badge: None,
-            },
-            &theme,
-            cx,
-            |app, window, cx| {
-                app.run_action(
-                    crate::frontend::gpui::model::shortcuts::KeyAction::OpenSettings,
-                    window,
-                    cx,
-                );
-            },
-        );
-
         div()
             .flex()
             .flex_row()
@@ -273,20 +226,7 @@ impl GpuiApp {
                     );
                 },
             ))
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(200.0))
-                    .overflow_hidden()
-                    .text_size(px(TAB_BAR_FONT_SIZE))
-                    .line_height(px(14.0))
-                    .text_color(theme.label())
-                    .child(SharedString::from(left)),
-            )
             .child(div().flex_none().w(px(1.0)).h(px(12.0)).bg(theme.border))
-            // tab 带：等宽样式要铺满中间所有空间，所以自己带 `flex`，
-            // 不再由外面套一层 `flex_none`（那会把等宽压回自然宽度）。
-            .child(self.render_tabs(cx))
             .when_some(tmux_left_text, |element, text| {
                 element.child(
                     div()
@@ -301,22 +241,34 @@ impl GpuiApp {
                         .child(SharedString::from(text)),
                 )
             })
-            .child(div().flex_1())
+            // tab 带吃掉中间所有空间：等宽样式就在这整段里平分；fixed/compact
+            // 保持自然宽度靠左，右侧按钮仍在最右。
             .child(
                 div()
-                    .flex_none()
-                    .max_w(px(200.0))
-                    .overflow_hidden()
-                    .text_size(px(TAB_BAR_FONT_SIZE))
-                    .line_height(px(14.0))
-                    .text_color(theme.muted)
-                    .child(SharedString::from(tmux_right_text.unwrap_or(right_text))),
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(self.render_tabs(cx)),
             )
-            // 右端顺序照 Swift：状态点 → 铃铛 → 全屏 → 设置 → 新建。
+            .when_some(tmux_right_text, |element, text| {
+                element.child(
+                    div()
+                        .id("tmux-status-right")
+                        .debug_selector(|| "tmux-status-right".into())
+                        .flex_none()
+                        .max_w(px(240.0))
+                        .overflow_hidden()
+                        .text_size(px(TAB_BAR_FONT_SIZE))
+                        .line_height(px(14.0))
+                        .text_color(theme.muted)
+                        .child(SharedString::from(text)),
+                )
+            })
+            // 右端：状态点 → 铃铛 → 新建。全屏与设置在菜单栏里。
             .child(status_dot)
             .child(attention_button)
-            .child(fullscreen_button)
-            .child(settings_button)
             .child({
                 let theme = theme.clone();
                 div()

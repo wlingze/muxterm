@@ -153,9 +153,22 @@ fn shortcut_manager_is_visible_and_lists_both_layout_labels(cx: &mut TestAppCont
     assert!(cx.debug_bounds("settings-category-shortcuts").is_some());
     assert!(cx.debug_bounds("settings-shortcut-manager").is_some());
     assert!(cx.debug_bounds("settings-shortcut-search").is_some());
-    assert!(cx
-        .debug_bounds("settings-shortcut-record-new_tab")
-        .is_some());
+    assert!(cx.debug_bounds("settings-shortcut-keys-new_tab").is_some());
+    // 键位 chip 点下去就进入录制：不再需要单独的 Record 按钮。
+    let keys = cx
+        .debug_bounds("settings-shortcut-keys-new_tab")
+        .expect("new_tab chips");
+    cx.simulate_mouse_down(
+        keys.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.shortcut_recording())),
+        Some(KeyAction::NewTab),
+        "点键位 chip 必须开始录制"
+    );
     // 标签跟平台走：macOS `⌘T`，Linux/Windows `Alt+T`。
     let expected = muxterm::frontend::gpui::platform::chord_label(true, false, false, false, "T");
     assert_eq!(
@@ -167,6 +180,164 @@ fn shortcut_manager_is_visible_and_lists_both_layout_labels(cx: &mut TestAppCont
     assert_eq!(
         shortcut_editor::label(&KeyChord::command("t"), true),
         expected_qwerty
+    );
+}
+
+/// 用户报障（截图 2）：下拉框以前是「点一下换一个值」。现在必须弹出列表，
+/// 列表里点选才改值；点面板外面只是关闭，不改草稿。
+#[gpui::test]
+fn selects_open_a_list_and_only_pick_changes_the_draft(cx: &mut TestAppContext) {
+    let (view, cx) = mount(store_with_two_workspaces(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.open_settings(
+                &settings_manifest(),
+                &serde_json::json!({"theme":{"name":"system"}}),
+                cx,
+            );
+            app.settings_select("appearance", cx);
+        })
+    });
+    cx.run_until_parked();
+    let trigger = cx
+        .debug_bounds("settings-control-/theme/name")
+        .expect("theme dropdown");
+    cx.simulate_mouse_down(
+        trigger.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("settings-menu").is_some(),
+        "点击下拉必须弹出列表"
+    );
+    assert_eq!(
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.settings_value("/theme/name")
+                    .and_then(|value| value.as_str().map(str::to_string))
+            })
+        }),
+        Some("system".to_string()),
+        "只打开列表不能改值"
+    );
+    // 点空白处：只关面板，值不变。
+    let scrim = cx.debug_bounds("settings-menu-scrim").expect("scrim");
+    cx.simulate_mouse_down(
+        gpui::Point::new(scrim.origin.x + px(2.0), scrim.origin.y + px(2.0)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-menu").is_none(), "点外面必须关闭");
+    assert_eq!(
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.settings_value("/theme/name")
+                    .and_then(|value| value.as_str().map(str::to_string))
+            })
+        }),
+        Some("system".to_string())
+    );
+
+    // 再打开一次，点选另一项。
+    let trigger = cx
+        .debug_bounds("settings-control-/theme/name")
+        .expect("theme dropdown");
+    cx.simulate_mouse_down(
+        trigger.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let options = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let menu = app.settings_menu_state().cloned().expect("menu open");
+            menu.options
+                .iter()
+                .map(|option| option.value.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    // 选项顺序由 Core manifest 给：0 = system，1 是第一个具体主题。
+    assert_eq!(options.first().map(String::as_str), Some("system"));
+    assert!(options.len() > 1, "至少有一个具体主题：{options:?}");
+    let index = 1usize;
+    let row = cx
+        .debug_bounds("settings-option-1")
+        .unwrap_or_else(|| panic!("menu option 1 rows: {options:?}"));
+    cx.simulate_mouse_down(
+        row.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-menu").is_none(), "选完必须关闭");
+    assert_eq!(
+        cx.update(|_, cx| {
+            view.update(cx, |app, _| {
+                app.settings_value("/theme/name")
+                    .and_then(|value| value.as_str().map(str::to_string))
+            })
+        }),
+        Some(options[index].clone())
+    );
+}
+
+/// 字体选择器：列出系统字体（无头环境走兜底列表），可输入过滤。
+#[gpui::test]
+fn font_picker_lists_fonts_and_filters_while_typing(cx: &mut TestAppContext) {
+    let (view, cx) = mount(store_with_two_workspaces(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.open_settings(
+                &settings_manifest(),
+                &serde_json::json!({"font":{"family":"Menlo"}}),
+                cx,
+            );
+            app.settings_select("font", cx);
+        })
+    });
+    cx.run_until_parked();
+    let trigger = cx
+        .debug_bounds("settings-control-/font/family")
+        .expect("font dropdown");
+    cx.simulate_mouse_down(
+        trigger.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let (searchable, count) = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let menu = app.settings_menu_state().cloned().expect("font menu");
+            (menu.searchable, menu.indices().len())
+        })
+    });
+    assert!(searchable, "字体面板必须可搜索");
+    assert!(count >= 5, "字体列表不能是空的：{count}");
+    cx.simulate_keystrokes("m e n");
+    cx.run_until_parked();
+    let labels = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let menu = app.settings_menu_state().cloned().expect("font menu");
+            menu.indices()
+                .into_iter()
+                .map(|index| menu.options[index].label.clone())
+                .collect::<Vec<_>>()
+        })
+    });
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.to_lowercase().contains("men")),
+        "过滤要留下匹配项：{labels:?}"
+    );
+    assert!(
+        labels.len() < count,
+        "输入关键词必须缩小列表：{} vs {count}",
+        labels.len()
     );
 }
 

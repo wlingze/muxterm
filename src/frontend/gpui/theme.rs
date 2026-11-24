@@ -328,6 +328,21 @@ impl Theme {
             rgb(0x000000)
         }
     }
+
+    /// 设置页输入控件的底色：比卡片略深一档，激活（下拉展开）时用强调色微染。
+    pub fn settings_field(&self, active: bool) -> Rgba {
+        if active {
+            return Rgba {
+                a: 0.10,
+                ..self.accent
+            };
+        }
+        if self.is_dark {
+            rgb(0x2c2c2e)
+        } else {
+            rgb(0xf6f6f8)
+        }
+    }
 }
 
 /// `[font] size` 的夹取范围与 macOS `MuxtermTerminalFont.clamp` 一致。

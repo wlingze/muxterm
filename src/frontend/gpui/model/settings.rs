@@ -397,7 +397,11 @@ pub fn display_value(value: Option<&Value>) -> String {
         None | Some(Value::Null) => "—".to_string(),
         Some(Value::String(text)) => text.clone(),
         Some(Value::Bool(flag)) => flag.to_string(),
-        Some(Value::Number(number)) => number.to_string(),
+        // 配置里的数字是 f64（13.0）；显示时去掉无意义的小数尾巴。
+        Some(Value::Number(number)) => match number.as_f64() {
+            Some(float) if float.fract() == 0.0 && float.abs() < 1e15 => format!("{float:.0}"),
+            _ => number.to_string(),
+        },
         Some(other) => other.to_string(),
     }
 }
@@ -432,7 +436,8 @@ pub fn option_label(path: &str, value: &str) -> String {
 
 pub fn category_hint(id: &str) -> &'static str {
     match id {
-        "appearance" => "Fonts & colors",
+        "appearance" => "Theme & colors",
+        "font" => "Typeface & scale",
         "runtime" => "Workspaces",
         "quick_panel" => "Recent attaches",
         "attention" => "Agent signals",
@@ -449,7 +454,8 @@ pub fn category_hint(id: &str) -> &'static str {
 
 pub fn category_description(id: &str) -> &'static str {
     match id {
-        "appearance" => "Tune the terminal you look at all day: type, scale, and color.",
+        "appearance" => "Choose the palette the terminal draws with, in light and dark.",
+        "font" => "Pick the typeface, size and spacing used to draw terminal text.",
         "debug" => "Turn on a debug log and choose where it is written.",
         "runtime" => "Set defaults for new workspaces, panes, and terminal history.",
         "quick_panel" => "Choose how far back recent workspace usage affects Quick Panel order.",
@@ -466,7 +472,8 @@ pub fn category_description(id: &str) -> &'static str {
 
 pub fn category_icon(id: &str) -> &'static str {
     match id {
-        "appearance" => "textformat",
+        "appearance" => "paintpalette",
+        "font" => "textformat",
         "runtime" => "terminal",
         "quick_panel" => "clock.arrow.circlepath",
         "attention" => "bell",
@@ -485,6 +492,7 @@ pub fn category_icon(id: &str) -> &'static str {
 pub fn section_title(id: &str) -> &'static str {
     match id {
         "appearance" => "Terminal",
+        "font" => "Terminal type",
         "runtime" => "Workspace defaults",
         "quick_panel" => "Quick Panel ranking",
         "attention" => "Attention",
@@ -694,6 +702,7 @@ mod tests {
             .collect();
         assert!(!ids.is_empty(), "manifest 必须给出分类");
         assert!(ids.iter().any(|id| id == "appearance"));
+        assert!(ids.iter().any(|id| id == "font"));
         let appearance = manifest
             .categories()
             .into_iter()
@@ -701,10 +710,20 @@ mod tests {
             .expect("appearance");
         assert_eq!(appearance.title, "Appearance");
         assert_eq!(appearance.section, "Terminal");
-        assert_eq!(appearance.icon, "textformat");
-        assert_eq!(appearance.fields[0].path, "/font/family");
-        assert_eq!(appearance.fields[0].control, ControlKind::FontPicker);
-        assert_eq!(appearance.fields[1].apply, ApplyMode::Immediate);
+        assert_eq!(appearance.icon, "paintpalette");
+        assert_eq!(appearance.fields[0].path, "/theme/name");
+        assert_eq!(appearance.fields[0].control, ControlKind::ThemePicker);
+
+        // 字体从 appearance 拆出来单独一页：菜单 `Settings ▸ Font…` 才有着落。
+        let font = manifest
+            .categories()
+            .into_iter()
+            .find(|category| category.id == "font")
+            .expect("font");
+        assert_eq!(font.title, "Font");
+        assert_eq!(font.fields[0].path, "/font/family");
+        assert_eq!(font.fields[0].control, ControlKind::FontPicker);
+        assert_eq!(font.fields[1].apply, ApplyMode::Immediate);
     }
 
     /// 对照 `SettingsWindowE2ETests.testCategoryTitleHumanizesManifestKey`。

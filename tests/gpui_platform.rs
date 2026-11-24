@@ -62,7 +62,10 @@ fn menu_data_is_identical_on_every_platform() {
     // 只发生在渲染层）。这里断言条目数量与顺序不随平台变化。
     let menus = main_menu_with(Default::default());
     let titles: Vec<&str> = menus.iter().map(|menu| menu.title.as_str()).collect();
-    assert_eq!(titles, ["Muxterm", "File", "Window", "Edit", "View"]);
+    assert_eq!(
+        titles,
+        ["Muxterm", "File", "Window", "Edit", "View", "Settings"]
+    );
     let file: Vec<String> = menus[1]
         .entries
         .iter()

@@ -5362,7 +5362,7 @@ fn settings_controls_stay_inside_the_panel(cx: &mut TestAppContext) {
     }
     cx.update(|_, cx| {
         view.update(cx, |app, cx| {
-            app.settings_select("appearance", cx);
+            app.settings_select("font", cx);
         })
     });
     cx.run_until_parked();
@@ -5811,7 +5811,10 @@ fn the_cursor_block_covers_a_full_cell(cx: &mut TestAppContext) {
     );
 }
 
-/// 用户要求：状态栏按钮要和 Swift 一样齐（侧栏开关、状态点、铃铛、全屏、设置、新建）。
+/// 用户要求（截图 4 的红框）：状态栏只留侧栏开关、状态点、铃铛、新建。
+///
+/// workspace 名、`pane N · cols×rows`、全屏按钮和设置齿轮都去掉了；
+/// 设置入口在菜单栏（macOS 原生菜单 / 自绘菜单条）。
 #[gpui::test]
 fn status_bar_carries_the_swift_controls(cx: &mut TestAppContext) {
     let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
@@ -5820,11 +5823,15 @@ fn status_bar_carries_the_swift_controls(cx: &mut TestAppContext) {
         "sidebar-toggle",
         "status-dot",
         "status-attention",
-        "status-fullscreen",
-        "status-settings",
         "new-tab",
     ] {
         assert!(cx.debug_bounds(selector).is_some(), "状态栏缺少 {selector}");
+    }
+    for selector in ["status-fullscreen", "status-settings"] {
+        assert!(
+            cx.debug_bounds(selector).is_none(),
+            "{selector} 不该再出现在状态栏"
+        );
     }
 }
 
@@ -5846,21 +5853,42 @@ fn status_bar_bell_opens_the_attention_panel(cx: &mut TestAppContext) {
     assert_eq!(tab, PanelTab::Attention);
 }
 
-/// 齿轮打开设置浮层（Swift `settingsButton`）。
+/// 设置由菜单栏承接：`Settings ▸ All Settings…` 与 `⌘,` 同一条路径。
 #[gpui::test]
-fn status_bar_settings_button_opens_settings(cx: &mut TestAppContext) {
+fn settings_open_from_the_menu_and_not_the_status_bar(cx: &mut TestAppContext) {
     let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
     cx.run_until_parked();
-    let gear = cx.debug_bounds("status-settings").expect("settings");
-    cx.simulate_mouse_down(
-        gear.center(),
-        gpui::MouseButton::Left,
-        gpui::Modifiers::none(),
+    assert!(
+        cx.debug_bounds("status-settings").is_none(),
+        "状态栏不该再有设置齿轮"
     );
+    let labels: Vec<String> = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            let mut labels = Vec::new();
+            for menu in app.menu_entries() {
+                if menu.title != "Settings" && menu.title != "设置" {
+                    continue;
+                }
+                for entry in menu.entries {
+                    if let muxterm::frontend::gpui::model::menu::MenuEntry::Item(item) = entry {
+                        labels.push(item.label);
+                    }
+                }
+            }
+            labels
+        })
+    });
+    assert!(
+        labels
+            .iter()
+            .any(|label| label.contains("Settings") || label.contains("设置")),
+        "菜单必须提供完整设置入口：{labels:?}"
+    );
+    cx.simulate_keystrokes(&keys("cmd-,"));
     cx.run_until_parked();
     assert!(
         cx.update(|_, cx| view.update(cx, |app, _| app.settings_open)),
-        "齿轮必须打开设置"
+        "⌘, 必须打开设置"
     );
 }
 

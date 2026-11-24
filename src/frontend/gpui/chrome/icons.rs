@@ -43,6 +43,10 @@ pub enum Icon {
     /// `sparkle`：聚合槽（Shells / Agents）。
     Diamond,
     Search,
+    /// `checkmark`：下拉里的当前项。
+    Check,
+    /// `paintpalette`：主题 / 调色板。
+    Palette,
     Folder,
     Keyboard,
     Terminal,
@@ -63,6 +67,14 @@ impl Icon {
     fn stroke_paths(self) -> Vec<Vec<(f32, f32)>> {
         match self {
             Icon::Search => vec![circle_at(10.0, 10.0, 6.5), vec![(15.0, 15.0), (21.0, 21.0)]],
+            Icon::Check => vec![vec![(5.0, 12.5), (10.0, 17.5), (19.5, 7.0)]],
+            // 调色板：外圈 + 三个色点。
+            Icon::Palette => vec![
+                circle_path(8.2),
+                circle_at(9.0, 9.5, 1.5),
+                circle_at(14.6, 9.5, 1.5),
+                circle_at(11.8, 15.0, 1.5),
+            ],
             Icon::Folder => vec![vec![
                 (3.0, 6.0),
                 (9.0, 6.0),

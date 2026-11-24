@@ -71,9 +71,18 @@ impl GpuiApp {
         }
         let map = ShortcutMap::from_values(self.settings_draft.values());
         if let Some(conflict) = map.resolve(&chord).filter(|bound| *bound != action) {
-            self.shortcut_editor.error = Some(format!(
-                "{} is already used by {conflict:?}.",
-                shortcut_editor::label(&chord, false)
+            use crate::frontend::utils::i18n::{tr_args, TextKey};
+            let title = shortcut_editor::catalog()
+                .into_iter()
+                .find(|row| row.action == conflict)
+                .map(|row| row.title)
+                .unwrap_or_else(|| format!("{conflict:?}"));
+            self.shortcut_editor.error = Some(tr_args(
+                TextKey::SettingsShortcutConflict,
+                &[
+                    ("shortcut", &shortcut_editor::label(&chord, false)),
+                    ("action", &title),
+                ],
             ));
             cx.notify();
             return;
@@ -95,5 +104,16 @@ impl GpuiApp {
     pub fn settings_restore_shortcut(&mut self, action: KeyAction, cx: &mut Context<Self>) {
         let value = shortcut_editor::restore(self.settings_draft.values(), action);
         self.settings_set("/shortcuts/overrides", value, cx);
+    }
+
+    /// 「全部恢复」：清空 overrides，回到内建键表。
+    pub fn settings_restore_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.shortcut_editor.error = None;
+        self.shortcut_editor.recording = None;
+        self.settings_set(
+            "/shortcuts/overrides",
+            serde_json::Value::Array(Vec::new()),
+            cx,
+        );
     }
 }

@@ -59,12 +59,20 @@ fn run() {
         })).unwrap();
         // 不 activate：测试永远不抢用户前台。
         cx.spawn(async move|cx|{
-            for (category,file) in [("projects","projects.png"),("shortcuts","shortcuts.png"),("appearance","appearance.png")] {
+            for (category,file) in [("projects","projects.png"),("shortcuts","shortcuts.png"),("appearance","appearance.png"),("font","font.png")] {
                 handle.update(cx,|app,_,cx|{app.settings_select(category,cx);assert_eq!(app.settings_selected().unwrap().id,category);}).expect("select settings category");
                 gpui::Timer::after(std::time::Duration::from_millis(600)).await;
                 cx.update(|cx|assert_eq!(cx.windows().len(),2,"one main window and one settings window")).unwrap();
                 if let Some(path)=&snapshots { capture(&format!("{path}/{file}"),true); }
             }
+            // 下拉面板：在 Settings 窗口右下角附近弹出，验证真实窗口里的浮层。
+            handle.update(cx,|app,_,cx|{
+                app.settings_select("appearance",cx);
+                app.settings_open_menu("/theme/name",(700.0,300.0),240.0,cx);
+            }).expect("open theme menu");
+            gpui::Timer::after(std::time::Duration::from_millis(500)).await;
+            if let Some(path)=&snapshots { capture(&format!("{path}/theme-menu.png"),true); }
+            handle.update(cx,|app,_,cx|app.settings_close_menu(cx)).expect("close menu");
             handle.update(cx,|app,window,cx|{app.settings_cancel(cx);app.show_panel(PanelTab::Workspaces,cx);assert!(app.panel_open());window.refresh();}).expect("show panel");
             gpui::Timer::after(std::time::Duration::from_millis(800)).await;
             cx.update(|cx|assert_eq!(cx.windows().len(),1,"closing Settings must keep the main window")).unwrap();
