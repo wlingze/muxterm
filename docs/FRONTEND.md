@@ -164,6 +164,9 @@ AppWindow
 - 调整 pane 位置：按住 pane 标题条拖动。落到另一个 pane 上交换（`SwapPane`），落到分隔带 /
   空白移去新 tab（`BreakPane`，受 `MultiTab` 能力约束），落回自己取消；4pt 以内只算点击，
   拖动中所有标题条保持可见，落点 pane 有强调色描边。
+- 面板「已打开」判定按身份，不按名字：两边都带 Herdr `workspace_id` 时，同名的另一个
+  workspace 是另一个目标（herdr 里可以同时有两个叫 yaklang 的 worktree）；只有目标
+  完全没有 runtime 身份（provisional）时才用 runtime + session + 名字兜底。
 - 本机 shell 退出：`shell` + `local`、状态 `exited`、且没有 tab/pane 时，前端自动补一次
   `NewTab`（只发一次，Core 回包后复位），窗口始终留着一个活着的本机 shell。
 - 浮层都算模态层：Quick Connect / 设置 / 命令面板 / 信息 / 输入 / 组合器 / 目标编辑器 /
