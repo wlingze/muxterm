@@ -2485,6 +2485,26 @@ fn existing_runtime(
     }
 }
 
+/// Herdr discovery 行：名字可以被多个 workspace 共用，身份靠 workspace_id。
+fn herdr_existing(
+    name: &str,
+    workspace_id: &str,
+) -> muxterm::frontend::gpui::model::existing::ExistingRuntime {
+    use muxterm::frontend::gpui::model::existing::ExistingRuntime;
+    ExistingRuntime {
+        name: name.to_string(),
+        runtime: "herdr".to_string(),
+        transport: "local".to_string(),
+        target: String::new(),
+        session: "default".to_string(),
+        socket: Some("/tmp/herdr.sock".to_string()),
+        windows: 0,
+        attached: false,
+        workspace_id: Some(workspace_id.to_string()),
+        path: String::new(),
+    }
+}
+
 /// 面板的 Workspaces tab 同时列已打开的 workspace 和 discovery 到的现有 runtime。
 #[gpui::test]
 fn panel_lists_existing_runtimes_after_the_workspaces(cx: &mut TestAppContext) {
@@ -6492,5 +6512,151 @@ fn client_title_bar_draws_window_controls(cx: &mut TestAppContext) {
     assert!(
         f32::from(sidebar.origin.y) >= TITLE_BAR_HEIGHT - 0.6,
         "侧栏起点必须至少让出标题栏高度: {sidebar:?}"
+    );
+}
+
+/// 同名 Herdr workspace 两条都是独立身份：打开其中一条后，另一条必须还在列表里。
+///
+/// 用户报障：herdr 里两个 yaklang worktree，muxterm 面板只认出一个——
+/// 旧规则「同 runtime + 同 session + 同名 = 已打开」把第二个当作第一个。
+#[gpui::test]
+fn same_named_herdr_workspaces_stay_listed_after_opening_one(cx: &mut TestAppContext) {
+    use muxterm::frontend::gpui::chrome::panel_view::PanelRow;
+    use muxterm::frontend::gpui::model::existing::ExistingRuntime;
+    let mut store = store_with_two_workspaces();
+    store.replace_topology(
+        ClientWorkspace {
+            id: "local//default/herdr/wT".to_string(),
+            name: "yaklang".to_string(),
+            runtime: "herdr".to_string(),
+            active: false,
+            resolved_target: Some(serde_json::json!({
+                "canonical": {
+                    "name": "yaklang",
+                    "runtime": "herdr",
+                    "transport": "local",
+                    "target": "",
+                    "path": "",
+                    "session": "default",
+                    "socket": "/tmp/herdr.sock",
+                    "workspace_id": "wT"
+                },
+                "spec": {
+                    "transport": "local",
+                    "alias": null,
+                    "session": "default",
+                    "runtime": "herdr",
+                    "path": "",
+                    "socket": "/tmp/herdr.sock",
+                    "provenance": null,
+                    "template": null
+                }
+            })),
+        },
+        vec![ClientTab {
+            id: 7,
+            name: "yaklang".to_string(),
+            is_active: true,
+        }],
+        vec![(
+            7,
+            vec![ClientPane {
+                id: 70,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                title: "yaklang".to_string(),
+            }],
+        )],
+    );
+    let (view, cx) = mount(store, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_existing_for_tests(vec![
+                herdr_existing("yaklang", "wT"),
+                herdr_existing("yaklang", "wD"),
+            ]);
+            app.show_panel(
+                muxterm::frontend::gpui::model::panel::PanelTab::Workspaces,
+                cx,
+            );
+        })
+    });
+    let rows = cx.update(|_, cx| view.update(cx, |app, _| app.panel_rows()));
+    let open: Vec<String> = rows
+        .iter()
+        .filter_map(|row| match row {
+            PanelRow::Existing { config, .. } => Some(
+                config
+                    .workspace_id
+                    .clone()
+                    .unwrap_or_else(|| config.name.clone()),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        open,
+        vec!["wD".to_string()],
+        "同名的 wD 不能因为 wT 已打开就被吞掉：{:?}",
+        rows.iter().map(|row| row.title()).collect::<Vec<_>>()
+    );
+    assert!(
+        rows.iter().all(|row| !matches!(
+            row,
+            PanelRow::Existing { config, .. } if config.workspace_id.as_deref() == Some("wT")
+        )),
+        "已打开的 wT 本身不再作为 discovery 行重复列出"
+    );
+}
+
+/// 同名 Herdr 行各自按 workspace_id attach，谁都不能被替换成同名的另一条。
+#[gpui::test]
+fn same_named_herdr_rows_open_their_own_workspace(cx: &mut TestAppContext) {
+    use muxterm::frontend::command_queue::ClientCommand;
+    use muxterm::frontend::utils::corebridge::ClientCandidateRef;
+    let (view, cx) = mount(store_with_two_workspaces(), cx);
+    let identity = cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_existing_for_tests(vec![
+                herdr_existing("yaklang", "wT"),
+                herdr_existing("yaklang", "wD"),
+            ]);
+            app.show_panel(
+                muxterm::frontend::gpui::model::panel::PanelTab::Workspaces,
+                cx,
+            );
+            let second = app
+                .panel_rows()
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row,
+                        muxterm::frontend::gpui::chrome::panel_view::PanelRow::Existing {
+                            config,
+                            ..
+                        } if config.workspace_id.as_deref() == Some("wD")
+                    )
+                })
+                .expect("wD 行必须在列表里");
+            app.select_panel_row(second, cx);
+            app.activate_panel_row(cx);
+            app.take_commands_for_tests()
+        })
+    });
+    let request = identity
+        .iter()
+        .find_map(|command| match command {
+            ClientCommand::OpenCandidate { request } => Some(request),
+            _ => None,
+        })
+        .expect("必须发 OpenCandidate");
+    let ClientCandidateRef::Existing { identity } = &request.candidate else {
+        panic!("Existing ref: {:?}", request.candidate);
+    };
+    assert_eq!(
+        identity.workspace_id.as_deref(),
+        Some("wD"),
+        "点第二条 yaklang 必须打开它自己的 workspace，不能退回同名第一条"
     );
 }

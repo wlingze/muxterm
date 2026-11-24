@@ -87,21 +87,31 @@ impl GpuiApp {
                     if open_id == target_id {
                         return true;
                     }
+                    // 两个都带 workspace_id 但不等 = 不同 workspace，同名也不算已打开。
+                    continue;
                 }
                 let same_runtime = open.runtime == config.runtime;
                 let same_session = match (open.session.as_deref(), config.session.as_deref()) {
                     (Some(open), Some(target)) => open == target,
                     _ => false,
                 };
-                if same_runtime && same_session && open.name == config.name {
+                // 名字只能是 provisional 身份的兵：两边都有 runtime 自己的
+                // workspace_id 时，同名的另一个 workspace 就是另一个目标。
+                // Herdr 用户可以同时养两个叫 yaklang 的 worktree，把第二个当成
+                // 已打开会让面板里只剩一个（用户报障）。
+                let unidentified = open.workspace_id.is_none() && config.workspace_id.is_none();
+                if unidentified && same_runtime && same_session && open.name == config.name {
                     return true;
                 }
                 continue;
             }
             // shell 的默认名也可能叫 muxterm，但它不是同名 tmux session。
-            if self
-                .workspace_runtime(id)
-                .eq_ignore_ascii_case(config.runtime.label())
+            // 只有「没有 runtime 身份」的目标才能靠名字认：带 workspace_id 的
+            // Herdr 目标名字不唯一，同名的另一个 worktree 不是这一条。
+            if config.workspace_id.is_none()
+                && self
+                    .workspace_runtime(id)
+                    .eq_ignore_ascii_case(config.runtime.label())
                 && self.workspace_name(id).eq_ignore_ascii_case(&config.name)
             {
                 return true;
