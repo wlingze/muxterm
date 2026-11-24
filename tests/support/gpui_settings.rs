@@ -154,6 +154,25 @@ fn shortcut_manager_is_visible_and_lists_both_layout_labels(cx: &mut TestAppCont
     assert!(cx.debug_bounds("settings-shortcut-manager").is_some());
     assert!(cx.debug_bounds("settings-shortcut-search").is_some());
     assert!(cx.debug_bounds("settings-shortcut-keys-new_tab").is_some());
+    // 绑定多少、是否悬停/录制都不能改变列起点。
+    let first = cx.debug_bounds("settings-shortcut-keys-new_tab").unwrap();
+    let next = cx.debug_bounds("settings-shortcut-keys-next_tab").unwrap();
+    let rename = cx
+        .debug_bounds("settings-shortcut-keys-rename_tab")
+        .unwrap();
+    assert_eq!(first.left(), next.left());
+    assert_eq!(first.left(), rename.left());
+    assert_eq!(first.size.width, rename.size.width);
+    // 菜单专属动作（Rename Tab）只展示默认键，不能录制，也没有 Disable。
+    assert!(cx
+        .debug_bounds("settings-shortcut-disable-rename_tab")
+        .is_none());
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.settings_start_recording(KeyAction::RenameTab, cx);
+            assert_eq!(app.shortcut_recording(), None, "菜单专属动作不可录制");
+        })
+    });
     // 键位 chip 点下去就进入录制：不再需要单独的 Record 按钮。
     let keys = cx
         .debug_bounds("settings-shortcut-keys-new_tab")
@@ -211,11 +230,13 @@ fn selects_open_a_list_and_only_pick_changes_the_draft(cx: &mut TestAppContext) 
     let menu = cx
         .debug_bounds("settings-menu")
         .expect("点击下拉必须弹出列表");
-    // 面板必须真的挂在触发点下方，而不是画到窗口角上。
+    // 不是在指针处弹右键菜单：触发框左右边缘都要与面板对齐。
     assert!(
-        menu.origin.y >= trigger.origin.y,
-        "下拉面板要落在触发控件下方：menu={menu:?} trigger={trigger:?}"
+        (menu.left() - trigger.left()).abs() <= px(1.0),
+        "{menu:?} vs {trigger:?}"
     );
+    assert!((menu.right() - trigger.right()).abs() <= px(1.0));
+    assert!((menu.top() - trigger.bottom() - px(4.0)).abs() <= px(1.0));
     assert!(
         menu.size.width > px(100.0) && menu.size.height > px(20.0),
         "下拉面板尺寸不能塌成 0：{menu:?}"
@@ -254,11 +275,12 @@ fn selects_open_a_list_and_only_pick_changes_the_draft(cx: &mut TestAppContext) 
         .debug_bounds("settings-control-/theme/name")
         .expect("theme dropdown");
     cx.simulate_mouse_down(
-        trigger.center(),
+        gpui::point(trigger.right() - px(4.0), trigger.top() + px(3.0)),
         gpui::MouseButton::Left,
         gpui::Modifiers::none(),
     );
     cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("settings-menu"), Some(menu));
     let options = cx.update(|_, cx| {
         view.update(cx, |app, _| {
             let menu = app.settings_menu_state().cloned().expect("menu open");

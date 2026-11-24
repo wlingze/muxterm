@@ -44,7 +44,7 @@ pub struct SettingsMenu {
     pub query: String,
     /// 高亮项在 `options` 里的下标（不是过滤后的下标）。
     pub highlight: usize,
-    /// 面板左上角的窗口坐标（点击位置）。
+    /// 面板左上角的窗口坐标（触发控件左下角，面板再向下偏移）。
     pub anchor: (f32, f32),
     /// 面板宽度：跟随触发控件，字体面板更宽。
     pub width: f32,

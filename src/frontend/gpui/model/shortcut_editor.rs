@@ -104,10 +104,7 @@ pub fn catalog() -> Vec<ShortcutRow> {
             let Some(action) = shortcuts::builtin_action(&chord) else {
                 continue;
             };
-            let id = shortcuts::action_name(action).unwrap_or_else(|| match action {
-                KeyAction::SelectAll => "select_all".into(),
-                _ => format!("{action:?}"),
-            });
+            let id = shortcuts::shortcut_id(action);
             if let Some(row) = rows.iter_mut().find(|row| row.action == action) {
                 if !row.defaults.contains(&chord) {
                     row.defaults.push(chord);

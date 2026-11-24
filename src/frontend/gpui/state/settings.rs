@@ -100,10 +100,10 @@ impl GpuiApp {
         cx.notify();
     }
 
-    /// 点开一个下拉：把选项、当前值与点击位置一起交给 `SettingsMenu`。
+    /// 点开一个下拉：把选项、当前值与控件位置一起交给 `SettingsMenu`。
     ///
-    /// `anchor` 是窗口坐标（`MouseDownEvent.position`）；面板以它为左上角
-    /// 弹出，靠右的控件由 `anchored` 自动翻边。
+    /// `anchor` 是控件左下角的窗口坐标（由控件 prepaint 时测量），面板
+    /// 以它为左上角、向下偏移 4px 弹出；靠右的控件由 `anchored` 自动翻边。
     pub fn settings_open_menu(
         &mut self,
         path: &str,

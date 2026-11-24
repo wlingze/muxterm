@@ -598,6 +598,22 @@ pub fn action_name(action: KeyAction) -> Option<String> {
     Some(fixed.to_string())
 }
 
+/// 设置页行的稳定 id：优先用配置名；菜单专属动作没有配置名，用变体名的
+/// snake_case 兜底（`RenameTab` → `rename_tab`），保证标题与 debug selector 不出现驼峰。
+pub fn shortcut_id(action: KeyAction) -> String {
+    if let Some(name) = action_name(action) {
+        return name;
+    }
+    let mut id = String::new();
+    for ch in format!("{action:?}").chars() {
+        if ch.is_uppercase() && !id.is_empty() {
+            id.push('_');
+        }
+        id.extend(ch.to_lowercase());
+    }
+    id
+}
+
 /// 配置里的键名对齐 NSEvent：`return` 是回车，`plus`/`equal`/`minus` 是字符。
 /// 只裁空白，不能裁换行：`key = "\r"` 解出来就是一个 CR 键。
 pub fn normalized_key(raw: &str) -> String {

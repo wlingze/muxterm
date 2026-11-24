@@ -139,6 +139,7 @@ pub(super) fn field_control(
             value.as_ref().and_then(serde_json::Value::as_str),
             open,
             CONTROL_WIDTH,
+            app.settings_control_bounds.clone(),
             cx,
         ),
         ControlKind::FontPicker => {
@@ -151,11 +152,14 @@ pub(super) fn field_control(
                 .unwrap_or_else(|| tr(TextKey::SettingsFontPick));
             dropdown_shell(
                 &field.path,
-                label,
-                current.map(SharedString::from),
+                DropdownLabel {
+                    text: label,
+                    family: current.map(SharedString::from),
+                },
                 open,
                 FONT_CONTROL_WIDTH,
                 theme,
+                app.settings_control_bounds.clone(),
                 cx,
             )
         }
@@ -245,43 +249,63 @@ fn dropdown_control(
     current: Option<&str>,
     open: bool,
     width: f32,
+    bounds: ControlBounds,
     cx: &mut gpui::Context<GpuiApp>,
 ) -> AnyElement {
     let label = field.option_text(current);
     dropdown_shell(
         &field.path,
-        if label.is_empty() {
-            "—".to_string()
-        } else {
-            label
+        DropdownLabel {
+            text: if label.is_empty() {
+                "—".to_string()
+            } else {
+                label
+            },
+            family: None,
         },
-        None,
         open,
         width,
         theme,
+        bounds,
         cx,
     )
 }
 
-/// 下拉外观：文案 + chevron；点击打开面板。
+/// 下拉显示的文字与字体（字体选择器要用当前字体预览）。
+struct DropdownLabel {
+    text: String,
+    family: Option<SharedString>,
+}
+
+/// 设置页控件的测量缓存：控件路径 → 最近一帧的窗口边界。
+pub(super) type ControlBounds =
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, gpui::Bounds<gpui::Pixels>>>>;
+
+/// 下拉外观：文案 + chevron；点击弹出面板。
+///
+/// 面板贴住控件盒子（左边缘与宽度对齐、底边下方 4px），不能拿鼠标点
+/// 在哪里当锚点——那样靠右点一下，列表就会跑到控件左边去。
 fn dropdown_shell(
     path: &str,
-    label: String,
-    font_family: Option<SharedString>,
+    label: DropdownLabel,
     open: bool,
     width: f32,
     theme: &Theme,
+    bounds: ControlBounds,
     cx: &mut gpui::Context<GpuiApp>,
 ) -> AnyElement {
     let id = SharedString::from(format!("settings-control-{path}"));
     let debug = format!("settings-control-{path}");
     let path = path.to_string();
-    div()
+    let measure_path = path.clone();
+    let click_path = path.clone();
+    let measured = bounds.clone();
+    let click_bounds = bounds;
+    let trigger = div()
         .id(id)
         .debug_selector(move || debug)
-        .flex_none()
-        .w(px(width))
-        .h(px(FIELD_HEIGHT))
+        .w_full()
+        .h_full()
         .flex()
         .items_center()
         .justify_between()
@@ -297,31 +321,46 @@ fn dropdown_shell(
             MouseButton::Left,
             cx.listener(move |app, event: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                let position = event.position;
-                app.settings_open_menu(
-                    &path,
-                    (f32::from(position.x), f32::from(position.y)),
-                    width,
-                    cx,
-                );
+                let anchor = click_bounds
+                    .borrow()
+                    .get(&click_path)
+                    .map(|bounds| (f32::from(bounds.left()), f32::from(bounds.bottom())))
+                    .unwrap_or((f32::from(event.position.x), f32::from(event.position.y)));
+                app.settings_open_menu(&click_path, anchor, width, cx);
             }),
         )
         .child({
-            let label = div()
+            let text = div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .text_size(px(12.5))
-                .child(SharedString::from(label));
-            match font_family {
-                Some(family) => label.font(gpui::font(family)),
-                None => label,
+                .child(SharedString::from(label.text));
+            match label.family {
+                Some(family) => text.font(gpui::font(family)),
+                None => text,
             }
         })
         .child(icons::icon_element(
             IconSpec::with_size(Icon::ChevronDown, theme.muted, 11.0),
             12.0,
-        ))
+        ));
+    div()
+        .relative()
+        .flex_none()
+        .w(px(width))
+        .h(px(FIELD_HEIGHT))
+        .child(trigger)
+        .child(
+            gpui::canvas(
+                move |bounds, _, _| {
+                    measured.borrow_mut().insert(measure_path.clone(), bounds);
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .inset_0(),
+        )
         .into_any_element()
 }
 
@@ -630,7 +669,7 @@ pub(super) fn menu_panel(
             gpui::anchored()
                 .position_mode(gpui::AnchoredPositionMode::Window)
                 .position(gpui::point(px(anchor.0), px(anchor.1)))
-                .offset(gpui::point(px(0.0), px(6.0)))
+                .offset(gpui::point(px(0.0), px(4.0)))
                 .child(panel),
         )
         .into_any_element(),
