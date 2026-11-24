@@ -152,15 +152,26 @@ impl Render for GpuiApp {
             sidebar_width,
             top_chrome + if bar_on_top { STATUS_BAR_HEIGHT } else { 0.0 },
         );
+        let mut pane_rects: Vec<(u32, Rect)> = Vec::new();
         if let Some(layout) = self.layout() {
-            for (pane_id, rect) in pane_grid::pane_rects(&layout, area) {
+            if self.pane_resize.is_none() {
+                self.prune_pane_ratio_overrides(&layout);
+            }
+            let overrides = self.effective_pane_overrides();
+            for (pane_id, rect) in pane_grid::pane_rects_with(&layout, area, &overrides) {
                 let cols = (rect.max_width() / cell_width).floor().max(1.0) as u16;
                 let rows = (rect.max_height() / cell_height).floor().max(1.0) as u16;
                 sizes.push((pane_id, cols, rows));
+                pane_rects.push((pane_id, rect));
                 panes.push(self.render_pane(pane_id, rect, content_origin, cx));
             }
         }
-        self.apply_sizes(&sizes);
+        self.remember_pane_grid(content_origin, area, &pane_rects);
+        // 拖分隔条时只改预览：等松手的一帧再按新格子 resize PTY，
+        // 否则每个鼠标移动都会给每个 pane 发一次 resize。
+        if self.pane_resize.is_none() {
+            self.apply_sizes(&sizes);
+        }
         // 窗口级网格：tmux 控制 client 的首屏 seed 要等这一条。
         self.apply_client_size(
             (main_width / cell_width).floor().max(2.0) as u16,
@@ -230,6 +241,8 @@ impl Render for GpuiApp {
                                     // 所以 pane 之间看得到一条 chrome 色，而不是连成一片。
                                     .bg(theme.chrome_bg)
                                     .children(panes)
+                                    .children(self.render_pane_dividers(area, &theme, cx))
+                                    .child(self.render_pane_interaction_overlay(&theme, cx))
                                     .children(self.render_pane_menu(area, cx))
                                     .children(self.render_panel(window, cx))
                                     .children(self.render_composer(cx))

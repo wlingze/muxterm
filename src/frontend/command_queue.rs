@@ -33,6 +33,16 @@ pub enum ClientCommand {
         cols: u16,
         rows: u16,
     },
+    /// 分隔条拖动提交：改某个 pane 所在 split 的 first 轴尺寸（字符格）。
+    ///
+    /// 只有自己维护布局树的后端（`SharedClientResize`）需要这条；本地
+    /// shell 的 pane 尺寸本来由前端每帧的 `Resize` 驱动。
+    ResizePaneAxis {
+        workspace_id: Option<String>,
+        pane_id: u32,
+        horizontal: bool,
+        size: u16,
+    },
     ActivateWorkspace(String),
     CloseWorkspace(String),
     /// 用户看到了某个 pane：让 Core 记已读（不改变 Runtime 状态）。
@@ -201,6 +211,24 @@ fn dispatch(client: &FfiClient, command: ClientCommand) -> i32 {
             workspace_id,
             pane_id,
         } => client.workspace_attention_on_became_visible(&workspace_id, pane_id),
+        ClientCommand::ResizePaneAxis {
+            workspace_id,
+            pane_id,
+            horizontal,
+            size,
+        } => {
+            let axis = if horizontal {
+                crate::frontend::utils::corebridge::ClientResizeAxis::Horizontal
+            } else {
+                crate::frontend::utils::corebridge::ClientResizeAxis::Vertical
+            };
+            match workspace_id {
+                Some(workspace_id) => {
+                    client.resize_workspace_pane_axis(&workspace_id, pane_id, axis, size)
+                }
+                None => client.resize_pane_axis(pane_id, axis, size),
+            }
+        }
         ClientCommand::ConfigApply { path, value } => {
             match client.config_apply_path(&path, value) {
                 Ok(_) => 0,

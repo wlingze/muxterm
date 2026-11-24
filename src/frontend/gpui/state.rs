@@ -55,6 +55,8 @@ mod picker;
 mod menu_bar_state;
 #[path = "state/palette_actions.rs"]
 mod palette_actions;
+#[path = "state/pane_drag.rs"]
+mod pane_drag_state;
 #[path = "state/settings.rs"]
 mod settings_state;
 #[path = "state/shortcuts.rs"]
@@ -120,6 +122,16 @@ pub struct GpuiApp {
     pub(crate) mouse_press: Option<(u32, Button)>,
     /// 上一次上报给应用的移动格子：xterm 只在跨格时报 motion（1002/1003）。
     mouse_motion_cell: Option<(u32, usize, usize)>,
+    /// 正在拖动的分隔条（`None` = 没在拖）。
+    pub(crate) pane_resize: Option<crate::frontend::gpui::model::pane_drag::PaneResizeDrag>,
+    /// 从标题条拖动的 pane（交换位置 / 移去新 tab）。
+    pub(crate) pane_drag: Option<crate::frontend::gpui::model::pane_drag::PaneDrag>,
+    /// 后端还没回显的拖拽比例（按 split 的 first 边缘 pane 识别）。
+    pub(crate) pane_ratio_overrides: Vec<crate::frontend::gpui::chrome::pane_grid::RatioOverride>,
+    /// 上一帧 pane 网格的窗口原点、区域与命中矩形（鼠标拖拽用）。
+    pane_grid_origin: (f32, f32),
+    pane_grid_area: crate::frontend::gpui::chrome::pane_grid::Rect,
+    pane_grid_rects: Vec<(u32, crate::frontend::gpui::chrome::pane_grid::Rect)>,
     /// Command 是否按住：按住时悬停链接画下划线（对应 macOS 惯例）。
     command_down: bool,
     /// 鼠标最后一次落在哪一格；按住/松开 Command 时用它重画链接反馈。
@@ -363,6 +375,12 @@ impl GpuiApp {
             wheel_accumulators: HashMap::new(),
             mouse_press: None,
             mouse_motion_cell: None,
+            pane_resize: None,
+            pane_drag: None,
+            pane_ratio_overrides: Vec::new(),
+            pane_grid_origin: (0.0, 0.0),
+            pane_grid_area: crate::frontend::gpui::chrome::pane_grid::Rect::new(0.0, 0.0, 0.0, 0.0),
+            pane_grid_rects: Vec::new(),
             command_down: false,
             hover_cell: None,
             focus_handle: cx.focus_handle(),
@@ -1236,6 +1254,12 @@ impl GpuiApp {
             wheel_accumulators: HashMap::new(),
             mouse_press: None,
             mouse_motion_cell: None,
+            pane_resize: None,
+            pane_drag: None,
+            pane_ratio_overrides: Vec::new(),
+            pane_grid_origin: (0.0, 0.0),
+            pane_grid_area: crate::frontend::gpui::chrome::pane_grid::Rect::new(0.0, 0.0, 0.0, 0.0),
+            pane_grid_rects: Vec::new(),
             command_down: false,
             hover_cell: None,
             focus_handle: cx.focus_handle(),
@@ -1645,7 +1669,10 @@ impl GpuiApp {
     /// 与 `showActionMenu`（菜单打开时标题条保持可见）。
     pub fn shows_pane_title(&self, pane_id: u32) -> bool {
         crate::frontend::gpui::model::pane_title::shows_title_bar(self.visible_pane_count())
-            && (self.pane_title_hover == Some(pane_id)
+            // 拖动 pane 时所有标题条都留出来：它们是落点提示，也让用户
+            // 看得到自己从哪一块开始拖。
+            && (self.pane_drag.is_some()
+                || self.pane_title_hover == Some(pane_id)
                 || self
                     .pane_menu
                     .as_ref()

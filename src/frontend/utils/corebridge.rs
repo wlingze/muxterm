@@ -2489,6 +2489,15 @@ impl CoreBridge {
         unsafe { ffi::muxterm_resize_pane(self.handle.as_ptr(), pane_id, cols, rows) }
     }
 
+    /// 分隔条拖动：把某个 pane 所在 split 的 first 轴尺寸改成 `size` 字符格。
+    pub fn resize_pane_axis(&self, pane_id: u32, axis: ClientResizeAxis, size: u16) -> i32 {
+        let axis = match axis {
+            ClientResizeAxis::Horizontal => ffi::DIR_HORIZONTAL,
+            ClientResizeAxis::Vertical => ffi::DIR_VERTICAL,
+        };
+        unsafe { ffi::muxterm_resize_pane_axis(self.handle.as_ptr(), pane_id, axis, size) }
+    }
+
     pub fn status_subscription_active(&self) -> bool {
         unsafe { ffi::muxterm_status_subscription_active(self.handle.as_ptr()) != 0 }
     }

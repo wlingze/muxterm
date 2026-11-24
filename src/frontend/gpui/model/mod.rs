@@ -23,6 +23,7 @@ pub mod machine_inventory;
 pub mod menu;
 pub mod menu_bar;
 pub mod pane_dimming;
+pub mod pane_drag;
 pub mod pane_menu;
 pub mod pane_navigation;
 pub mod pane_title;

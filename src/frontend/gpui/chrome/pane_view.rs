@@ -249,6 +249,19 @@ impl GpuiApp {
                     .text_size(px(11.0))
                     .when(focused, |this| this.text_color(theme.accent))
                     .when(!focused, |this| this.text_color(theme.muted))
+                    // 按住标题条拖动：落回自己取消，落到别的 pane 交换，落到
+                    // 分隔条/空白移去新 tab（对照 Swift `PaneTitleBarView.mouseDown`）。
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.begin_pane_drag(
+                                pane_id,
+                                (f32::from(event.position.x), f32::from(event.position.y)),
+                                cx,
+                            );
+                        }),
+                    )
                     .child(div().overflow_hidden().child(SharedString::from(title)))
                     .child(
                         div()
