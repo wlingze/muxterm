@@ -4446,6 +4446,8 @@ fn dragging_the_sidebar_divider_resizes_the_sidebar(cx: &mut TestAppContext) {
 }
 
 // 几何与拖动回归挂同一个真实 GpuiApp，无需启动系统窗口。
+#[path = "support/gpui_pane_layout.rs"]
+mod pane_layout_regressions;
 #[path = "support/gpui_sidebar_layout.rs"]
 mod sidebar_layout_regressions;
 

@@ -3,6 +3,13 @@
 //! 移植自 `chrome/PaneResizeMath.swift`。AppKit 与 gpui 共用同一套规则，
 //! 所以这里只放纯数值函数，两边渲染层各自调用。
 
+/// 分屏之间留出的拖拽带宽度。
+///
+/// 对照 macOS `PaneTitleBarGeometry.dividerLength`：Swift 的相邻 pane 之间有一条
+/// 6pt 的 `DividerHandleView`（底下是 `windowBackgroundColor`），所以两个终端
+/// **不贴边**。gpui 之前让 pane 直接相邻，看起来比 Swift 挤。
+pub const DIVIDER_LENGTH: f32 = 6.0;
+
 /// 比例下限：0.05，避免某个 pane 被压成零宽/零高。
 pub const MINIMUM_RATIO: f64 = 0.05;
 /// 比例上限：0.95。

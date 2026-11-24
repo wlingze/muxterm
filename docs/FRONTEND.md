@@ -156,6 +156,14 @@ AppWindow
   tmux zoom 时退回当前 tab 的完整快照顺序；结果永远是显式的 `SwitchPane(pane)`，
   不交给 Core 的全局 active pane 推断（否则分屏后可能跳到别的 tab / 没有目标）。
   zoom 中切换会先退出 zoom，再对目标 pane 重新全屏。
+- 分屏尺寸：6pt 分隔带就是拖动命中区（视觉只画 1px），左右分屏是 ↔ 光标、上下分屏是 ↕。
+  按下后整窗接管 move/up；拖动只改前端预览，松手才提交 `ResizePaneAxis`（first 子树最靠
+  分隔条的边缘 pane + 轴 + 字符格）。只有 `SharedClientResize` 后端需要这条命令；本地 shell
+  的格子本来由每帧 `Resize` 驱动，比例留在 `pane_ratio_overrides` 里，Core 回显后自动回收。
+  拖动期间不发 PTY resize，避免每个鼠标移动都重排所有 pane。
+- 调整 pane 位置：按住 pane 标题条拖动。落到另一个 pane 上交换（`SwapPane`），落到分隔带 /
+  空白移去新 tab（`BreakPane`，受 `MultiTab` 能力约束），落回自己取消；4pt 以内只算点击，
+  拖动中所有标题条保持可见，落点 pane 有强调色描边。
 - 本机 shell 退出：`shell` + `local`、状态 `exited`、且没有 tab/pane 时，前端自动补一次
   `NewTab`（只发一次，Core 回包后复位），窗口始终留着一个活着的本机 shell。
 - 关闭：close workspace 是 Scene 的唯一销毁点。detach ≠ destroy。
