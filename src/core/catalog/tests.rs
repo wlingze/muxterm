@@ -23,6 +23,75 @@ use crate::workspace::{
     PaneTemplate, TabTemplate, TemplateLayout, TemplateName, TemplateRegistry, WorkspaceTemplate,
 };
 
+/// 同名 Herdr workspace：身份靠 workspace_id，绝不退回「同名的那一个」。
+///
+/// 用户报障：herdr 里两个 yaklang worktree，muxterm 只认得其中一个。
+#[test]
+fn resolve_existing_candidate_matches_herdr_workspace_id_not_name() {
+    let mut catalog = Catalog::new();
+    let mut connections = ConnectionRegistry::new();
+    catalog.register_transport(Box::new(MockTransport {
+        id: "local",
+        name: "Local",
+        connects: Arc::new(AtomicUsize::new(0)),
+        fail: false,
+        targets: vec![TargetInfo::new("", "local")],
+    }));
+    let candidate = |workspace_id: &str| ExistingCandidate {
+        runtime_id: "herdr".into(),
+        transport_id: "local".into(),
+        target: String::new(),
+        namespace: Some("default".into()),
+        name: "yaklang".into(),
+        extra: workspace_id.into(),
+        session: Some("default".into()),
+        socket: Some("/tmp/herdr.sock".into()),
+        workspace_id: Some(workspace_id.into()),
+    };
+    catalog.register_runtime(Box::new(MockDriver {
+        id: "herdr",
+        name: "herdr",
+        accepted: &["local"],
+        support: &[],
+        listed: vec![candidate("wT"), candidate("wD")],
+        list_err: false,
+        opened: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let request = |workspace_id: &str| OpenRequest {
+        candidate: CandidateRef::Existing {
+            identity: ExistingCandidateRef {
+                runtime_id: "herdr".into(),
+                transport_id: "local".into(),
+                target: String::new(),
+                session: Some("default".into()),
+                socket: Some("/tmp/herdr.sock".into()),
+                workspace_id: Some(workspace_id.into()),
+            },
+        },
+        intent: ResolveIntent::AttachOnly,
+        template: None,
+        activate: true,
+    };
+
+    let resolved = catalog
+        .resolve_open_request(&mut connections, &request("wD"), &[])
+        .expect("wD 必须能解析");
+    assert_eq!(
+        resolved.canonical.workspace_id.as_deref(),
+        Some("wD"),
+        "同名两候选时不能挂到 wT"
+    );
+
+    let error = catalog
+        .resolve_open_request(&mut connections, &request("wZ"), &[])
+        .expect_err("已消失的 workspace_id 不能退回同名候选");
+    assert!(
+        matches!(error, ResolveError::ExistingCandidateNotFound { .. }),
+        "必须是明确的 NoMatch：{error:?}"
+    );
+}
+
 #[test]
 fn existing_herdr_descriptor_does_not_use_workspace_id_as_project_path() {
     let candidate = ExistingCandidate {
