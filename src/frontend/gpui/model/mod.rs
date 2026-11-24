@@ -38,6 +38,7 @@ pub mod search;
 pub mod selection;
 pub mod selection_menu;
 pub mod settings;
+pub mod settings_menu;
 pub mod shortcut_editor;
 pub mod shortcuts;
 pub mod sidebar;

@@ -6,7 +6,7 @@
 //!
 //! 这样菜单是数据、不是副作用：`main_menu()` 可以在任何平台跑测试。
 
-use super::shortcuts::KeyAction;
+use super::shortcuts::{AppearanceMode, KeyAction};
 
 /// 一条菜单的标题 + 条目。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +138,16 @@ fn key_for(label: &str) -> Option<crate::frontend::utils::i18n::TextKey> {
         "Attention" => TextKey::PanelTabAttention,
         "Tab Bar on Top" => TextKey::MenuTabBarTop,
         "Tab Bar on Bottom" => TextKey::MenuTabBarBottom,
+        // 设置菜单：所有设置入口都在这里，状态栏不再挂齿轮。
+        "Settings" => TextKey::MenuSettings,
+        "Appearance & Theme…" => TextKey::MenuSettingsAppearance,
+        "Font…" => TextKey::MenuSettingsFont,
+        "Keyboard Shortcuts…" => TextKey::MenuSettingsShortcuts,
+        "Projects…" => TextKey::MenuSettingsProjects,
+        "All Settings…" => TextKey::MenuSettingsAll,
+        "Light Appearance" => TextKey::MenuAppearanceLight,
+        "Dark Appearance" => TextKey::MenuAppearanceDark,
+        "Follow System" => TextKey::MenuAppearanceSystem,
         _ => return None,
     })
 }
@@ -177,6 +187,8 @@ pub struct MenuState {
     pub has_selection: bool,
     /// 有活动 pane（大部分 pane 动作可用）。
     pub has_pane: bool,
+    /// 当前外观偏好（`Settings ▸ Appearance` 的勾选）。
+    pub appearance: AppearanceMode,
 }
 
 impl Default for MenuState {
@@ -185,11 +197,12 @@ impl Default for MenuState {
             tab_bar_on_top: false,
             has_selection: false,
             has_pane: true,
+            appearance: AppearanceMode::System,
         }
     }
 }
 
-/// macOS 主菜单：App / File / Window / Edit / View，顺序与 Swift 一致。
+/// macOS 主菜单：App / File / Window / Edit / View / Settings。
 pub fn main_menu() -> Vec<Menu> {
     main_menu_with(MenuState::default())
 }
@@ -202,6 +215,7 @@ pub fn main_menu_with(state: MenuState) -> Vec<Menu> {
         window_menu(state),
         edit_menu(state),
         view_menu(state),
+        settings_menu(state),
     ]
 }
 
@@ -537,6 +551,78 @@ fn view_menu(state: MenuState) -> Menu {
     }
 }
 
+/// 设置菜单：所有设置入口都在这里（用户要求把状态栏齿轮去掉，
+/// 功能放进菜单栏）。每一项直接打开独立设置窗口并落在对应分区。
+fn settings_menu(state: MenuState) -> Menu {
+    use AppearanceMode::*;
+    Menu {
+        title: "Settings".to_string(),
+        entries: vec![
+            item(
+                "Appearance & Theme…",
+                KeyAction::OpenSettingsSection(super::shortcuts::SettingsSection::Appearance),
+                None,
+                false,
+                true,
+            ),
+            item(
+                "Font…",
+                KeyAction::OpenSettingsSection(super::shortcuts::SettingsSection::Font),
+                None,
+                false,
+                true,
+            ),
+            item(
+                "Keyboard Shortcuts…",
+                KeyAction::OpenSettingsSection(super::shortcuts::SettingsSection::Shortcuts),
+                None,
+                false,
+                true,
+            ),
+            item(
+                "Projects…",
+                KeyAction::OpenSettingsSection(super::shortcuts::SettingsSection::Projects),
+                None,
+                false,
+                true,
+            ),
+            MenuEntry::Separator,
+            // 外观偏好做成互斥勾选：点一下就生效，不必再进设置页。
+            item(
+                "Light Appearance",
+                KeyAction::Appearance(Light),
+                None,
+                state.appearance == Light,
+                true,
+            ),
+            item(
+                "Dark Appearance",
+                KeyAction::Appearance(Dark),
+                None,
+                state.appearance == Dark,
+                true,
+            ),
+            item(
+                "Follow System",
+                KeyAction::Appearance(System),
+                None,
+                state.appearance == System,
+                true,
+            ),
+            MenuEntry::Separator,
+            // ⌘, 已经挂在 app 菜单的 Preferences… 上；这里不再重复注册同一个
+            // key equivalent（AppKit 会把两次注册当成冲突）。
+            item(
+                "All Settings…",
+                KeyAction::OpenSettingsSection(super::shortcuts::SettingsSection::All),
+                None,
+                false,
+                true,
+            ),
+        ],
+    }
+}
+
 fn item(
     label: &str,
     action: KeyAction,
@@ -582,12 +668,55 @@ mod tests {
             .unwrap_or_else(|| panic!("{title} 里没有 {label}"))
     }
 
-    /// 对照 `AppDelegate.buildMenu`：五条菜单，顺序固定。
+    /// 对照 `AppDelegate.buildMenu`：菜单顺序固定，末尾新增 Settings。
     #[test]
     fn menu_order_matches_the_swift_builder() {
         let menus = main_menu();
         let titles: Vec<&str> = menus.iter().map(|menu| menu.title.as_str()).collect();
-        assert_eq!(titles, vec!["Muxterm", "File", "Window", "Edit", "View"]);
+        assert_eq!(
+            titles,
+            vec!["Muxterm", "File", "Window", "Edit", "View", "Settings"]
+        );
+    }
+
+    /// 设置入口全在菜单栏：Appearance / Font / Shortcuts / Projects / All。
+    #[test]
+    fn settings_menu_carries_every_settings_entry() {
+        let menus = main_menu();
+        let entries = labels(find(&menus, "Settings"));
+        for label in [
+            "Appearance & Theme…",
+            "Font…",
+            "Keyboard Shortcuts…",
+            "Projects…",
+            "All Settings…",
+        ] {
+            assert!(entries.contains(&label.to_string()), "缺少 {label}");
+        }
+        // ⌘, 只注册在 app 菜单；Settings 菜单里保留入口但不重复挂键。
+        assert!(find_item(&menus, "Settings", "All Settings…").key.is_none());
+    }
+
+    /// 外观三项互斥：勾选跟着 `theme.name` 走。
+    #[test]
+    fn appearance_items_tick_exactly_one() {
+        for (mode, label) in [
+            (AppearanceMode::Light, "Light Appearance"),
+            (AppearanceMode::Dark, "Dark Appearance"),
+            (AppearanceMode::System, "Follow System"),
+        ] {
+            let menus = main_menu_with(MenuState {
+                appearance: mode,
+                ..MenuState::default()
+            });
+            for other in ["Light Appearance", "Dark Appearance", "Follow System"] {
+                assert_eq!(
+                    find_item(&menus, "Settings", other).checked,
+                    other == label,
+                    "{other}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -90,6 +90,8 @@ pub struct GpuiApp {
     pub(crate) shortcuts: crate::frontend::gpui::model::shortcut_editor::ShortcutMap,
     pub(crate) shortcut_editor: crate::frontend::gpui::model::shortcut_editor::ShortcutEditor,
     pub(crate) qwerty_labels: bool,
+    /// `[theme] name` 的当前值（菜单 `Settings ▸ Appearance` 的勾选依据）。
+    pub(crate) theme_name: String,
     store: ViewStore,
     commands: CommandQueue,
     surfaces: HashMap<SurfaceKey, Surface>,
@@ -153,6 +155,8 @@ pub struct GpuiApp {
     pub(crate) settings_focus: SettingsFocus,
     /// 正在输入的文本字段；`None` 表示没有编辑中的值。
     pub(crate) settings_edit: Option<SettingsEdit>,
+    /// 设置页里打开着的下拉选择面板（点击控件时创建）。
+    pub(crate) settings_menu: Option<crate::frontend::gpui::model::settings_menu::SettingsMenu>,
     /// 有未保存修改时按 Esc / 取消：等用户确认「放弃修改」。
     pub(crate) settings_discard_pending: bool,
     /// 刚写过配置，下一轮事件泵要重读主题 / 语言 / 状态栏模式。
@@ -369,6 +373,8 @@ impl GpuiApp {
             settings_draft: crate::frontend::gpui::model::settings::SettingsDraft::default(),
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
+            settings_menu: None,
+            theme_name: String::new(),
             settings_discard_pending: false,
             key_consumed: false,
             ime_deferred: false,
@@ -466,6 +472,10 @@ impl GpuiApp {
         self.apply_shortcut_values(&snapshot.values);
         let theme = theme_from_snapshot(snapshot);
         self.show_title_bar = ui_config_from_snapshot(snapshot).show_title_bar;
+        self.theme_name = snapshot.values["theme"]["name"]
+            .as_str()
+            .unwrap_or("system")
+            .to_string();
         self.cell = (theme.cell_width(), theme.cell_height());
         self.configured_font_size = theme.font_size;
         self.theme = theme;
@@ -1235,6 +1245,8 @@ impl GpuiApp {
             settings_draft: crate::frontend::gpui::model::settings::SettingsDraft::default(),
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
+            settings_menu: None,
+            theme_name: String::new(),
             settings_discard_pending: false,
             key_consumed: false,
             ime_deferred: false,
@@ -2272,38 +2284,12 @@ impl GpuiApp {
                 self.select_workspace(target, cx);
                 true
             }
-            KeyAction::OpenSettings => {
-                if let Some(handle) = self.settings_window {
-                    if handle
-                        .update(cx, |_, window, _| window.activate_window())
-                        .is_ok()
-                    {
-                        return true;
-                    }
-                    self.settings_window = None;
-                }
-                if self.settings_open {
-                    return true;
-                }
-                // manifest 与当前值都来自 Core 的一次 describe；拿不到就开空窗口，
-                // 不编造一份配置树。无头测试用 `open_settings` 直接注入。
-                let snapshot = self
-                    .pump
-                    .as_ref()
-                    .and_then(|pump| pump.client().config_describe().ok());
-                match snapshot {
-                    Some(snapshot) => self.open_settings(&snapshot.manifest, &snapshot.values, cx),
-                    None => {
-                        self.open_settings(
-                            &serde_json::json!({ "groups": [] }),
-                            &serde_json::json!({}),
-                            cx,
-                        );
-                    }
-                }
-                if self.pump.is_some() {
-                    let _ = self.detach_settings_window(cx);
-                }
+            KeyAction::OpenSettings => self.open_settings_action(None, cx),
+            KeyAction::OpenSettingsSection(section) => {
+                self.open_settings_action(section.category(), cx)
+            }
+            KeyAction::Appearance(mode) => {
+                self.set_appearance(mode, cx);
                 true
             }
             KeyAction::OpenComposer => {
@@ -2932,6 +2918,7 @@ impl GpuiApp {
         // 与 Swift 一致：打开时键盘在搜索框，⭣ 才落到字段。
         self.settings_focus = SettingsFocus::Search;
         self.settings_edit = None;
+        self.settings_menu = None;
         self.settings_discard_pending = false;
         self.shortcut_editor = Default::default();
         self.settings_error = None;
@@ -2953,6 +2940,7 @@ impl GpuiApp {
         self.sync_native_shortcuts();
         self.settings_focus = SettingsFocus::Field(0);
         self.settings_edit = None;
+        self.settings_menu = None;
         self.settings_discard_pending = false;
         cx.notify();
     }
@@ -3171,6 +3159,40 @@ impl GpuiApp {
         self.settings_adjust_field(delta, cx);
     }
 
+    /// 按路径焦点化字段（点击行 / 控件时用，调用方不必自己算下标）。
+    pub fn settings_focus_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .settings_fields()
+            .iter()
+            .position(|field| field.path == path)
+        {
+            self.settings_focus_field(index, cx);
+        }
+    }
+
+    /// 按路径改一格：数字步进按钮与开关都走这里。
+    pub fn settings_step_path(&mut self, path: &str, delta: i32, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .settings_fields()
+            .iter()
+            .position(|field| field.path == path)
+        {
+            self.settings_cycle_field(index, delta, cx);
+        }
+    }
+
+    /// 鼠标移到下拉面板的某一行：高亮跟随（键盘和鼠标共用一份高亮）。
+    pub fn settings_hover_menu(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(menu) = self.settings_menu.as_mut() else {
+            return;
+        };
+        if menu.highlight == index || index >= menu.options.len() {
+            return;
+        }
+        menu.highlight = index;
+        cx.notify();
+    }
+
     /// 左右键 / 空格：开关取反、枚举循环、数字按方向加减。
     fn settings_adjust_field(&mut self, delta: i32, cx: &mut Context<Self>) {
         use crate::frontend::gpui::model::settings::ControlKind;
@@ -3208,8 +3230,14 @@ impl GpuiApp {
                     .as_ref()
                     .and_then(serde_json::Value::as_f64)
                     .unwrap_or(0.0);
-                let step = if delta < 0 { -1.0 } else { 1.0 };
-                let next = (number + step).max(0.0);
+                // 步长按字段：字距 0.1、防抖 50ms、其余 1。都夹在 0 以上。
+                let magnitude = match field.path.as_str() {
+                    "/font/line_spacing" | "/font/column_spacing" => 0.1,
+                    "/attention/debounce_ms" => 50.0,
+                    _ => 1.0,
+                };
+                let step = if delta < 0 { -magnitude } else { magnitude };
+                let next = ((number + step).max(0.0) * 100.0).round() / 100.0;
                 serde_json::json!(next)
             }
             _ => return,
@@ -3397,6 +3425,12 @@ impl GpuiApp {
                 "enter" => self.settings_confirm_discard(cx),
                 _ => {}
             }
+            return;
+        }
+        // 快捷键页的搜索框：Esc 先退出搜索，不要直接关掉整个设置窗口。
+        if self.shortcut_editor.searching && keystroke.key == "escape" {
+            self.shortcut_editor.searching = false;
+            cx.notify();
             return;
         }
         match keystroke.key.as_str() {
@@ -4632,6 +4666,19 @@ impl GpuiApp {
         };
         if let Some(key) = physical_key {
             chord.key = key.to_string();
+        }
+        // 设置页的下拉面板（字体搜索 / 主题列表）先吃按键：切换页面时
+        // 设置可能以浮层形态挂在主窗口（无头测试走的就是这条路径）。
+        if self.settings_open && self.settings_menu.is_some() {
+            let settings_window = window
+                .window_handle()
+                .downcast::<crate::frontend::gpui::chrome::settings_window::SettingsWindow>()
+                .is_some();
+            if (!self.settings_detached || settings_window) && self.settings_menu_key(keystroke, cx)
+            {
+                cx.stop_propagation();
+                return;
+            }
         }
         if self.settings_open
             && self.shortcut_editor.recording.is_some()

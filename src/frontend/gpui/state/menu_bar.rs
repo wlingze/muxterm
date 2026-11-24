@@ -19,6 +19,9 @@ impl crate::frontend::gpui::state::GpuiApp {
                 == crate::frontend::gpui::chrome::tab_bar_view::TabBarPosition::Top,
             has_selection: self.selection.is_some(),
             has_pane: self.focused_pane.is_some(),
+            appearance: crate::frontend::gpui::model::shortcuts::AppearanceMode::from_config(
+                &self.theme_name,
+            ),
         }
     }
 
