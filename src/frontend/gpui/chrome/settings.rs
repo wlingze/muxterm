@@ -386,7 +386,11 @@ fn category_page(
         let group = FieldGroup::of(&field.path);
         let row = controls::field_row(field, index, focused == Some(index), app, theme, cx);
         match groups.iter_mut().find(|(existing, _)| *existing == group) {
-            Some((_, rows)) => rows.push(row),
+            Some((_, rows)) => {
+                // 同一张卡片里的行用细线分开，页面之间有清楚的阅读节奏。
+                rows.push(controls::row_separator(theme));
+                rows.push(row);
+            }
             None => groups.push((group, vec![row])),
         }
     }
@@ -481,7 +485,7 @@ fn page_shell(category: &SettingsCategory, theme: &Theme, body: AnyElement) -> A
         .into_any_element()
 }
 
-fn section_heading(title: &str, theme: &Theme) -> AnyElement {
+pub(super) fn section_heading(title: &str, theme: &Theme) -> AnyElement {
     div()
         .pb(px(6.0))
         .text_size(px(11.0))

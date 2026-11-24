@@ -44,8 +44,8 @@ pub(super) fn projects(
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .min_h(px(56.0))
-                .px(px(16.0))
+                .min_h(px(58.0))
+                .px(px(18.0))
                 .py(px(10.0))
                 // 最后一行不画分隔线：卡片自己有描边。
                 .when(index + 1 < total, |style| style.border_b_1())
@@ -97,12 +97,14 @@ pub(super) fn projects(
         .flex()
         .flex_col()
         .gap(px(12.0))
-        .child(
-            div()
+        .child(controls::card(
+            theme,
+            vec![div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(12.0))
+                .p(px(12.0))
                 .child(
                     div()
                         .flex_1()
@@ -122,8 +124,9 @@ pub(super) fn projects(
                     theme,
                     cx,
                     |app, cx| app.settings_edit_project(None, cx),
-                )),
-        )
+                ))
+                .into_any_element()],
+        ))
         .child(controls::card(theme, {
             if rows.is_empty() {
                 vec![div()
@@ -148,6 +151,10 @@ pub(super) fn shortcuts(
     theme: &Theme,
     cx: &mut gpui::Context<GpuiApp>,
 ) -> AnyElement {
+    /// 键位列固定宽度：不同行绑定数量不同，列也不能左右跳。
+    const KEYS_COLUMN: f32 = 168.0;
+    /// 行尾操作区固定宽度：悬停时出现 Restore / Disable 也不挤动键位。
+    const ACTIONS_COLUMN: f32 = 104.0;
     let map = shortcut_editor::ShortcutMap::from_values(app.settings_draft.values());
     let overrides = app
         .settings_value("/shortcuts/overrides")
@@ -162,6 +169,8 @@ pub(super) fn shortcuts(
     for row in rows {
         let action = row.action;
         let id = row.id.clone();
+        // 菜单专属动作不在配置文件里，只展示默认键。
+        let configurable = crate::frontend::gpui::model::shortcuts::action_name(action).is_some();
         let recording = app.shortcut_editor.recording == Some(action);
         let customized = overrides
             .as_array()
@@ -209,7 +218,7 @@ pub(super) fn shortcuts(
         let disable_action = action;
         let restore_action = action;
         let mut trailing: Vec<AnyElement> = Vec::new();
-        if customized && !recording {
+        if configurable && customized && !recording {
             trailing.push(row_button(
                 format!("settings-shortcut-restore-{id}"),
                 settings::localized("settings_shortcut_restore", "Restore"),
@@ -218,7 +227,7 @@ pub(super) fn shortcuts(
                 move |app, cx| app.settings_restore_shortcut(restore_action, cx),
             ));
         }
-        if !recording {
+        if configurable && !recording {
             trailing.push(row_button(
                 format!("settings-shortcut-disable-{id}"),
                 settings::localized("settings_shortcut_disable", "Disable"),
@@ -238,7 +247,7 @@ pub(super) fn shortcuts(
             .items_center()
             .gap(px(12.0))
             .min_h(px(44.0))
-            .px(px(16.0))
+            .px(px(18.0))
             .py(px(8.0))
             .border_b_1()
             .border_color(theme.border)
@@ -248,13 +257,16 @@ pub(super) fn shortcuts(
                     ..theme.accent
                 })
             })
-            .hover(|style| style.bg(theme.active_bg))
+            .when(configurable, |style| {
+                style.hover(|style| style.bg(theme.active_bg))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.5))
+                    .text_color(if configurable { theme.fg } else { theme.muted })
                     .child(row.title.clone()),
             )
             .child(
@@ -264,25 +276,29 @@ pub(super) fn shortcuts(
                         let id = id.clone();
                         move || format!("settings-shortcut-keys-{id}")
                     })
+                    .w(px(KEYS_COLUMN))
                     .flex_none()
                     .flex()
                     .items_center()
                     .gap(px(4.0))
                     .children(chips)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |app, _, _, cx| {
-                            cx.stop_propagation();
-                            app.settings_start_recording(record_action, cx);
-                        }),
-                    ),
+                    .when(configurable, |style| {
+                        style.cursor_pointer().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |app, _, _, cx| {
+                                cx.stop_propagation();
+                                app.settings_start_recording(record_action, cx);
+                            }),
+                        )
+                    }),
             )
             .child(
                 div()
+                    .w(px(ACTIONS_COLUMN))
                     .flex_none()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .gap(px(4.0))
                     // 行内操作只在悬停时出现，列表保持安静。
                     .opacity(0.0)
@@ -301,14 +317,7 @@ pub(super) fn shortcuts(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted)
-                        .child(name.to_uppercase()),
-                )
+                .child(super::settings::section_heading(name, theme))
                 .child(controls::card(theme, rows))
                 .into_any_element()
         })
@@ -319,12 +328,14 @@ pub(super) fn shortcuts(
         .debug_selector(|| "settings-shortcut-manager".into())
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
+        .gap(px(18.0))
+        .child(controls::card(
+            theme,
+            vec![div()
                 .flex()
                 .items_center()
                 .gap(px(10.0))
+                .p(px(12.0))
                 .child(
                     div()
                         .id("settings-shortcut-search")
@@ -373,8 +384,9 @@ pub(super) fn shortcuts(
                     theme,
                     cx,
                     |app, cx| app.settings_restore_all_shortcuts(cx),
-                )),
-        )
+                ))
+                .into_any_element()],
+        ))
         .child(
             div()
                 .text_size(px(11.5))

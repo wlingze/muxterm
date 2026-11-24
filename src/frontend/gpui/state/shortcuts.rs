@@ -48,6 +48,11 @@ impl GpuiApp {
     }
 
     pub fn settings_start_recording(&mut self, action: KeyAction, cx: &mut Context<Self>) {
+        // 菜单专属动作没有配置名（`action_name` 为 None），录制下来也写不回
+        // Core；这些行只展示默认键，不允许录制。
+        if crate::frontend::gpui::model::shortcuts::action_name(action).is_none() {
+            return;
+        }
         self.shortcut_editor.recording = Some(action);
         self.shortcut_editor.error = None;
         self.sync_native_shortcuts();
@@ -97,11 +102,17 @@ impl GpuiApp {
     }
 
     pub fn settings_disable_shortcut(&mut self, action: KeyAction, cx: &mut Context<Self>) {
+        if crate::frontend::gpui::model::shortcuts::action_name(action).is_none() {
+            return;
+        }
         let value = shortcut_editor::set_override(self.settings_draft.values(), action, None);
         self.settings_set("/shortcuts/overrides", value, cx);
     }
 
     pub fn settings_restore_shortcut(&mut self, action: KeyAction, cx: &mut Context<Self>) {
+        if crate::frontend::gpui::model::shortcuts::action_name(action).is_none() {
+            return;
+        }
         let value = shortcut_editor::restore(self.settings_draft.values(), action);
         self.settings_set("/shortcuts/overrides", value, cx);
     }

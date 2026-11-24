@@ -299,7 +299,21 @@ pub fn localized(key: &str, fallback: &str) -> String {
 
 /// `font.line_spacing` → `Font Line Spacing`。
 pub fn humanize(raw: &str) -> String {
-    raw.replace(['.', '/', '_', '-'], " ")
+    // 变体名兜底（`RenameTab`）也要拆成单词，否则列表里会出现
+    // 连在一起的驼峰标题。
+    let mut spaced = String::with_capacity(raw.len() + 4);
+    let mut previous: Option<char> = None;
+    for ch in raw.chars() {
+        if ch.is_uppercase()
+            && previous.is_some_and(|prev| prev.is_lowercase() || prev.is_ascii_digit())
+        {
+            spaced.push(' ');
+        }
+        spaced.push(ch);
+        previous = Some(ch);
+    }
+    spaced
+        .replace(['.', '/', '_', '-'], " ")
         .split_whitespace()
         .map(|word| {
             let mut chars = word.chars();

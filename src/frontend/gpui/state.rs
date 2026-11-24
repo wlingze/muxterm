@@ -157,6 +157,12 @@ pub struct GpuiApp {
     pub(crate) settings_edit: Option<SettingsEdit>,
     /// 设置页里打开着的下拉选择面板（点击控件时创建）。
     pub(crate) settings_menu: Option<crate::frontend::gpui::model::settings_menu::SettingsMenu>,
+    /// 设置页控件最近一帧在窗口里的边界（控件路径 → 边界）。
+    ///
+    /// 下拉面板必须贴住控件的左边缘，而鼠标事件只带来点击坐标；
+    /// 控件在 prepaint 时把边界记到这里，点击时再取。
+    pub(crate) settings_control_bounds:
+        std::rc::Rc<std::cell::RefCell<HashMap<String, Bounds<Pixels>>>>,
     /// 有未保存修改时按 Esc / 取消：等用户确认「放弃修改」。
     pub(crate) settings_discard_pending: bool,
     /// 刚写过配置，下一轮事件泵要重读主题 / 语言 / 状态栏模式。
@@ -374,6 +380,7 @@ impl GpuiApp {
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
             settings_menu: None,
+            settings_control_bounds: Default::default(),
             theme_name: String::new(),
             settings_discard_pending: false,
             key_consumed: false,
@@ -1246,6 +1253,7 @@ impl GpuiApp {
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
             settings_menu: None,
+            settings_control_bounds: Default::default(),
             theme_name: String::new(),
             settings_discard_pending: false,
             key_consumed: false,
