@@ -183,7 +183,7 @@ pub struct GpuiApp {
     input_urgent_until: Option<std::time::Instant>,
     /// 图片粘贴的阶段与横幅（编码 → Core 上传 → 路径写回 pane）。
     image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline,
-    /// `[ui] show_title_bar`：关掉后窗口标题栏不显示任何文字。
+    /// `[ui] show_title_bar`：macOS 主窗口的整条标题栏及原生窗口按钮。
     show_title_bar: bool,
     /// 已经写到原生窗口上的标题，避免每帧重复设置。
     applied_window_title: String,
@@ -303,34 +303,31 @@ impl GpuiApp {
             .active_workspace_id()
             .map(str::to_string)
             .or_else(|| store.workspace_ids().next().map(str::to_string));
-        // theme / font 一律来自 Core 快照；拿不到就退回浅色默认，不自己解析配置名。
-        let theme = pump
-            .client()
-            .config_describe()
-            .ok()
-            .map(|snapshot| theme_from_snapshot(&snapshot))
+        // 首帧与 Apply 使用同一份已提交配置；不能先写死显示标题栏等下一次 Apply。
+        let snapshot = pump.client().config_describe().ok();
+        let theme = snapshot
+            .as_ref()
+            .map(theme_from_snapshot)
             .unwrap_or_default();
+        let show_title_bar = snapshot
+            .as_ref()
+            .map(ui_config_from_snapshot)
+            .unwrap_or_default()
+            .show_title_bar;
         let cell = (theme.cell_width(), theme.cell_height());
         let configured_font_size = theme.font_size;
         // `[ui] tab_bar_position`：Swift 默认底部；gpui 之前默认顶部，这里对齐。
-        let tab_bar_position = pump
-            .client()
-            .config_describe()
-            .ok()
-            .map(|snapshot| tab_bar_position_from_snapshot(&snapshot))
+        let tab_bar_position = snapshot
+            .as_ref()
+            .map(tab_bar_position_from_snapshot)
             .unwrap_or_default();
-        // `[ui] tab_bar_style`：缺省等宽铺满（用户报障截图 3 的默认期望）。
-        let tab_bar_style = pump
-            .client()
-            .config_describe()
-            .ok()
-            .map(|snapshot| tab_bar_style_from_snapshot(&snapshot))
+        let tab_bar_style = snapshot
+            .as_ref()
+            .map(tab_bar_style_from_snapshot)
             .unwrap_or_default();
         // 语言与状态栏来源同样来自 Core 配置；读不到就用进程默认。
-        let (language, status_bar_mode) = pump
-            .client()
-            .config_describe()
-            .ok()
+        let (language, status_bar_mode) = snapshot
+            .as_ref()
             .map(|snapshot| {
                 (
                     palette_actions::language_from_config(
@@ -448,7 +445,7 @@ impl GpuiApp {
             config_reload_pending: false,
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
-            show_title_bar: true,
+            show_title_bar,
             applied_window_title: String::new(),
             pane_title_hover: None,
             pane_menu: None,
@@ -466,7 +463,7 @@ impl GpuiApp {
         app.focus_default_pane();
         // 配置里的语言在启动时立刻生效（越早越好，避免第一帧是错的文案）。
         crate::frontend::utils::i18n::set_language(app.language);
-        if let Ok(snapshot) = app.pump.as_ref().unwrap().client().config_describe() {
+        if let Some(snapshot) = snapshot {
             app.panel.picker.projects =
                 crate::frontend::gpui::model::workspace_picker::ProjectList::new(
                     &snapshot.values["projects"],
@@ -5396,18 +5393,12 @@ fn client_target_for(config: &TargetConfig) -> crate::frontend::utils::corebridg
 pub(crate) fn ui_config_from_snapshot(
     snapshot: &crate::frontend::utils::corebridge::ClientConfigSnapshot,
 ) -> crate::frontend::utils::corebridge::ClientUiConfig {
-    serde_json::from_value::<crate::frontend::utils::corebridge::ClientConfig>(
-        snapshot.values.clone(),
-    )
-    .map(|config| config.ui)
-    .unwrap_or_default()
+    serde_json::from_value(snapshot.values["ui"].clone()).unwrap_or_default()
 }
 
 /// 窗口标题文字。
 ///
-/// `[ui] show_title_bar = false` 时返回空串：macOS 上就是「没有窗口 title」，
-/// 只剩 traffic lights —— 与 Swift 版默认观感一致。打开时按
-/// `workspace — Muxterm` 显示，方便在 Mission Control 里辨认窗口。
+/// macOS 隐藏整栏时也清空原生窗口标题；布局与原生按钮由各自的渲染路径控制。
 pub fn window_title_text(show_title_bar: bool, workspace: &str) -> String {
     // 标题栏是系统画的平台（Linux / Windows）上，空标题只会让用户看不到
     // 自己在哪个 workspace；只有 macOS 会真的隐藏标题文字。

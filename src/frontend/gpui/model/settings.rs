@@ -383,7 +383,7 @@ pub fn field_description(path: &str, _title_key: &str) -> String {
         "/attention/blocked_regex" => "Extra patterns that count as blocked output, one per line.".to_string(),
         "/ui/tab_bar_position" => "Put the tab strip above or below the panes.".to_string(),
         "/ui/tab_bar_style" => "How tabs share the available width.".to_string(),
-        "/ui/show_title_bar" => "Show the window title. Turn it off for a bare title bar that only keeps the traffic lights.".to_string(),
+        "/ui/show_title_bar" => crate::frontend::utils::i18n::tr(crate::frontend::utils::i18n::TextKey::SettingsTitleBarDescription),
         "/ui/borderless" => "Use client side decorations instead of the system title bar.".to_string(),
         "/ui/language" => "Language for menus, panels and this window.".to_string(),
         "/ui/tab_bar_height" => "Height of the tab strip in pixels.".to_string(),

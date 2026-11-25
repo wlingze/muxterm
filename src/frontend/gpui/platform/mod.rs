@@ -26,6 +26,57 @@ pub use macos_menu::{install_menu, refresh_menu};
 #[allow(unexpected_cfgs)]
 pub mod macos_keys;
 
+/// 仅主终端的真实窗口调用；不能用 NSApp.keyWindow（Apply 时它是设置窗口）。
+#[cfg(target_os = "macos")]
+pub fn bind_main_window_controls(
+    owner: &gpui::Entity<super::state::GpuiApp>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    use objc2_app_kit::{NSView, NSWindowButton};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return;
+    };
+    // SAFETY: gpui 在 AppKit 主线程借出当前 Window 的 NSView；不保存裸指针。
+    let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
+    let Some(native) = view.window() else { return };
+    let set_visible = move |show: bool| {
+        for kind in [
+            NSWindowButton::CloseButton,
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = native.standardWindowButton(kind) {
+                button.setHidden(!show);
+            }
+        }
+    };
+    let mut visible = owner.read(cx).show_title_bar();
+    set_visible(visible);
+    window
+        .observe(owner, cx, move |owner, _, cx| {
+            let show = owner.read(cx).show_title_bar();
+            if show != visible {
+                set_visible(show);
+                visible = show;
+            }
+        })
+        .detach();
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn bind_main_window_controls(
+    _: &gpui::Entity<super::state::GpuiApp>,
+    _: &mut gpui::Window,
+    _: &mut gpui::App,
+) {
+}
+
 /// 当前平台。
 pub const fn os() -> DesktopOs {
     DesktopOs::current()

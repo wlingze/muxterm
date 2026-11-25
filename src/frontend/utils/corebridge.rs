@@ -693,7 +693,7 @@ pub struct ClientConfig {
 #[serde(default)]
 pub struct ClientUiConfig {
     pub tab_bar_style: String,
-    /// 是否在窗口标题栏里显示标题文字（`[ui] show_title_bar`）。
+    /// 是否显示整个窗口标题栏（`[ui] show_title_bar`）。
     #[serde(default = "default_true")]
     pub show_title_bar: bool,
 }
