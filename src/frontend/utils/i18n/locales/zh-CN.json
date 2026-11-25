@@ -57,6 +57,7 @@
   "settings_tab_bar_position": "标签栏位置",
   "settings_tab_bar_height": "标签栏高度",
   "settings_show_title_bar": "显示标题栏",
+  "settings_title_bar_description": "关闭后隐藏整条标题栏和三个窗口按钮，终端内容从窗口顶部开始。",
   "settings_borderless_window": "无边框窗口",
   "settings_default_ssh_host": "默认 SSH 主机",
   "settings_ssh_port": "SSH 端口",

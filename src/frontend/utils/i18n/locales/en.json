@@ -57,6 +57,7 @@
   "settings_tab_bar_position": "Tab bar position",
   "settings_tab_bar_height": "Tab bar height",
   "settings_show_title_bar": "Show title bar",
+  "settings_title_bar_description": "Turn off to hide the title bar and all three window buttons. Terminal content starts at the top of the window.",
   "settings_borderless_window": "Borderless window",
   "settings_default_ssh_host": "Default SSH host",
   "settings_ssh_port": "SSH port",

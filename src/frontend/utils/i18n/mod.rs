@@ -112,6 +112,7 @@ define_text_keys! {
     SettingsTabBarPosition => "settings_tab_bar_position",
     SettingsTabBarHeight => "settings_tab_bar_height",
     SettingsShowTitleBar => "settings_show_title_bar",
+    SettingsTitleBarDescription => "settings_title_bar_description",
     SettingsBorderlessWindow => "settings_borderless_window",
     SettingsDefaultSshHost => "settings_default_ssh_host",
     SettingsSshPort => "settings_ssh_port",

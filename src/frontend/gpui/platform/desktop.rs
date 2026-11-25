@@ -96,9 +96,9 @@ impl DesktopOs {
         matches!(self, Self::MacOs)
     }
 
-    /// 窗口标题栏是否隐藏（macOS 只留 traffic lights；其它平台交给系统）。
+    /// macOS 不显示标题栏时也清空原生标题；其它平台保留窗口标识。
     pub const fn hides_title_text(self, show_title_bar: bool) -> bool {
-        // macOS：`[ui] show_title_bar = false` 时标题留空、只留三个按钮。
+        // macOS：标题与窗口按钮都随开关隐藏。
         // 其它平台标题栏由窗口管理器画，空标题会变成一条没有信息的空条，
         // 所以即使配置成 false 也保留 workspace 名。
         matches!(self, Self::MacOs) && !show_title_bar

@@ -336,7 +336,7 @@ pub struct UiConfig {
     /// tab 栏高度（像素）。
     #[serde(default = "default_tab_bar_height")]
     pub tab_bar_height: u32,
-    /// 是否显示窗口标题文字（程序名 / tab 标题）。
+    /// 是否显示主窗口标题栏（包括 macOS 的三个窗口按钮）。
     #[serde(default = "default_true")]
     pub show_title_bar: bool,
     /// 无边框模式（预留，GTK 侧按能力启用）。

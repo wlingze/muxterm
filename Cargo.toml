@@ -13,7 +13,7 @@ gtk = ["dep:gtk4", "dep:vte4", "dep:yeslogic-fontconfig-sys", "ffi"]
 # TUI 前端：纯 crossterm + ratatui，经 ffi 调用核心（CI / 无头，跨平台）。
 tui = ["dep:crossterm", "dep:ratatui", "ffi"]
 # GPUI 前端：一份 Rust widget 树跑 macOS / Linux / Windows（见 docs/FRONTEND-GPUI.md）。
-gpui = ["dep:gpui", "dep:unicode-width", "ffi", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+gpui = ["dep:gpui", "dep:unicode-width", "ffi", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:raw-window-handle"]
 # C ABI 导出（不依赖任何 GUI）。
 ffi = []
 # Integration tests that still construct provider types. Production builds
@@ -78,6 +78,8 @@ embed-resource = "3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc = "0.2"
+# 只从当前 gpui 主窗口取得 NSView，不依赖可能指向设置页的 keyWindow。
+raw-window-handle = { version = "0.6", optional = true }
 # 本地事件监视器要传 block（NSEvent addLocalMonitorForEvents:handler:）。
 # gpui 已经把它编进来了，这里只是直连，不增加新的编译负担。
 block = "0.1"
@@ -87,6 +89,10 @@ objc2 = { version = "0.6", optional = true }
 objc2-app-kit = { version = "0.3", optional = true, default-features = false, features = [
     "std",
     "NSBitmapImageRep",
+    "NSButton",
+    "NSControl",
+    "NSView",
+    "NSWindow",
     "NSImageRep",
     "NSPasteboard",
 ] }
@@ -438,6 +444,11 @@ path = "tests/sendkeys_regression.rs"
 [[test]]
 name = "gpui_settings_native"
 path = "tests/gpui_settings_native.rs"
+harness = false
+required-features = ["gpui"]
+
+[[test]]
+name = "gpui_native_title_bar"
 harness = false
 required-features = ["gpui"]
 

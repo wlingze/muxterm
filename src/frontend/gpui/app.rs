@@ -46,8 +46,7 @@ pub fn run(socket: Option<String>, session: Option<String>) -> anyhow::Result<()
         let bounds = Bounds::centered(None, size(px(1_280.0), px(800.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // macOS：隐藏标题文字，只留 traffic lights。
-            // Linux / Windows：标题栏由系统画，gpui 不接管。
+            // macOS：内容铺到顶；是否显示标题条及原生按钮由同一配置决定。
             titlebar: crate::frontend::gpui::platform::titlebar_options(),
             // Linux 要客户端装饰（GNOME 没有服务端装饰），见
             // `platform::window_decorations`；其它平台交给系统。
@@ -62,6 +61,7 @@ pub fn run(socket: Option<String>, session: Option<String>) -> anyhow::Result<()
                 true
             });
             let view = cx.new(|cx| GpuiApp::new(pump, store, commands, connect_socket.clone(), cx));
+            crate::frontend::gpui::platform::bind_main_window_controls(&view, window, cx);
             let handle = view.read(cx).focus_handle();
             window.focus(&handle);
             // macOS 原生菜单栏：结构与 Swift 的 `buildMenu` 一致。
@@ -115,7 +115,7 @@ impl Render for GpuiApp {
             );
         }
         self.measure_cell(window);
-        // 窗口标题：关掉 `[ui] show_title_bar` 就写空串（只剩 traffic lights）。
+        // 原生窗口标题跟随当前 workspace；它不负责控制标题栏的高度或按钮。
         let title = crate::frontend::gpui::state::window_title_text(
             self.show_title_bar(),
             &self.visible_workspace_name(),

@@ -5436,17 +5436,9 @@ fn settings_controls_stay_inside_the_panel(cx: &mut TestAppContext) {
 
     let panel = cx.debug_bounds("settings-panel").expect("settings panel");
     let panel_right = f32::from(panel.origin.x) + f32::from(panel.size.width);
-    let control = cx
-        .debug_bounds("settings-control-/ui/show_title_bar")
-        .expect("show_title_bar control");
-    let control_right = f32::from(control.origin.x) + f32::from(control.size.width);
-    assert!(
-        control_right <= panel_right,
-        "控件右边缘 {control_right} 落在面板 {panel_right} 外面"
-    );
-    // 描述最长的几行也要检查：之前正是它们把控件推出面板。
+    // 各平台都有的行；macOS 专属的标题栏开关另有行为测试。
     for selector in [
-        "settings-control-/ui/show_title_bar",
+        "settings-control-/ui/tab_bar_style",
         "settings-control-/ui/language",
         "settings-control-/ui/tab_bar_position",
     ] {
@@ -5538,7 +5530,7 @@ fn sidebar_shortcuts_sit_next_to_the_marker(cx: &mut TestAppContext) {
     let _ = view;
 }
 
-/// `[ui] show_title_bar` 关掉后：macOS 清空标题（只剩 traffic lights），
+/// `[ui] show_title_bar` 关掉后：macOS 隐藏整栏并清空窗口标题，
 /// Linux / Windows 的标题栏是系统画的，保持 workspace 名。
 #[gpui::test]
 fn window_title_follows_the_ui_toggle(cx: &mut TestAppContext) {
@@ -6996,13 +6988,9 @@ fn settings_rows_fill_the_page_instead_of_shrinking_to_max_content(cx: &mut Test
     }
 }
 
-/// macOS：系统只留 traffic lights，标题条由前端画。
-///
-/// 用户报障：设置里选了「不显示标题」，系统标题栏里仍然画着
-/// `ryzen-home — Muxterm`。现在窗口用透明标题栏 + full-size content，
-/// 前端画一条 28pt 的裸条：默认居中显示标题，关掉后只剩 traffic lights。
+/// 标题栏开关控制整条，不是只清空文字；正文拿回完整高度。
 #[gpui::test]
-fn native_title_strip_keeps_traffic_lights_and_hides_the_title(cx: &mut TestAppContext) {
+fn disabling_macos_title_bar_reclaims_the_whole_strip(cx: &mut TestAppContext) {
     use muxterm::frontend::gpui::chrome::title_bar::{NATIVE_STRIP_HEIGHT, TRAFFIC_LIGHT_INSET};
     use muxterm::frontend::gpui::platform::DesktopOs;
 
@@ -7033,25 +7021,19 @@ fn native_title_strip_keeps_traffic_lights_and_hides_the_title(cx: &mut TestAppC
         "正文必须让出标题条: pane={pane:?} bar={bar:?}"
     );
 
-    // 关掉标题：条还在（traffic lights 必须有位置），布局也不能跳。：traffic lights 需要那条 28pt，正文位置也不动。
-    cx.update(|_, cx| {
-        view.update(cx, |app, cx| {
-            app.set_show_title_bar(false);
-            cx.notify();
-        })
-    });
-    cx.run_until_parked();
-    let bare = cx.debug_bounds("title-bar").expect("裸条仍要在");
-    assert!(
-        (f32::from(bare.size.height) - NATIVE_STRIP_HEIGHT).abs() < 0.6,
-        "裸条高度不能变: {bare:?}"
-    );
-    let pane_after = cx.debug_bounds("pane-text-10").expect("pane 要渲染");
-    assert_eq!(
-        f32::from(pane_after.origin.y),
-        f32::from(pane.origin.y),
-        "开关标题不能挪动正文"
-    );
-    // 文字是否还画，靠 `window_title_text` 的纯函数测试兜（无头窗口的
-    // `debug_bounds` 只增不清，验不了「元素消失」）。
+    let sidebar = cx.debug_bounds("sidebar").unwrap();
+    assert_eq!(sidebar.origin.y, bar.size.height);
+    for show in [false, true] {
+        cx.update(|_, cx| {
+            view.update(cx, |app, cx| {
+                app.set_show_title_bar(show);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let top = if show { bar.size.height } else { px(0.) };
+        assert_eq!(cx.debug_bounds("sidebar").unwrap().origin.y, top);
+        let current = cx.debug_bounds("pane-text-10").unwrap();
+        assert_eq!(current.origin.y, pane.origin.y - bar.size.height + top);
+    }
 }

@@ -29,6 +29,10 @@ const BUTTON_WIDTH: f32 = 46.0;
 const CLOSE_GLYPH_SIZE: f32 = 15.0;
 
 impl GpuiApp {
+    fn shows_native_title_strip(&self) -> bool {
+        crate::frontend::gpui::platform::needs_native_title_strip() && self.show_title_bar()
+    }
+
     /// 窗口顶部所有自绘 chrome 的高度（CSD 标题栏 + 菜单条）。
     ///
     /// 布局里凡是「扣掉菜单条」的地方都应该用它，否则 CSD 平台会多算一条。
@@ -36,7 +40,7 @@ impl GpuiApp {
         crate::frontend::gpui::chrome::menu_bar::menu_bar_height()
             + if self.client_title_bar {
                 TITLE_BAR_HEIGHT
-            } else if crate::frontend::gpui::platform::needs_native_title_strip() {
+            } else if self.shows_native_title_strip() {
                 NATIVE_STRIP_HEIGHT
             } else {
                 0.0
@@ -50,7 +54,7 @@ impl GpuiApp {
     /// - GNOME Wayland：完整 CSD 标题栏（三个自绘按钮）。
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.client_title_bar {
-            if crate::frontend::gpui::platform::needs_native_title_strip() {
+            if self.shows_native_title_strip() {
                 return Some(self.render_native_title_strip());
             }
             return None;
@@ -126,19 +130,15 @@ impl GpuiApp {
     /// macOS 原生标题条：traffic lights 由系统画在这条上，我们只负责
     /// 背景、拖动、双击缩放，以及可选的标题文字。
     ///
-    /// `[ui] show_title_bar = false` 时标题文字不渲染，整条退化成
-    /// 「只有 traffic lights」的裸条，且不再占额外高度。
+    /// 只在显示标题栏时调用；关闭时连命中区和布局占位一起移除。
     fn render_native_title_strip(&self) -> AnyElement {
         let theme = self.theme().clone();
-        let title = window_title_text(self.show_title_bar(), &self.visible_workspace_name());
-        let title_element = (!title.is_empty()).then(|| {
-            div()
-                .debug_selector(|| "title-bar-text".into())
-                .text_size(px(TAB_BAR_FONT_SIZE))
-                .text_color(theme.muted)
-                .child(SharedString::from(title))
-                .into_any_element()
-        });
+        let title = window_title_text(true, &self.visible_workspace_name());
+        let title_element = div()
+            .debug_selector(|| "title-bar-text".into())
+            .text_size(px(TAB_BAR_FONT_SIZE))
+            .text_color(theme.muted)
+            .child(SharedString::from(title));
         div()
             .id("title-bar")
             // debug selector：无头测试按它取几何（见 tests/gpui_chrome.rs）。
@@ -170,7 +170,7 @@ impl GpuiApp {
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .children(title_element),
+                    .child(title_element),
             )
             .child(div().flex_none().w(px(TRAFFIC_LIGHT_INSET)).h_full())
             .into_any_element()

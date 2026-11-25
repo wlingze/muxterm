@@ -537,8 +537,8 @@ ANSI 0–6，dim 与背景对半混合）
   `@tmux` / `@local` / `@<alias>` 仍是显式过滤。
 - Search tab 直接调 Core 的 `search_all`（同步 FFI），打开 tab 或改动查询就重跑；
   没有 Core 时保留上一份快照，不会因为一次按键清空。
-- 窗口标题由 `[ui] show_title_bar` 控制：开 = `workspace — Muxterm`，
-  关 = 空串（只剩 traffic lights，与 Swift 版观感一致）。
+- macOS `[ui] show_title_bar` 控制整个主窗口标题栏：开 = 标题与三个窗口按钮；
+  关 = 没有标题、按钮或顶部留白。
 - Attention / Search 的跳转是**完整身份**：workspace → tab（按 pane 反查）→
   显式 `SwitchPane`。只切 workspace + pane 的话，pane 在别的 tab 时屏幕还停在
   原 tab —— 用户看到的就是「跳不到位」（对照 `MainWindow.jumpToPane`）。
@@ -609,7 +609,7 @@ Project / discovery 行用 Core 记账的 attach 频率排序（`attach-history.
 | 字体注册 / 回退 | `TextSystem::add_fonts(JetBrains Mono, Noto Symbols)` + 平台回退栈 | 同左 | 同左 | `app.rs::register_bundled_fonts`；`theme::font_fallbacks` |
 | 窗口标题栏 | 隐藏标题、只留 traffic lights | 主动请求客户端装饰（GNOME 没有服务端装饰），自绘 `chrome/title_bar.rs`（最小化 / 最大化 / 关闭）；合成器回 ServerSide 时改由系统画 | 原生标题栏（`appears_transparent: false`，否则 gpui 会隐藏它） | `platform::{titlebar_options, needs_client_title_bar}` |
 | 启动方式 | `.app`（`gui` 子命令）；命令行默认 TUI | 无终端（双击/桌面）默认 gpui，终端里默认 TUI | 无子命令一律 gpui（`muxterm tui` 走 TUI）：双击时系统会给 console 进程新分配控制台，`is_terminal()` 分不出来 | `core/os::{prefers_gui_when_no_subcommand, has_gui_session}` |
-| 窗口标题文字 | `[ui] show_title_bar=false` → 空 | 始终显示 workspace 名 | 同左 | `platform/desktop.rs::hides_title_text` |
+| 窗口标题栏 | `[ui] show_title_bar=false` → 整栏隐藏，按钮隐藏，零占高 | 系统标题栏或客户端装饰 | 系统标题栏 | `platform`、`chrome/title_bar.rs` |
 | 图标 / 打包 | `.app` + `.dmg`（ad-hoc 签名） | `tar.gz` + `install.sh`（`.desktop` + PNG → `~/.local/share`） | `.zip`；exe 内嵌 `1 ICON`（`build.rs` + `embed-resource`） | `scripts/build-gpui-{macos,linux,windows}.sh`、`assets/icons/muxterm.rc` |
 | 剪贴板图片 | NSPasteboard TIFF/PNG → PNG（AppKit 解码） | PNG 透传（签名校验） | PNG 透传（签名校验） | `platform/clipboard_image.rs` |
 | 拖放 | 未实现（与 Linux/Windows 一致，见下） | 未实现 | 未实现 | — |
