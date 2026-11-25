@@ -99,7 +99,9 @@ impl GpuiApp {
                 // workspace_id 时，同名的另一个 workspace 就是另一个目标。
                 // Herdr 用户可以同时养两个叫 yaklang 的 worktree，把第二个当成
                 // 已打开会让面板里只剩一个（用户报障）。
-                let unidentified = open.workspace_id.is_none() && config.workspace_id.is_none();
+                let unidentified = open.workspace_id.is_none()
+                    && config.workspace_id.is_none()
+                    && config.worktree_path.is_none();
                 if unidentified && same_runtime && same_session && open.name == config.name {
                     return true;
                 }
@@ -109,6 +111,7 @@ impl GpuiApp {
             // 只有「没有 runtime 身份」的目标才能靠名字认：带 workspace_id 的
             // Herdr 目标名字不唯一，同名的另一个 worktree 不是这一条。
             if config.workspace_id.is_none()
+                && config.worktree_path.is_none()
                 && self
                     .workspace_runtime(id)
                     .eq_ignore_ascii_case(config.runtime.label())
@@ -406,6 +409,13 @@ impl GpuiApp {
                     TargetTransport::Local => ("local".into(), String::new()),
                     TargetTransport::Ssh { name } => ("ssh".into(), name),
                 };
+                // 未打开的 Herdr worktree 没有 workspace_id：交给 Core 在
+                // 同一个 session/socket 上打开这个 checkout（CreateIfMissing）。
+                let intent = if config.workspace_id.is_none() && config.worktree_path.is_some() {
+                    ClientOpenIntent::CreateIfMissing
+                } else {
+                    ClientOpenIntent::AttachOnly
+                };
                 let identity = ClientExistingCandidateRef {
                     runtime_id: config.runtime.label().to_lowercase(),
                     transport_id,
@@ -413,12 +423,9 @@ impl GpuiApp {
                     session: config.session,
                     socket: config.socket,
                     workspace_id: config.workspace_id,
+                    worktree_path: config.worktree_path,
                 };
-                self.queue_panel_candidate(
-                    ClientCandidateRef::Existing { identity },
-                    ClientOpenIntent::AttachOnly,
-                    cx,
-                );
+                self.queue_panel_candidate(ClientCandidateRef::Existing { identity }, intent, cx);
             }
             PanelRow::Action(action) => self.navigate_picker(action, cx),
             // 分组标题 / 状态说明不是动作行。
@@ -945,6 +952,8 @@ impl GpuiApp {
             socket: canonical["socket"].as_str().map(str::to_string),
             workspace_id: canonical["workspace_id"].as_str().map(str::to_string),
             persisted_id: None,
+            worktree_path: None,
+            branch: String::new(),
         })
     }
 
@@ -1208,16 +1217,9 @@ fn discover_rows(
         );
     }
     let mut seen = std::collections::HashSet::new();
-    rows.retain(|row| {
-        seen.insert((
-            row.transport.clone(),
-            row.target.clone(),
-            row.runtime.clone(),
-            row.session.clone(),
-            row.socket.clone(),
-            row.workspace_id.clone(),
-        ))
-    });
+    // 去重键必须带 worktree 的 checkout 路径（见 `ExistingRuntime::discovery_key`），
+    // 否则两个同名 worktree 会在这里被并成一条。
+    rows.retain(|row| seen.insert(row.discovery_key()));
     Ok(rows)
 }
 

@@ -78,9 +78,13 @@ impl ActionMenu {
             PanelRow::Target { .. } => {
                 vec![RowAction::Connect, RowAction::Edit, RowAction::Delete]
             }
-            PanelRow::Existing { saved, .. } => {
+            // 未打开的 worktree 也能直接打开；但它不是「现有 session」，
+            // 也就不该给 Attach 文案或存成 Project（Project 存不了 checkout 身份）。
+            PanelRow::Existing { saved, config, .. } => {
                 if *saved {
                     vec![RowAction::Connect, RowAction::Edit, RowAction::Delete]
+                } else if config.worktree_path.is_some() {
+                    vec![RowAction::Open]
                 } else {
                     vec![RowAction::Attach, RowAction::Save]
                 }
@@ -1070,6 +1074,8 @@ mod tests {
             attached: false,
             workspace_id: None,
             path: String::new(),
+            worktree_path: None,
+            branch: String::new(),
         }
     }
 

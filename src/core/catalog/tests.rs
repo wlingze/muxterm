@@ -47,6 +47,7 @@ fn resolve_existing_candidate_matches_herdr_workspace_id_not_name() {
         session: Some("default".into()),
         socket: Some("/tmp/herdr.sock".into()),
         workspace_id: Some(workspace_id.into()),
+        ..Default::default()
     };
     catalog.register_runtime(Box::new(MockDriver {
         id: "herdr",
@@ -67,6 +68,7 @@ fn resolve_existing_candidate_matches_herdr_workspace_id_not_name() {
                 session: Some("default".into()),
                 socket: Some("/tmp/herdr.sock".into()),
                 workspace_id: Some(workspace_id.into()),
+                worktree_path: None,
             },
         },
         intent: ResolveIntent::AttachOnly,
@@ -104,11 +106,33 @@ fn existing_herdr_descriptor_does_not_use_workspace_id_as_project_path() {
         session: Some("default".into()),
         socket: Some("/tmp/herdr.sock".into()),
         workspace_id: Some("w8".into()),
+        ..Default::default()
     };
     let descriptor = super::descriptor_from_existing(&candidate).unwrap();
     assert!(descriptor.path.is_empty());
     assert_eq!(descriptor.workspace_id.as_deref(), Some("w8"));
     assert_eq!(super::descriptor_to_spec(&descriptor).path, "w8");
+}
+
+/// 未打开的 worktree 才有真实 checkout 路径；它不能顶替 workspace id。
+#[test]
+fn existing_herdr_worktree_descriptor_keeps_the_checkout_path() {
+    let candidate = ExistingCandidate {
+        runtime_id: "herdr".into(),
+        transport_id: "local".into(),
+        target: String::new(),
+        namespace: Some("default".into()),
+        name: "yaklang".into(),
+        extra: String::new(),
+        session: Some("default".into()),
+        socket: Some("/tmp/herdr.sock".into()),
+        workspace_id: None,
+        worktree_path: Some("/Yak/yaklang-worktrees/mitm".into()),
+        branch: "fix/mitm".into(),
+    };
+    let descriptor = super::descriptor_from_existing(&candidate).unwrap();
+    assert_eq!(descriptor.path, "/Yak/yaklang-worktrees/mitm");
+    assert!(descriptor.workspace_id.is_none());
 }
 
 struct MockDriver {
@@ -332,6 +356,7 @@ fn herdr_candidate(session: &str, socket: &str, workspace_id: &str) -> ExistingC
         session: Some(session.into()),
         socket: Some(socket.into()),
         workspace_id: Some(workspace_id.into()),
+        ..Default::default()
     }
 }
 
@@ -1358,6 +1383,7 @@ fn candidate_resolver_rehydrates_existing_identity_without_display_fields() {
             session: Some("demo".into()),
             socket: Some("muxterm-test-candidate".into()),
             workspace_id: None,
+            ..Default::default()
         }],
         list_err: false,
         opened: Arc::new(AtomicUsize::new(0)),
@@ -1372,6 +1398,7 @@ fn candidate_resolver_rehydrates_existing_identity_without_display_fields() {
                 session: Some("demo".into()),
                 socket: Some("muxterm-test-candidate".into()),
                 workspace_id: None,
+                worktree_path: None,
             },
         },
         intent: ResolveIntent::AttachOnly,
@@ -1398,6 +1425,7 @@ fn candidate_resolver_rehydrates_existing_identity_without_display_fields() {
                 session: Some("demo".into()),
                 socket: Some("muxterm-test-candidate".into()),
                 workspace_id: None,
+                worktree_path: None,
             },
         },
         intent: ResolveIntent::AttachOnly,
@@ -1561,6 +1589,7 @@ async fn catalog_candidates_aggregates_four_kinds_and_marks_pool_membership() {
         session: Some("demo".into()),
         socket: Some("muxterm-test-candidates".into()),
         workspace_id: None,
+        ..Default::default()
     };
     let spec =
         WorkspaceSpec::local_tmux(Some("demo".into()), Some("muxterm-test-candidates".into()));
@@ -1605,4 +1634,182 @@ async fn catalog_candidates_aggregates_four_kinds_and_marks_pool_membership() {
         "existing identity should be indexed"
     );
     assert_eq!(rows[3].in_pool, Some(workspace_id));
+}
+
+/// 未打开的 Herdr worktree：按 checkout 路径在同一个 session 上打开，
+/// 打开后返回新 workspace id；同名 workspace 绝不参与。
+struct WorktreeDriver {
+    listed: Vec<ExistingCandidate>,
+    created: Arc<AtomicUsize>,
+}
+
+impl RuntimeProvider for WorktreeDriver {
+    fn id(&self) -> &'static str {
+        "herdr"
+    }
+    fn name(&self) -> &'static str {
+        "herdr"
+    }
+    fn support(&self) -> &'static [RuntimeCapability] {
+        &[]
+    }
+    fn discover(
+        &self,
+        connect: &dyn TargetConnection,
+        _namespace: Option<&str>,
+    ) -> RuntimeResult<Vec<ExistingCandidate>> {
+        Ok(self
+            .listed
+            .clone()
+            .into_iter()
+            .map(|mut row| {
+                row.transport_id = connect.transport_id().to_string();
+                row.target = connect.target().to_string();
+                row
+            })
+            .collect())
+    }
+    fn new_instance(
+        &self,
+        _connect: Arc<dyn TargetConnection>,
+        _spec: &crate::runtime::RuntimeSpec,
+    ) -> RuntimeResult<Box<dyn Runtime>> {
+        Err(crate::runtime::RuntimeError::Unsupported {
+            operation: "NewInstance",
+        })
+    }
+    fn create_identity(
+        &self,
+        _connect: &dyn TargetConnection,
+        spec: &crate::runtime::RuntimeSpec,
+        label: Option<&str>,
+    ) -> RuntimeResult<crate::runtime::RuntimeSpec> {
+        assert_eq!(spec.path, "/Yak/yaklang-worktrees/mitm");
+        assert_eq!(label, Some("yaklang"));
+        self.created.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::runtime::RuntimeSpec {
+            path: "wNEW".into(),
+            ..spec.clone()
+        })
+    }
+}
+
+#[test]
+fn resolve_existing_candidate_opens_an_unopened_herdr_worktree() {
+    let worktree = ExistingCandidate {
+        runtime_id: "herdr".into(),
+        transport_id: "local".into(),
+        target: String::new(),
+        namespace: Some("default".into()),
+        name: "yaklang".into(),
+        extra: String::new(),
+        session: Some("default".into()),
+        socket: Some("/tmp/herdr.sock".into()),
+        workspace_id: None,
+        worktree_path: Some("/Yak/yaklang-worktrees/mitm".into()),
+        branch: "fix/mitm".into(),
+    };
+    let created = Arc::new(AtomicUsize::new(0));
+    let mut catalog = Catalog::new();
+    let mut connections = ConnectionRegistry::new();
+    catalog.register_transport(Box::new(MockTransport {
+        id: "local",
+        name: "Local",
+        connects: Arc::new(AtomicUsize::new(0)),
+        fail: false,
+        targets: vec![TargetInfo::new("", "local")],
+    }));
+    catalog.register_runtime(Box::new(WorktreeDriver {
+        listed: vec![worktree.clone()],
+        created: created.clone(),
+    }));
+    let request = OpenRequest {
+        candidate: CandidateRef::Existing {
+            identity: ExistingCandidateRef {
+                runtime_id: "herdr".into(),
+                transport_id: "local".into(),
+                target: String::new(),
+                session: Some("default".into()),
+                socket: Some("/tmp/herdr.sock".into()),
+                workspace_id: None,
+                worktree_path: Some("/Yak/yaklang-worktrees/mitm".into()),
+            },
+        },
+        intent: ResolveIntent::CreateIfMissing,
+        template: None,
+        activate: true,
+    };
+    let resolved = catalog
+        .resolve_open_request(&mut connections, &request, &[])
+        .expect("未打开的 worktree 必须能按路径打开");
+    assert_eq!(created.load(Ordering::SeqCst), 1, "必须走 create");
+    assert_eq!(resolved.canonical.workspace_id.as_deref(), Some("wNEW"));
+    assert_eq!(resolved.canonical.path, "/Yak/yaklang-worktrees/mitm");
+    assert_eq!(resolved.spec.path, "wNEW", "product id 用新 workspace id");
+    assert_eq!(resolved.spec.session, "default");
+    assert_eq!(resolved.spec.socket.as_deref(), Some("/tmp/herdr.sock"));
+
+    // 别人已经把它打开了：直接 attach，不能再 create 一次。
+    let opened = ExistingCandidate {
+        workspace_id: Some("wELSE".into()),
+        ..worktree
+    };
+    let mut catalog = Catalog::new();
+    let mut connections = ConnectionRegistry::new();
+    catalog.register_transport(Box::new(MockTransport {
+        id: "local",
+        name: "Local",
+        connects: Arc::new(AtomicUsize::new(0)),
+        fail: false,
+        targets: vec![TargetInfo::new("", "local")],
+    }));
+    catalog.register_runtime(Box::new(WorktreeDriver {
+        listed: vec![opened],
+        created: created.clone(),
+    }));
+    let attached = catalog
+        .resolve_open_request(&mut connections, &request, &[])
+        .expect("已经打开的 worktree 必须 attach");
+    assert_eq!(created.load(Ordering::SeqCst), 1, "attach 不能再 create");
+    assert_eq!(attached.canonical.workspace_id.as_deref(), Some("wELSE"));
+}
+
+#[test]
+fn resolve_existing_candidate_rejects_a_removed_herdr_worktree() {
+    let mut catalog = Catalog::new();
+    let mut connections = ConnectionRegistry::new();
+    catalog.register_transport(Box::new(MockTransport {
+        id: "local",
+        name: "Local",
+        connects: Arc::new(AtomicUsize::new(0)),
+        fail: false,
+        targets: vec![TargetInfo::new("", "local")],
+    }));
+    catalog.register_runtime(Box::new(WorktreeDriver {
+        listed: Vec::new(),
+        created: Arc::new(AtomicUsize::new(0)),
+    }));
+    let request = OpenRequest {
+        candidate: CandidateRef::Existing {
+            identity: ExistingCandidateRef {
+                runtime_id: "herdr".into(),
+                transport_id: "local".into(),
+                target: String::new(),
+                session: Some("default".into()),
+                socket: Some("/tmp/herdr.sock".into()),
+                workspace_id: None,
+                worktree_path: Some("/gone".into()),
+            },
+        },
+        intent: ResolveIntent::CreateIfMissing,
+        template: None,
+        activate: true,
+    };
+    let error = catalog
+        .resolve_open_request(&mut connections, &request, &[])
+        .expect_err("worktree 没了必须明确失败");
+    assert!(
+        matches!(error, ResolveError::ExistingCandidateNotFound { .. }),
+        "{error:?}"
+    );
 }

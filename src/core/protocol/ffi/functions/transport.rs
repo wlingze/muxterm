@@ -332,8 +332,19 @@ pub(crate) fn session_candidate_json(
     } else {
         candidate.target.clone()
     };
+    // worktree 行的身份是 checkout 路径：同名 worktree 很常见，不能只写 name。
+    let id = match candidate.worktree_path.as_deref() {
+        Some(path) => format!(
+            "{}/{}/{}/{}@{}",
+            candidate.transport_id, target, candidate.runtime_id, candidate.name, path
+        ),
+        None => format!(
+            "{}/{}/{}/{}",
+            candidate.transport_id, target, candidate.runtime_id, candidate.name
+        ),
+    };
     serde_json::json!({
-        "id": format!("{}/{}/{}/{}", candidate.transport_id, target, candidate.runtime_id, candidate.name),
+        "id": id,
         "name": candidate.name,
         "runtime": candidate.runtime_id,
         "transport": candidate.transport_id,
@@ -343,5 +354,8 @@ pub(crate) fn session_candidate_json(
         "session": candidate.session,
         "socket": candidate.socket,
         "workspace_id": candidate.workspace_id,
+        "worktree_path": candidate.worktree_path,
+        "branch": candidate.branch,
+        "extra": candidate.extra,
     })
 }

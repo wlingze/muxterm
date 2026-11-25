@@ -179,6 +179,8 @@ mod tests {
             attached: false,
             workspace_id: None,
             path: String::new(),
+            worktree_path: None,
+            branch: String::new(),
         }
     }
 

@@ -167,6 +167,13 @@ AppWindow
 - 面板「已打开」判定按身份，不按名字：两边都带 Herdr `workspace_id` 时，同名的另一个
   workspace 是另一个目标（herdr 里可以同时有两个叫 yaklang 的 worktree）；只有目标
   完全没有 runtime 身份（provisional）时才用 runtime + session + 名字兜底。
+- Herdr 未打开的 git worktree 也进面板（Herdr 侧栏能看到的东西，muxterm 里也要能看到）。
+  行身份是 checkout 路径 + branch，`workspace_id` 为空：显示名相同不算同一条。点开时
+  `Existing` 身份带 `worktree_path`、意图 `CreateIfMissing`，Core 在同一个 session/socket
+  上打开这个 checkout（已被别人打开则直接 attach），绝不按名字另找 workspace。
+- 打开 Project 时如果 Core 新建了 Herdr workspace（`spec.create`），前端把新的
+  `workspace_id` / session / socket 写回 Project 配置。不写回的话每次启动打开同一个
+  Project 都会在 Herdr 里再建一个同名 workspace。
 - 本机 shell 退出：`shell` + `local`、状态 `exited`、且没有 tab/pane 时，前端自动补一次
   `NewTab`（只发一次，Core 回包后复位），窗口始终留着一个活着的本机 shell。
 - 浮层都算模态层：Quick Connect / 设置 / 命令面板 / 信息 / 输入 / 组合器 / 目标编辑器 /

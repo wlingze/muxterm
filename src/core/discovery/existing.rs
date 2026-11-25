@@ -28,6 +28,12 @@ pub struct ExistingEntry {
     pub herdr_workspace_id: Option<String>,
     /// 本机绝对路径；SSH 在 prepare 之后才是本地转发路径。
     pub herdr_socket: Option<String>,
+    /// 还没打开成 workspace 的 Herdr git worktree（checkout 路径）。
+    ///
+    /// 有值 = 这一行是「可打开的 worktree」而不是「已存在的 workspace」；
+    /// 身份是 path + branch，不是显示名（同名 worktree 很常见）。
+    pub herdr_worktree_path: Option<String>,
+    pub herdr_worktree_branch: Option<String>,
 }
 
 impl ExistingEntry {
@@ -43,7 +49,9 @@ impl ExistingEntry {
     pub fn target_config(&self) -> crate::projects::TargetConfig {
         use crate::projects::TargetConfig;
 
-        let path = if self.runtime == TargetRuntime::Herdr {
+        let path = if let Some(worktree) = &self.herdr_worktree_path {
+            worktree.clone()
+        } else if self.runtime == TargetRuntime::Herdr {
             String::new()
         } else {
             "~".to_string()
@@ -91,6 +99,8 @@ fn tmux_entry(
         herdr_session: None,
         herdr_workspace_id: None,
         herdr_socket: None,
+        herdr_worktree_path: None,
+        herdr_worktree_branch: None,
     }
 }
 
@@ -99,24 +109,76 @@ fn tmux_entry(
 /// `config_dir` 覆盖 `~/.config/herdr`（测试传临时目录，避免扫到用户默认）。
 /// 连不上的 socket 跳过，不 panic。
 pub fn discover_local_herdr(config_dir: Option<&Path>) -> Vec<ExistingEntry> {
-    discover_local_herdr_namespaces(config_dir)
-        .into_iter()
-        .flat_map(|(session_name, socket)| {
-            let workspaces =
-                crate::runtime::list_herdr_workspaces_at(&session_name, Path::new(&socket))
-                    .unwrap_or_default();
-            workspaces.into_iter().map(move |ws| ExistingEntry {
-                title: ws.label,
+    let mut out = Vec::new();
+    for (session_name, socket) in discover_local_herdr_namespaces(config_dir) {
+        let workspaces =
+            crate::runtime::list_herdr_workspaces_at(&session_name, Path::new(&socket))
+                .unwrap_or_default();
+        for ws in &workspaces {
+            out.push(ExistingEntry {
+                title: ws.label.clone(),
                 runtime: TargetRuntime::Herdr,
                 transport: TargetTransport::Local,
                 tmux_session: None,
                 tmux_socket: None,
                 herdr_session: Some(session_name.clone()),
-                herdr_workspace_id: Some(ws.workspace_id),
+                herdr_workspace_id: Some(ws.workspace_id.clone()),
                 herdr_socket: Some(socket.clone()),
-            })
-        })
-        .collect()
+                herdr_worktree_path: None,
+                herdr_worktree_branch: None,
+            });
+        }
+        // Herdr 的侧栏也列「还没打开成 workspace」的 git worktree。用户在这边
+        // 找不到它们，就会觉得 herdr 里两个同名 yaklang、muxterm 里只有一个。
+        // 同一个仓库的多个 workspace 会返回同一批 checkout，按 path 去重。
+        let mut repos = std::collections::HashSet::new();
+        let worktrees = workspaces.iter().filter_map(|ws| {
+            let list = crate::runtime::list_herdr_worktrees_at(
+                &session_name,
+                Path::new(&socket),
+                &ws.workspace_id,
+            )?;
+            // 同一个仓库的每个 workspace 都会返回同一批 checkout：只问一次。
+            let repo = list
+                .first()
+                .map(|worktree| worktree.repo_root.clone())
+                .unwrap_or_default();
+            if !repo.is_empty() && !repos.insert(repo) {
+                return None;
+            }
+            Some(list)
+        });
+        out.extend(unopened_worktree_entries(&session_name, &socket, worktrees));
+    }
+    out
+}
+
+/// 只保留「还没打开成 workspace」的 worktree，并按 checkout 路径去重。
+fn unopened_worktree_entries(
+    session_name: &str,
+    socket: &str,
+    lists: impl Iterator<Item = Vec<crate::runtime::HerdrWorktreeProbe>>,
+) -> Vec<ExistingEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for worktree in lists.flatten() {
+        if worktree.open_workspace_id.is_some() || !seen.insert(worktree.path.clone()) {
+            continue;
+        }
+        out.push(ExistingEntry {
+            title: worktree.label,
+            runtime: TargetRuntime::Herdr,
+            transport: TargetTransport::Local,
+            tmux_session: None,
+            tmux_socket: None,
+            herdr_session: Some(session_name.to_string()),
+            herdr_workspace_id: None,
+            herdr_socket: Some(socket.to_string()),
+            herdr_worktree_path: Some(worktree.path),
+            herdr_worktree_branch: Some(worktree.branch),
+        });
+    }
+    out
 }
 
 /// 本地正在运行的 Herdr namespace。即使 session 暂时没有 workspace，也
@@ -315,6 +377,8 @@ pub fn discover_ssh_herdr(
                 herdr_session: Some(session_name.clone()),
                 herdr_workspace_id: Some(ws_id.to_string()),
                 herdr_socket: Some(socket_path.clone()),
+                herdr_worktree_path: None,
+                herdr_worktree_branch: None,
             });
         }
     }
@@ -469,5 +533,42 @@ mod tests {
         let entries = discover_local_herdr(Some(&tmp));
         assert!(entries.is_empty(), "空目录 + 无 env 必须为空: {entries:?}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn probe(path: &str, branch: &str, open: Option<&str>) -> crate::runtime::HerdrWorktreeProbe {
+        crate::runtime::HerdrWorktreeProbe {
+            path: path.to_string(),
+            branch: branch.to_string(),
+            label: "yaklang".to_string(),
+            open_workspace_id: open.map(str::to_string),
+            repo_root: "/Yak/yaklang".to_string(),
+        }
+    }
+
+    /// 只列没打开的 worktree；同名不同 checkout 两行都要在，同一 checkout 不重复。
+    #[test]
+    fn unopened_worktrees_keep_same_named_checkouts_and_skip_open_ones() {
+        let lists = vec![
+            vec![
+                probe("/Yak/yaklang", "main", Some("wT")),
+                probe("/Yak/mitm", "fix/mitm", None),
+                probe("/Yak/jar", "test/java", None),
+            ],
+            // 同一仓库的另一个 workspace 会返回同一批 checkout。
+            vec![probe("/Yak/mitm", "fix/mitm", None)],
+        ];
+        let rows = unopened_worktree_entries("default", "/tmp/herdr.sock", lists.into_iter());
+        let paths: Vec<_> = rows
+            .iter()
+            .map(|row| row.herdr_worktree_path.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(paths, ["/Yak/mitm", "/Yak/jar"]);
+        assert!(rows.iter().all(|row| row.title == "yaklang"));
+        assert_eq!(
+            rows[0].herdr_worktree_branch.as_deref(),
+            Some("fix/mitm"),
+            "分支只是展示字段，不能丢"
+        );
+        assert!(rows.iter().all(|row| row.herdr_workspace_id.is_none()));
     }
 }

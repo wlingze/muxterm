@@ -313,6 +313,9 @@ impl TargetEditor {
                 None
             },
             persisted_id: editing.and_then(|editing| editing.persisted_id.clone()),
+            // 编辑器只编辑 Project，不产生「未打开的 worktree」目标。
+            worktree_path: None,
+            branch: String::new(),
         })
     }
 }
@@ -333,6 +336,8 @@ mod tests {
             socket: Some("/run/herdr.sock".to_string()),
             workspace_id: Some("w3".to_string()),
             persisted_id: Some("project-1".to_string()),
+            worktree_path: None,
+            branch: String::new(),
         }
     }
 
