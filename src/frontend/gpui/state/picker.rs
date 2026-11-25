@@ -290,6 +290,55 @@ impl GpuiApp {
             self.persist_panel_project(&config, false, cx);
         }
     }
+    /// 刚由 Core 新建的 Herdr workspace：把它的真实身份写回保存的 Project。
+    ///
+    /// Project 里旧 `workspace_id` 失效时，`CreateIfMissing` 会新建一个
+    /// workspace。如果新 id 不写回，下次启动打开同一个 Project 又会再建一个，
+    /// Herdr 里就会攒出多个同名 workspace（用户报障）。
+    pub(super) fn adopt_opened_project_identities(&mut self) -> bool {
+        // 正在等 Core 确认 Project 写入 / 设置页开着（草稿里是旧值）时不动配置，
+        // 否则两边会互相覆盖。
+        if self.projects_pending || self.settings_open {
+            return false;
+        }
+        let mut projects = self.panel.picker.projects.clone();
+        let mut changed = false;
+        for (_, view) in self.store.workspaces() {
+            let Some(workspace) = view.workspace.as_ref() else {
+                continue;
+            };
+            let Some(resolved) = workspace.resolved_target.as_ref() else {
+                continue;
+            };
+            // 只认 Core 这次新建出来的 workspace（`spec.create`）：attach 已有的
+            // 不能反向改用户的配置。
+            if resolved["spec"]["create"] != serde_json::Value::Bool(true) {
+                continue;
+            }
+            let Some(project_id) = resolved["spec"]["provenance"]["project_id"].as_str() else {
+                continue;
+            };
+            if projects.adopt_runtime_identity(project_id, &resolved["canonical"]) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.commands.push(ClientCommand::ConfigApply {
+                path: "projects".into(),
+                value: projects.value(),
+            });
+            self.panel.picker.projects = projects;
+            self.projects_pending = true;
+        }
+        changed
+    }
+
+    /// 无头测试：不经过事件泵，直接跑一次身份回收。
+    #[doc(hidden)]
+    pub fn adopt_opened_project_identities_for_tests(&mut self) -> bool {
+        self.adopt_opened_project_identities()
+    }
+
     pub(super) fn persist_panel_project(
         &mut self,
         config: &TargetConfig,

@@ -188,6 +188,55 @@ impl ProjectList {
             self.0.push(value);
         }
     }
+
+    /// 把 Core 刚解析出来的运行时身份写回保存的 Project（只限 Herdr）。
+    ///
+    /// `CreateIfMissing` 遇到失效的 workspace_id 会新生一个 workspace；新的 id
+    /// 不写回，下次启动打开同一个 Project 又会再建一个——herdr 里就会攒出
+    /// 一堆同名 workspace（用户报障：两个同名 yaklang）。
+    ///
+    /// 返回是否真的改了内容；没变就不发 ConfigApply。
+    pub fn adopt_runtime_identity(&mut self, project_id: &str, canonical: &Value) -> bool {
+        if canonical["runtime"].as_str() != Some("herdr") {
+            return false;
+        }
+        let Some(workspace_id) = canonical["workspace_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        let Some(value) = self
+            .0
+            .iter_mut()
+            .find(|value| value["id"].as_str() == Some(project_id))
+        else {
+            return false;
+        };
+        if value["runtime"]["id"].as_str() != Some("herdr") {
+            return false;
+        }
+        let mut changed = false;
+        for (key, field) in [
+            ("workspace_id", Some(workspace_id)),
+            (
+                "session",
+                canonical["session"].as_str().filter(|v| !v.is_empty()),
+            ),
+            (
+                "socket",
+                canonical["socket"].as_str().filter(|v| !v.is_empty()),
+            ),
+        ] {
+            let Some(field) = field else { continue };
+            if value["runtime"][key].as_str() != Some(field) {
+                value["runtime"][key] = json!(field);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 pub fn same_target(left: &TargetConfig, right: &TargetConfig) -> bool {
@@ -314,6 +363,49 @@ mod tests {
         assert_eq!(roundtrip.persisted_id.as_deref(), Some("muxterm"));
         projects.upsert(&config);
         assert_eq!(projects.configs().len(), 1);
+    }
+
+    /// 新建 Herdr workspace 后，新 id 必须写回 Project，否则下次打开又建一个。
+    #[test]
+    fn adopting_the_resolved_herdr_identity_updates_the_saved_project() {
+        let mut projects = ProjectList::new(&json!([{
+            "id": "yaklang-herdr",
+            "name": "yaklang",
+            "path": "~/Developer/Yak/yaklang",
+            "runtime": {
+                "id": "herdr",
+                "session": "default",
+                "socket": "/tmp/herdr.sock",
+                "workspace_id": "wD"
+            },
+            "transport": {"id": "local"}
+        }]));
+        let canonical = json!({
+            "runtime": "herdr",
+            "session": "default",
+            "socket": "/tmp/herdr.sock",
+            "workspace_id": "wX"
+        });
+        assert!(projects.adopt_runtime_identity("yaklang-herdr", &canonical));
+        assert_eq!(
+            projects.value()[0]["runtime"]["workspace_id"].as_str(),
+            Some("wX")
+        );
+        assert!(
+            !projects.adopt_runtime_identity("yaklang-herdr", &canonical),
+            "身份没变不能再发 ConfigApply"
+        );
+        assert!(
+            !projects.adopt_runtime_identity("other-project", &canonical),
+            "未知 Project 不能凭空创建"
+        );
+        assert!(
+            !projects.adopt_runtime_identity(
+                "yaklang-herdr",
+                &json!({"runtime": "tmux", "workspace_id": "x"})
+            ),
+            "只有 Herdr 的 workspace_id 需要写回"
+        );
     }
 
     #[test]

@@ -6660,3 +6660,101 @@ fn same_named_herdr_rows_open_their_own_workspace(cx: &mut TestAppContext) {
         "点第二条 yaklang 必须打开它自己的 workspace，不能退回同名第一条"
     );
 }
+
+/// 打开 Project 时 Core 新建了 Herdr workspace：新的 workspace_id 必须写回配置。
+///
+/// 不写回的话，每次启动打开同一个 Project 都会在 herdr 里再建一个同名
+/// workspace（用户报障：herdr 里两个同名 yaklang）。
+#[gpui::test]
+fn opening_a_project_adopts_the_created_herdr_workspace_id(cx: &mut TestAppContext) {
+    use muxterm::frontend::command_queue::ClientCommand;
+    let mut store = store_with_two_workspaces();
+    store.replace_topology(
+        ClientWorkspace {
+            id: "local//default/herdr/wX".to_string(),
+            name: "yaklang".to_string(),
+            runtime: "herdr".to_string(),
+            active: false,
+            resolved_target: Some(serde_json::json!({
+                "canonical": {
+                    "name": "yaklang",
+                    "runtime": "herdr",
+                    "transport": "local",
+                    "target": "",
+                    "path": "~/Developer/Yak/yaklang",
+                    "session": "default",
+                    "socket": "/tmp/herdr.sock",
+                    "workspace_id": "wX"
+                },
+                "spec": {
+                    "transport": "local",
+                    "alias": null,
+                    "session": "default",
+                    "runtime": "herdr",
+                    "path": "~/Developer/Yak/yaklang",
+                    "socket": "/tmp/herdr.sock",
+                    "create": true,
+                    "provenance": { "project_id": "yaklang-herdr", "worktree_id": null },
+                    "template": null
+                }
+            })),
+        },
+        vec![ClientTab {
+            id: 8,
+            name: "yaklang".to_string(),
+            is_active: true,
+        }],
+        vec![(
+            8,
+            vec![ClientPane {
+                id: 80,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                title: "yaklang".to_string(),
+            }],
+        )],
+    );
+    let (view, cx) = mount(store, cx);
+    let commands = cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.set_picker_data_for_tests(
+                serde_json::json!([{
+                    "id": "yaklang-herdr",
+                    "name": "yaklang",
+                    "path": "~/Developer/Yak/yaklang",
+                    "runtime": {
+                        "id": "herdr",
+                        "session": "default",
+                        "socket": "/tmp/herdr.sock",
+                        "workspace_id": "wD"
+                    },
+                    "transport": { "id": "local" }
+                }]),
+                vec![],
+            );
+            assert!(
+                app.adopt_opened_project_identities_for_tests(),
+                "新建出来的 wX 必须被回收"
+            );
+            let commands = app.take_commands_for_tests();
+            assert!(
+                !app.adopt_opened_project_identities_for_tests(),
+                "同一次身份不能反复写配置"
+            );
+            commands
+        })
+    });
+    let value = commands
+        .iter()
+        .find_map(|command| match command {
+            ClientCommand::ConfigApply { path, value } if path == "projects" => Some(value),
+            _ => None,
+        })
+        .expect("必须发 projects ConfigApply");
+    assert_eq!(
+        value[0]["runtime"]["workspace_id"].as_str(),
+        Some("wX"),
+        "写回的必须是 Core 实际创建的 workspace id"
+    );
+}
