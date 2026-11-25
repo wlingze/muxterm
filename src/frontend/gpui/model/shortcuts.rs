@@ -378,27 +378,16 @@ pub fn builtin_action(chord: &KeyChord) -> Option<KeyAction> {
     if (key == "\r" || key == "\n")
         && !chord.shift
         && !chord.control
-        && ((chord.command && !chord.option) || (chord.option && !chord.command))
+        && chord.command
+        && !chord.option
     {
         return Some(KeyAction::TogglePaneFullscreen);
     }
 
-    // Alt+T / Alt+S / Alt+V / Alt+[ / Alt+] / Alt+1..9（兼容 TUI）
-    if chord.option && !chord.command {
-        match key {
-            "t" => return Some(KeyAction::NewTab),
-            "s" => return Some(KeyAction::SplitHorizontal),
-            "v" => return Some(KeyAction::SplitVertical),
-            "[" => return Some(KeyAction::PrevPane),
-            "]" => return Some(KeyAction::NextPane),
-            "0" => return Some(KeyAction::SwitchLastTab),
-            _ => {
-                if let Some(n) = single_digit(key) {
-                    return Some(KeyAction::SwitchTab(n));
-                }
-            }
-        }
-    }
+    // Option 是终端的 Meta 键（`[platform.macos] option_as_alt` 默认开）：
+    // Alt+字母必须留给 shell（readline 的 Alt-F/Alt-B），不做应用动作。
+    // Linux / Windows 的命令键就是 Alt，`normalize_keystroke` 已把它折进
+    // `command`，所以这里不保留 option-only 绑定不会丢掉任何窗口动作。
 
     // Cmd-B 切换主窗口侧边栏。
     if chord.command && !chord.shift && !chord.option && !chord.control && key == "b" {
@@ -827,12 +816,22 @@ mod tests {
         }
     }
 
-    /// 对照 `testAltZeroSwitchesToLastTab`。
+    /// Option 是终端的 Meta 键：Alt+T/S/V/[ ]/0/1..9 都进 shell，不做窗口动作。
+    ///
+    /// 用户报障：Herdr 里 Alt-F（物理 F，Colemak 锚点 t）被当成 NewTab。
     #[test]
-    fn alt_zero_switches_to_last_tab() {
+    fn option_letters_stay_terminal_keys() {
+        for key in ["t", "s", "v", "[", "]", "0", "1", "9", "f", "b"] {
+            assert_eq!(
+                builtin_action(&KeyChord::option(key)),
+                None,
+                "Option+{key} 必须进终端"
+            );
+        }
+        // Cmd 侧的动作都在，不受影响。
         assert_eq!(
-            builtin_action(&KeyChord::option("0")),
-            Some(KeyAction::SwitchLastTab)
+            builtin_action(&KeyChord::command("t")),
+            Some(KeyAction::NewTab)
         );
     }
 
@@ -961,19 +960,6 @@ mod tests {
         assert_eq!(
             builtin_action(&KeyChord::command("r")),
             Some(KeyAction::Attention)
-        );
-    }
-
-    /// 对照 `testAltBracketAlsoSwitchesPane`。
-    #[test]
-    fn alt_bracket_also_switches_pane() {
-        assert_eq!(
-            builtin_action(&KeyChord::option("[")),
-            Some(KeyAction::PrevPane)
-        );
-        assert_eq!(
-            builtin_action(&KeyChord::option("]")),
-            Some(KeyAction::NextPane)
         );
     }
 
@@ -1132,16 +1118,23 @@ mod tests {
         );
     }
 
-    /// 对照 `testAltEnterTogglesPaneFullscreen`。
+    /// 对照 `testAltEnterTogglesPaneFullscreen` 的 Cmd 部分：Option+Enter 是
+    /// 终端的 Meta-Enter（ESC CR），不能拿来放大 pane。
     #[test]
-    fn alt_enter_toggles_pane_fullscreen() {
+    fn option_enter_stays_a_terminal_key() {
         assert_eq!(
-            builtin_action(&KeyChord::option("\r")),
+            builtin_action(&KeyChord::command("\r")),
             Some(KeyAction::TogglePaneFullscreen)
         );
         assert_eq!(
+            builtin_action(&KeyChord::option("\r")),
+            None,
+            "Option+Enter 必须进终端"
+        );
+        assert_eq!(
             builtin_action(&KeyChord::option("\n")),
-            Some(KeyAction::TogglePaneFullscreen)
+            None,
+            "Option+Enter 必须进终端"
         );
         assert_eq!(
             builtin_action(&KeyChord::new(true, false, true, false, "\r")),
@@ -1180,7 +1173,7 @@ mod tests {
                 chord.key
             );
         }
-        // Alt 追加绑定也生效。
+        // 用户显式写的 Alt 绑定仍然生效：默认表不占 Option，但不夺走用户的选择。
         assert_eq!(
             action(&KeyChord::option("1"), Some(&custom), &suppressed),
             Some(KeyAction::SwitchTab(1))

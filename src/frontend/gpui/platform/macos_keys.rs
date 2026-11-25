@@ -179,4 +179,25 @@ mod tests {
         assert_eq!(resolve_native(5, 1 << 20, "d", false), None);
         assert_eq!(resolve_native(5, 1 << 20, "d", true), None);
     }
+
+    /// Option 是终端的 Meta 键（`option_as_alt` 默认开）。
+    ///
+    /// 用户报障：Herdr 里 Alt-F 不是「前移一个词」，而是开了新 tab。
+    /// 物理 F 键在 Colemak 锚点是 `t`，旧表把 Option+t 绑成 NewTab。
+    #[test]
+    fn option_letters_reach_the_terminal() {
+        configure(&ShortcutMap::default(), false, false);
+        for (code, layout) in [(3, "f"), (17, "t"), (1, "s"), (9, "v"), (18, "1")] {
+            assert_eq!(
+                resolve_native(code, 1 << 19, layout, false),
+                None,
+                "Option 组合必须进终端: code={code} layout={layout}"
+            );
+        }
+        // Cmd 仍走应用动作：物理 F 键 = 新 tab。
+        assert_eq!(
+            resolve_native(3, 1 << 20, "f", false),
+            Some(ShortcutCommand::Action(KeyAction::NewTab))
+        );
+    }
 }

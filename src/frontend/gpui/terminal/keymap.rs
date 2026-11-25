@@ -35,6 +35,24 @@ pub fn encode(press: &KeyPress, app_cursor_keys: bool) -> Option<Vec<u8>> {
         }
     }
 
+    // macOS：Option+字符的 `key_char` 是重音结果（Option+F → `ƒ`）。
+    // `[platform.macos] option_as_alt` 默认把 Option 当 Alt，Alt+字符必须发
+    // ESC + **布局字符**，Alt+Shift 保持大写。非 ASCII 布局没有对应字符，
+    // 退回下面的原样输出（ESC + 实际字符）。
+    if press.alt {
+        let mut chars = key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if ch.is_ascii_alphanumeric() || ch.is_ascii_punctuation() {
+                let ch = if press.shift && ch.is_ascii_alphabetic() {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                };
+                return Some(vec![0x1b, ch as u8]);
+            }
+        }
+    }
+
     if let Some(text) = &press.key_char {
         // 输入法占位符（U+FFFF/U+FFFE）不能进 PTY：远端 zsh 会显示成 <ffff>。
         // 对照 macOS `MuxTerminalView.keyDown` / `insertText`。
@@ -221,6 +239,33 @@ mod tests {
         let mut keys = press("b");
         keys.alt = true;
         assert_eq!(encode(&keys, false), Some(vec![0x1b, b'b']));
+    }
+
+    /// macOS 的 Option+字母会给出重音字符（Option+F → `ƒ`）。
+    ///
+    /// 用户报障：Herdr 里 Alt-F 不是「前移一个词」，而是塞进一个 `ƒ`。
+    /// `[platform.macos] option_as_alt` 默认把 Option 当 Alt，必须发
+    /// ESC + **布局字符**，不能发 Option 的重音结果。
+    #[test]
+    fn alt_letter_keeps_the_layout_character() {
+        let mut keys = press("f");
+        keys.alt = true;
+        keys.key_char = Some("ƒ".into());
+        assert_eq!(encode(&keys, false), Some(vec![0x1b, b'f']));
+        keys.shift = true;
+        assert_eq!(
+            encode(&keys, false),
+            Some(vec![0x1b, b'F']),
+            "Alt+Shift 保大写"
+        );
+        // 非 ASCII 布局没有可用的 ESC 前缀字符：原样保留 Option 结果。
+        let mut cyrillic = press("ж");
+        cyrillic.alt = true;
+        cyrillic.key_char = Some("ж".into());
+        assert_eq!(
+            encode(&cyrillic, false),
+            Some([0x1b].into_iter().chain("ж".bytes()).collect())
+        );
     }
 
     #[test]

@@ -4725,6 +4725,11 @@ impl GpuiApp {
             cx.stop_propagation();
             return;
         }
+        // 终端编码必须用**布局字符**：物理键位（Colemak 锚点）只服务快捷键动作。
+        // 用户报障：Herdr 里 Ctrl-E / Alt-F 失效——物理 E/F 的 Colemak 锚点是
+        // `f` / `t`，旧代码把锚点也写进发往 shell 的 KeyPress，于是 Ctrl-E
+        // 发成 0x06（Ctrl-F）、Alt-F 发成 ESC t。
+        let typed = keystroke.clone();
         let mut routed = keystroke.clone();
         if let Some(key) = physical_key {
             routed.key = key.to_string();
@@ -5184,10 +5189,11 @@ impl GpuiApp {
             .map(|surface| surface.grid().app_cursor_keys())
             .unwrap_or(false);
         // 终端编码用**原始**修饰键：归一化只服务窗口动作，终端要的是用户真实
-        // 按下的 Ctrl / Alt / Shift（Linux 上 Alt = Meta 前缀）。
+        // 按下的 Ctrl / Alt / Shift（Linux 上 Alt = Meta 前缀）。键位与字符取
+        // `typed`（布局字符），不能用 `keystroke`（已换成快捷键锚点）。
         let press = KeyPress {
-            key: keystroke.key.clone(),
-            key_char: keystroke.key_char.clone(),
+            key: typed.key.clone(),
+            key_char: typed.key_char.clone(),
             ctrl: raw_modifiers.control,
             alt: raw_modifiers.alt,
             shift: raw_modifiers.shift,
