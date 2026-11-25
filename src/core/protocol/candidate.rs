@@ -39,23 +39,31 @@ pub struct ExistingCandidateRef {
     pub socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// Herdr git worktree checkout：还没打开成 workspace 时身份就是它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 impl ExistingCandidateRef {
     /// Build an opaque, delimiter-safe key for Recent/inventory lookup.
     pub fn key(&self) -> String {
-        [
+        let mut components = vec![
             self.runtime_id.as_str(),
             self.transport_id.as_str(),
             self.target.as_str(),
             self.session.as_deref().unwrap_or_default(),
             self.socket.as_deref().unwrap_or_default(),
             self.workspace_id.as_deref().unwrap_or_default(),
-        ]
-        .iter()
-        .map(|value| format!("{}:{value}", value.len()))
-        .collect::<Vec<_>>()
-        .join("|")
+        ];
+        // 只有 worktree 行才追加：已有用户的 attach 历史 key 必须保持不变。
+        if let Some(worktree) = self.worktree_path.as_deref() {
+            components.push(worktree);
+        }
+        components
+            .iter()
+            .map(|value| format!("{}:{value}", value.len()))
+            .collect::<Vec<_>>()
+            .join("|")
     }
 }
 
@@ -140,6 +148,7 @@ impl Candidate {
             session: candidate.session.clone(),
             socket: candidate.socket.clone(),
             workspace_id: candidate.workspace_id.clone(),
+            worktree_path: candidate.worktree_path.clone(),
         };
         let mut row = Self::new(CandidateRef::Existing { identity }, &candidate.name);
         row.subtitle = candidate.target.clone();
@@ -209,6 +218,12 @@ pub struct ExistingCandidate {
     pub session: Option<String>,
     pub socket: Option<String>,
     pub workspace_id: Option<String>,
+    /// 未打开的 Herdr git worktree checkout 路径（`workspace_id` 为空时用它）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    /// worktree 的 git 分支（只用于展示，不参与身份）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub branch: String,
 }
 
 #[cfg(test)]
@@ -226,6 +241,7 @@ mod tests {
             session: Some("muxterm".into()),
             socket: Some("muxterm.sock".into()),
             workspace_id: None,
+            ..Default::default()
         }
     }
 

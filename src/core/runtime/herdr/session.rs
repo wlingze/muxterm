@@ -1054,6 +1054,8 @@ pub struct HerdrWorktreeRecord {
     pub repo_root: String,
     pub linked: bool,
     pub open_workspace_id: Option<String>,
+    /// Herdr 给这个 checkout 的展示名（通常就是仓库名）。
+    pub label: String,
 }
 
 impl HerdrWorktreeRecord {
@@ -1075,6 +1077,11 @@ impl HerdrWorktreeRecord {
                 .get("open_workspace_id")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            label: v
+                .get("label")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
         })
     }
 

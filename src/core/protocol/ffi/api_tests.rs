@@ -1649,6 +1649,8 @@ fn session_candidate_json_preserves_runtime_attach_identity() {
         session: Some("agents".into()),
         socket: Some("/remote/.config/herdr/sessions/agents/herdr.sock".into()),
         workspace_id: Some("w7".into()),
+        worktree_path: None,
+        branch: String::new(),
     };
 
     let json = session_candidate_json(&candidate);

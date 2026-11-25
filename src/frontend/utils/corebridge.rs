@@ -530,6 +530,9 @@ pub struct ClientExistingCandidateRef {
     pub socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<String>,
+    /// 未打开的 Herdr git worktree：身份是 checkout 路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 /// Owned candidate identity sent back to Core when a row is selected.
@@ -1218,6 +1221,10 @@ pub struct ExistingCandidate {
     pub socket: Option<String>,
     #[serde(default)]
     pub workspace_id: Option<String>,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch: String,
 }
 
 /// An owned tmux session row returned by the transport discovery ABI.

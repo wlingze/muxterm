@@ -161,6 +161,8 @@ impl TmuxDriver {
                 session: Some(s.name),
                 socket: socket.clone(),
                 workspace_id: None,
+                worktree_path: None,
+                branch: String::new(),
             })
             .collect())
     }

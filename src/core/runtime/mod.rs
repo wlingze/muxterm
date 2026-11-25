@@ -78,6 +78,51 @@ pub(crate) fn list_herdr_workspaces_at(
     )
 }
 
+/// One Herdr git worktree checkout discovered for a repository.
+pub(crate) struct HerdrWorktreeProbe {
+    pub path: String,
+    pub branch: String,
+    pub label: String,
+    /// 已经作为 workspace 打开的 worktree 才会带这个 id。
+    pub open_workspace_id: Option<String>,
+    /// 仓库根目录：同一个仓库的多个 workspace 会返回同一批 checkout，按它去重。
+    pub repo_root: String,
+}
+
+/// 列一个 Herdr workspace 所属仓库的全部 checkout。
+///
+/// 同一个仓库的多个 workspace 会返回同一批 worktree；调用方按仓库去重。
+pub(crate) fn list_herdr_worktrees_at(
+    session_name: &str,
+    socket: &std::path::Path,
+    workspace_id: &str,
+) -> Option<Vec<HerdrWorktreeProbe>> {
+    let session = herdr::session::HerdrSession::new(session_name, socket);
+    let list = session.worktree_list(workspace_id).ok()?;
+    let repo_root = list.repo_root.clone();
+    Some(
+        list.worktrees
+            .into_iter()
+            .map(|worktree| HerdrWorktreeProbe {
+                label: if worktree.label.is_empty() {
+                    worktree
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or_default()
+                        .to_string()
+                } else {
+                    worktree.label
+                },
+                path: worktree.path,
+                branch: worktree.branch,
+                open_workspace_id: worktree.open_workspace_id,
+                repo_root: repo_root.clone(),
+            })
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::herdr::runtime::HerdrRuntime;

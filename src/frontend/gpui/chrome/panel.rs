@@ -534,7 +534,14 @@ fn render_row(
         &row,
         PanelRow::Target { .. } | PanelRow::Existing { saved: true, .. }
     );
-    let can_save = matches!(&row, PanelRow::Existing { saved: false, .. });
+    let can_save = matches!(
+        &row,
+        PanelRow::Existing {
+            saved: false,
+            config,
+            ..
+        } if config.worktree_path.is_none()
+    );
     let attention_label = match &row {
         PanelRow::Attention { status, .. } => Some((status.as_str().to_string(), color)),
         _ => None,

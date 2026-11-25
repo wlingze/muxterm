@@ -27,6 +27,7 @@ QuickConnect / macOS / CLI 都读这一份。不要在 frontend 里长第二套�
 | **WorkspaceSpec** | `Catalog::resolve` 的输出；Core 内部 | frontend 可构造的结构 |
 | **target / connect name** | 怎么到对端：本机 `local` 或 SSH Host alias | 可 attach 的格子 |
 | **session**（发现层） | 可 attach 的格子：tmux session 名、Herdr workspace | 产品类型 Session（已删） |
+| **worktree_path**（发现层） | 还没打开成 workspace 的 Herdr git checkout | 显示名；同名 checkout 很常见 |
 
 ### 1.1 两个曾经都叫 Transport 的东西
 

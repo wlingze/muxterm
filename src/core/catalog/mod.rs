@@ -353,6 +353,10 @@ impl Catalog {
 
                 let scoped: Vec<&ExistingCandidate> = candidates
                     .iter()
+                    // 未打开的 worktree 不是已存在的 workspace：它只能在
+                    // `resolve_existing_candidate` 里按 path 打开，绝不能参与
+                    // 「同名候选」匹配。
+                    .filter(|candidate| candidate.worktree_path.is_none())
                     .filter(|candidate| {
                         candidate_in_scope(
                             candidate,
@@ -829,6 +833,94 @@ impl Catalog {
         })
     }
 
+    /// 打开一个还没打开成 workspace 的 Herdr worktree checkout。
+    ///
+    /// 身份是 checkout 的绝对路径（不是显示名）：同名 worktree 很常见。
+    /// 如果它已经被别的客户端打开，就直接 attach 那个 workspace。
+    fn open_worktree_candidate(
+        &self,
+        driver: &dyn RuntimeProvider,
+        connect: &dyn TargetConnection,
+        identity: &ExistingCandidateRef,
+        worktree: &str,
+        candidates: &[ExistingCandidate],
+    ) -> Result<ResolvedTarget, resolver::ResolveError> {
+        use crate::projects::{TargetRuntime, TargetTransport};
+
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate.worktree_path.as_deref() == Some(worktree))
+            .ok_or_else(|| {
+                // worktree 被删掉/挪走了：必须明确失败，不能退回同名 workspace。
+                resolver::ResolveError::ExistingCandidateNotFound {
+                    key: identity.key(),
+                }
+            })?;
+        let transport = match identity.transport_id.as_str() {
+            "local" => TargetTransport::Local,
+            "ssh" => TargetTransport::Ssh {
+                name: identity.target.clone(),
+            },
+            other => {
+                return Err(resolver::ResolveError::UnknownTransport {
+                    id: other.to_string(),
+                });
+            }
+        };
+        let display_name = if candidate.name.trim().is_empty() {
+            worktree.rsplit('/').next().unwrap_or_default().to_string()
+        } else {
+            candidate.name.clone()
+        };
+        if let Some(workspace_id) = candidate.workspace_id.clone() {
+            let mut attached = candidate.clone();
+            attached.workspace_id = Some(workspace_id);
+            let canonical = descriptor_from_existing(&attached).map_err(|error| {
+                resolver::ResolveError::InvalidIdentity {
+                    identity: identity.key(),
+                    reason: format!("{error:#}"),
+                }
+            })?;
+            return Ok(self.resolved_from_candidate(&canonical, &attached));
+        }
+        let runtime_spec = crate::runtime::RuntimeSpec {
+            transport: identity.transport_id.clone(),
+            alias: match &transport {
+                TargetTransport::Ssh { name } => Some(name.clone()),
+                TargetTransport::Local => None,
+            },
+            session: candidate
+                .session
+                .clone()
+                .or_else(|| candidate.namespace.clone())
+                .unwrap_or_default(),
+            runtime: identity.runtime_id.clone(),
+            path: worktree.to_string(),
+            socket: candidate.socket.clone(),
+            create: true,
+            scrollback_lines: 10_000,
+        };
+        let created = driver
+            .create_identity(connect, &runtime_spec, Some(display_name.as_str()))
+            .map_err(|error| resolver::ResolveError::CreateNotAllowed {
+                identity: identity.key(),
+                reason: error.to_string(),
+            })?;
+        let canonical = ResolvedTargetDescriptor {
+            name: display_name,
+            runtime: TargetRuntime::Herdr,
+            transport,
+            path: worktree.to_string(),
+            // provider 约定：create 结果里的 path 是新的 workspace id。
+            workspace_id: Some(created.path.clone()),
+            socket: created.socket.clone().or_else(|| candidate.socket.clone()),
+            session: (!created.session.is_empty()).then(|| created.session.clone()),
+        };
+        let mut resolved = self.resolved_from_candidate(&canonical, candidate);
+        resolved.spec.create = true;
+        Ok(resolved)
+    }
+
     fn resolve_existing_candidate(
         &self,
         connections: &mut ConnectionRegistry,
@@ -863,6 +955,15 @@ impl Catalog {
                 target: connect_target.to_string(),
                 message: format!("{error:#}"),
             })?;
+        if let Some(worktree) = identity.worktree_path.as_deref() {
+            return self.open_worktree_candidate(
+                driver,
+                connect.as_ref(),
+                identity,
+                worktree,
+                &candidates,
+            );
+        }
         let candidate = candidates
             .iter()
             .find(|candidate| existing_identity_matches(candidate, identity))
@@ -1081,6 +1182,7 @@ fn existing_identity_matches(
         && candidate.session == identity.session
         && candidate.socket == identity.socket
         && candidate.workspace_id == identity.workspace_id
+        && candidate.worktree_path == identity.worktree_path
 }
 
 /// The all-target discovery view uses `local` as the user-facing connect name,
@@ -1115,8 +1217,8 @@ fn descriptor_from_existing(
         },
         other => anyhow::bail!("unknown transport '{other}'"),
     };
-    // Herdr workspace_id 是身份字段；发现结果没有项目目录。
-    let path = String::new();
+    // Herdr workspace_id 是身份字段；未打开的 worktree 行才有真实 checkout 路径。
+    let path = candidate.worktree_path.clone().unwrap_or_default();
     let mut config =
         ResolvedTargetDescriptor::new(candidate.name.clone(), runtime, transport, path);
     config.session = candidate

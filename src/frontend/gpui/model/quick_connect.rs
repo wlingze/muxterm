@@ -21,6 +21,12 @@ pub struct TargetConfig {
     pub workspace_id: Option<String>,
     /// `config.toml` 里的稳定 Project id。连接指纹不是项目 id。
     pub persisted_id: Option<String>,
+    /// 还没打开成 workspace 的 Herdr git worktree checkout。
+    ///
+    /// 有值 = 这一行是「可打开的 worktree」；身份是路径，不是显示名。
+    pub worktree_path: Option<String>,
+    /// worktree 的 git 分支（只展示）。
+    pub branch: String,
 }
 
 impl TargetConfig {
@@ -53,6 +59,8 @@ impl TargetConfig {
             self.session.clone().unwrap_or_default(),
             self.socket.clone().unwrap_or_default(),
             self.workspace_id.clone().unwrap_or_default(),
+            self.worktree_path.clone().unwrap_or_default(),
+            self.branch.clone(),
         ]
     }
 }

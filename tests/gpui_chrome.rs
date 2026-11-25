@@ -2482,6 +2482,31 @@ fn existing_runtime(
         attached: false,
         workspace_id: None,
         path: String::new(),
+        worktree_path: None,
+        branch: String::new(),
+    }
+}
+
+/// 未打开的 Herdr worktree 行：身份是 checkout 路径 + 分支。
+fn herdr_worktree_existing(
+    name: &str,
+    path: &str,
+    branch: &str,
+) -> muxterm::frontend::gpui::model::existing::ExistingRuntime {
+    use muxterm::frontend::gpui::model::existing::ExistingRuntime;
+    ExistingRuntime {
+        name: name.to_string(),
+        runtime: "herdr".to_string(),
+        transport: "local".to_string(),
+        target: String::new(),
+        session: "default".to_string(),
+        socket: Some("/tmp/herdr.sock".to_string()),
+        windows: 0,
+        attached: false,
+        workspace_id: None,
+        path: path.to_string(),
+        worktree_path: Some(path.to_string()),
+        branch: branch.to_string(),
     }
 }
 
@@ -2502,6 +2527,8 @@ fn herdr_existing(
         attached: false,
         workspace_id: Some(workspace_id.to_string()),
         path: String::new(),
+        worktree_path: None,
+        branch: String::new(),
     }
 }
 
@@ -3631,6 +3658,8 @@ fn panel_dedupes_existing_sessions_that_are_already_open(cx: &mut TestAppContext
                 attached: false,
                 workspace_id: None,
                 path: "/home/u/dev".to_string(),
+                worktree_path: None,
+                branch: String::new(),
             }]);
             app.show_panel(PanelTab::Workspaces, cx);
         })
@@ -6757,4 +6786,126 @@ fn opening_a_project_adopts_the_created_herdr_workspace_id(cx: &mut TestAppConte
         Some("wX"),
         "写回的必须是 Core 实际创建的 workspace id"
     );
+}
+
+/// 未打开的 Herdr worktree 也要在 Quick Connect 里：同名不同 checkout 各一行，
+/// 点谁打开谁（身份是 checkout 路径，不是显示名）。
+#[gpui::test]
+fn unopened_herdr_worktrees_are_listed_and_open_their_checkout(cx: &mut TestAppContext) {
+    use muxterm::frontend::command_queue::ClientCommand;
+    use muxterm::frontend::gpui::chrome::panel_view::PanelRow;
+    use muxterm::frontend::utils::corebridge::{ClientCandidateRef, ClientOpenIntent};
+    let mut store = store_with_two_workspaces();
+    // 已经打开了一个同名 herdr workspace：不能把 worktree 行按名字吞掉。
+    store.replace_topology(
+        ClientWorkspace {
+            id: "local//default/herdr/wT".to_string(),
+            name: "yaklang".to_string(),
+            runtime: "herdr".to_string(),
+            active: false,
+            resolved_target: Some(serde_json::json!({
+                "canonical": {
+                    "name": "yaklang",
+                    "runtime": "herdr",
+                    "transport": "local",
+                    "target": "",
+                    "path": "",
+                    "session": "default",
+                    "socket": "/tmp/herdr.sock",
+                    "workspace_id": "wT"
+                },
+                "spec": {
+                    "transport": "local",
+                    "alias": null,
+                    "session": "default",
+                    "runtime": "herdr",
+                    "path": "",
+                    "socket": "/tmp/herdr.sock",
+                    "create": false,
+                    "provenance": null,
+                    "template": null
+                }
+            })),
+        },
+        vec![ClientTab {
+            id: 9,
+            name: "yaklang".to_string(),
+            is_active: true,
+        }],
+        vec![(
+            9,
+            vec![ClientPane {
+                id: 90,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                title: "yaklang".to_string(),
+            }],
+        )],
+    );
+    let (view, cx) = mount(store, cx);
+    let (listed, commands) = cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_existing_for_tests(vec![
+                herdr_worktree_existing("yaklang", "/Yak/yaklang-worktrees/mitm", "fix/mitm"),
+                herdr_worktree_existing("yaklang", "/Yak/yaklang/.worktree/jar", "test/java"),
+            ]);
+            app.show_panel(
+                muxterm::frontend::gpui::model::panel::PanelTab::Workspaces,
+                cx,
+            );
+            let listed: Vec<String> = app
+                .panel_rows()
+                .iter()
+                .filter_map(|row| match row {
+                    PanelRow::Existing { config, .. } => config.worktree_path.clone(),
+                    _ => None,
+                })
+                .collect();
+            let second = app
+                .panel_rows()
+                .iter()
+                .position(|row| {
+                    matches!(
+                        row,
+                        PanelRow::Existing { config, .. }
+                            if config.worktree_path.as_deref()
+                                == Some("/Yak/yaklang/.worktree/jar")
+                    )
+                })
+                .expect("第二条 worktree 必须在列表里");
+            app.select_panel_row(second, cx);
+            app.activate_panel_row(cx);
+            (listed, app.take_commands_for_tests())
+        })
+    });
+    assert_eq!(
+        listed,
+        vec![
+            "/Yak/yaklang-worktrees/mitm".to_string(),
+            "/Yak/yaklang/.worktree/jar".to_string()
+        ],
+        "两个同名 worktree 必须各占一行"
+    );
+    let request = commands
+        .iter()
+        .find_map(|command| match command {
+            ClientCommand::OpenCandidate { request } => Some(request),
+            _ => None,
+        })
+        .expect("必须发 OpenCandidate");
+    assert_eq!(
+        request.intent,
+        ClientOpenIntent::CreateIfMissing,
+        "未打开的 worktree 要交给 Core 打开 checkout"
+    );
+    let ClientCandidateRef::Existing { identity } = &request.candidate else {
+        panic!("Existing ref: {:?}", request.candidate);
+    };
+    assert_eq!(
+        identity.worktree_path.as_deref(),
+        Some("/Yak/yaklang/.worktree/jar"),
+        "点第二条必须打开第二条的 checkout"
+    );
+    assert!(identity.workspace_id.is_none());
 }

@@ -264,6 +264,8 @@ pub fn config_from_project(value: &Value) -> Option<TargetConfig> {
         socket: runtime["socket"].as_str().map(str::to_string),
         workspace_id: runtime["workspace_id"].as_str().map(str::to_string),
         persisted_id: value["id"].as_str().map(str::to_string),
+        worktree_path: None,
+        branch: String::new(),
     })
 }
 
@@ -352,6 +354,8 @@ mod tests {
             socket: Some("/run/herdr.sock".into()),
             workspace_id: Some("w2".into()),
             persisted_id: None,
+            worktree_path: None,
+            branch: String::new(),
         };
         let mut projects = ProjectList::new(&json!([]));
         projects.upsert(&config);

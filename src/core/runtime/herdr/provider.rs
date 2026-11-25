@@ -310,6 +310,8 @@ impl RuntimeProvider for HerdrDriver {
                     session: e.herdr_session.clone(),
                     socket: e.herdr_socket.clone(),
                     workspace_id: e.herdr_workspace_id.clone(),
+                    worktree_path: e.herdr_worktree_path.clone(),
+                    branch: e.herdr_worktree_branch.clone().unwrap_or_default(),
                 })
                 .collect());
         }
@@ -330,6 +332,8 @@ impl RuntimeProvider for HerdrDriver {
                 session: e.herdr_session.clone(),
                 socket: e.herdr_socket.clone(),
                 workspace_id: e.herdr_workspace_id.clone(),
+                worktree_path: e.herdr_worktree_path.clone(),
+                branch: e.herdr_worktree_branch.clone().unwrap_or_default(),
             })
             .collect())
     }
@@ -402,6 +406,8 @@ impl RuntimeProvider for HerdrDriver {
                 session: Some(spec.session.clone()),
                 socket: Some(socket.into()),
                 workspace_id: Some(workspace.workspace_id),
+                worktree_path: None,
+                branch: String::new(),
             })
             .collect())
     }
