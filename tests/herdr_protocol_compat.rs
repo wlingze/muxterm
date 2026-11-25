@@ -291,3 +291,177 @@ fn tab_switch_accepts_immediate_input(
         "input sent directly after protocol {protocol} tab switch never reached the shell"
     )
 }
+
+/// 分离的「文本」与「Enter」两次 WriteRaw 必须按点击顺序执行。
+///
+/// 回归：产品把文本走 `pane.send_text`、编辑键走 `pane.send_keys`，两者是
+/// 同一条 API socket 上的串行调用；一旦有人把其中一条改回 control stream
+/// 的 `Input`，两条通道就没有顺序保证，远端会先执行 Enter 再收到文本。
+#[test]
+fn installed_text_and_enter_keep_their_order() -> Result<()> {
+    let herdr = IsolatedHerdr::start("write-raw-order");
+    let executor = tokio::runtime::Runtime::new()?;
+    let _entered = executor.enter();
+    let (workspace_id, _tab, pane) = herdr.create_workspace("/tmp", "write-raw-order");
+    herdr.wait_for_pane_process(&pane);
+    let spec = WorkspaceSpec::herdr(
+        herdr.name(),
+        &workspace_id,
+        herdr.socket_path().to_string_lossy(),
+    );
+    let catalog = Catalog::with_builtins();
+    let mut connections = ConnectionRegistry::new();
+    let mut pool = WorkspacePool::default();
+    let runtime = Muxterm::new_runtime(&catalog, &mut connections, &spec)?;
+    let workspace = executor.block_on(pool.open_spec_with_runtime(&spec, runtime))?;
+    let target = workspace.state().panes(&workspace.state().tabs()[0].id)[0].id;
+    let output_path =
+        std::env::temp_dir().join(format!("muxterm-test-herdr-order-{}", herdr.name()));
+    let command = format!("printf ORDER_OK > {}", output_path.display());
+    // 两次独立调用：文本一次，Enter 一次。跨通道会让 Enter 抢先。
+    ensure!(
+        workspace.execute(Task::WriteRaw {
+            target,
+            data: command.into_bytes()
+        })? == TaskOutcome::Done
+    );
+    ensure!(
+        workspace.execute(Task::WriteRaw {
+            target,
+            data: vec![0x0d]
+        })? == TaskOutcome::Done
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let _ = workspace.refresh();
+        if std::fs::read_to_string(&output_path).is_ok_and(|text| text == "ORDER_OK") {
+            let _ = std::fs::remove_file(&output_path);
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    anyhow::bail!("text and Enter lost their order: {output_path:?} never appeared")
+}
+
+/// kitty 键盘协议下，产品按键必须与 Herdr 自己的语义编码一致。
+///
+/// 真实回归：pane 里的程序请求 kitty 协议后，裸 `0x01` / `ESC f` 只会被回显
+/// （`^A` / `^[f`），行编辑不认。产品必须走 `pane.send_keys`，由 Herdr 按
+/// pane 的协议编码（这里应为 CSI-u）。断言用「产品输出 == herdr CLI 输出」，
+/// 不硬编码具体序列，跨协议版本都成立。
+#[test]
+fn installed_keys_match_herdr_semantic_encoding_in_a_kitty_pane() -> Result<()> {
+    let herdr = IsolatedHerdr::start("kitty-keys");
+    let executor = tokio::runtime::Runtime::new()?;
+    let _entered = executor.enter();
+    let (workspace_id, _tab, pane) = herdr.create_workspace("/tmp", "kitty-keys");
+    herdr.wait_for_pane_process(&pane);
+    let session = HerdrSession::new(herdr.name(), herdr.socket_path());
+    let spec = WorkspaceSpec::herdr(
+        herdr.name(),
+        &workspace_id,
+        herdr.socket_path().to_string_lossy(),
+    );
+    let catalog = Catalog::with_builtins();
+    let mut connections = ConnectionRegistry::new();
+    let mut pool = WorkspacePool::default();
+    let runtime = Muxterm::new_runtime(&catalog, &mut connections, &spec)?;
+    let workspace = executor.block_on(pool.open_spec_with_runtime(&spec, runtime))?;
+    let target = workspace.state().panes(&workspace.state().tabs()[0].id)[0].id;
+
+    let script = std::env::temp_dir().join(format!("muxterm-kitty-probe-{}", herdr.name()));
+    // `$1` = 十六进制输出文件，`$2` = 就绪标记。先请求 kitty，再读一个键。
+    std::fs::write(
+        &script,
+        "#!/bin/sh\n\
+         stty raw -echo\n\
+         printf '\\033[>1u'\n\
+         printf 'READY_%s\\n' \"$2\"\n\
+         perl -e 'alarm 2; binmode STDIN; my $b; sysread(STDIN,$b,8); open(my $f, \">\", $ARGV[0]) or die; print $f unpack(\"H*\", $b // \"\"); close $f;' \"$1\"\n\
+         stty sane\n",
+    )?;
+
+    let mut capture = |label: &str, cli_keys: &str, payload: Vec<u8>| -> Result<String> {
+        let hex_path = std::env::temp_dir().join(format!("muxterm-kitty-{}-{label}", herdr.name()));
+        let _ = std::fs::remove_file(&hex_path);
+        let run = herdr
+            .cli()
+            .args([
+                "pane",
+                "run",
+                &pane,
+                "sh",
+                script.to_str().context("script path")?,
+                hex_path.to_str().context("hex path")?,
+                label,
+            ])
+            .output()?;
+        ensure!(
+            run.status.success(),
+            "pane run failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let marker = format!("READY_{label}");
+        let ready_deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < ready_deadline {
+            if session
+                .pane_read_ansi(&pane)
+                .is_ok_and(|bytes| String::from_utf8_lossy(&bytes).contains(&marker))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if cli_keys.is_empty() {
+            ensure!(
+                workspace.execute(Task::WriteRaw {
+                    target,
+                    data: payload
+                })? == TaskOutcome::Done
+            );
+        } else {
+            let out = herdr
+                .cli()
+                .args(["pane", "send-keys", &pane, cli_keys])
+                .output()?;
+            ensure!(
+                out.status.success(),
+                "pane send-keys failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let _ = workspace.refresh();
+            if let Ok(hex) = std::fs::read_to_string(&hex_path) {
+                if !hex.trim().is_empty() {
+                    let _ = std::fs::remove_file(&hex_path);
+                    return Ok(hex.trim().to_string());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        anyhow::bail!("{label}: kitty pane never received the key")
+    };
+
+    let cli_ctrl_a = capture("ctrl-a-cli", "ctrl+a", Vec::new())?;
+    let product_ctrl_a = capture("ctrl-a-product", "", vec![0x01])?;
+    ensure!(
+        product_ctrl_a == cli_ctrl_a,
+        "Ctrl-A 与 herdr 语义编码不一致: product={product_ctrl_a} cli={cli_ctrl_a}"
+    );
+    ensure!(
+        cli_ctrl_a != "01",
+        "kitty pane 里 Ctrl-A 仍是裸字节，herdr 自己的编码也不对: {cli_ctrl_a}"
+    );
+
+    let cli_alt_f = capture("alt-f-cli", "alt+f", Vec::new())?;
+    let product_alt_f = capture("alt-f-product", "", vec![0x1b, b'f'])?;
+    ensure!(
+        product_alt_f == cli_alt_f,
+        "Alt-F 与 herdr 语义编码不一致: product={product_alt_f} cli={cli_alt_f}"
+    );
+
+    let _ = std::fs::remove_file(&script);
+    Ok(())
+}

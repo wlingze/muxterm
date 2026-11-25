@@ -327,10 +327,14 @@ Live 路径不因 Runtime 而改：
 - Herdr `pane.read` 只生成 Index 快照，永不 feed Surface
 - gap 后 live 必须先 fenced；只有权威 `PaneSnapshot` / full `PaneFrame` 后才能恢复
 
-输入：tmux `send-keys`（字节通道用 `-H`）。Herdr 的普通文本和 CSI 仍写 control
-`Input`（不要逐键 `pane.send_input`，那会自动加 bracketed-paste）。Ctrl / Tab /
-Enter / Esc / Backspace 走 `pane.send_keys`，由 Herdr 按 pane 当前键盘协议编码；
-原样写入 `0x05` 会被协商过 kitty / modifyOtherKeys 的 shell 回显成 `^E`。
+输入：tmux `send-keys`（字节通道用 `-H`）。Herdr 的键盘输入全部走同一个 API
+socket，保证顺序：Ctrl / Tab / Enter / Esc / Backspace / Alt+字符 走
+`pane.send_keys`，由 Herdr 按 pane 当前键盘协议编码（kitty / modifyOtherKeys
+下是 CSI-u，普通 shell 是控制字节）；普通文本与 CSI 走 `pane.send_text`
+（原样写 PTY，不要逐键 `pane.send_input`，那会自动加 bracketed-paste）。
+把 `0x05` 或 `ESC f` 原样写进已被协商成 kitty 协议的 pane，shell 只会回显
+`^E` / `^[f`，行编辑不认。两条 RPC 同 socket 串行，所以文本+Enter 不会
+跨通道抢先。
 
 Herdr 同一终端同时只有一个 controller 的约束是 **adapter 内部**的 wire 事实，不是 frontend
 的「前台校准」或 `set_foreground` 产品 API。frontend 不再维护 foreground/background slot。

@@ -2,8 +2,9 @@
 //!
 //! 一个 `HerdrSession`（Arc）可被多个 `HerdrRuntime` 共享；每个 Runtime
 //! 只填一个 Muxterm Workspace。直播字节走 observe 流（client socket），
-//! attach 快照用 `pane.read`；原始键盘字节走 `pane.send_text`，语义按键走
-//! `pane.send_keys`。逐键输入禁止走会自动包 bracketed-paste 的 `pane.send_input`。
+//! attach 快照用 `pane.read`；键盘输入走同一个 API socket：编辑键
+//! `pane.send_keys`（Herdr 按 pane 的键盘协议编码），文本/CSI `pane.send_text`
+//! （原样写 PTY，不加 bracketed-paste）。两者串行，字节顺序与逐键顺序一致。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{mpsc, Arc};
@@ -43,6 +44,38 @@ use super::session::{
     SessionSnapshot,
 };
 use super::wire_compat::WireProtocol;
+
+/// `Task::WriteRaw` 的投递计划。
+///
+/// 语义按键走 `pane.send_keys`（Herdr 按 pane 的键盘协议编码），文本与 CSI
+/// 走 `pane.send_text`（原样写 PTY）；两者同一个 API socket，顺序不变。
+#[derive(Debug, PartialEq, Eq)]
+enum WriteRawPlan {
+    Keys(Vec<String>),
+    Text(String),
+    Raw,
+}
+
+/// 单条 `pane.send_text` 的上限：API 是 JSON 行，超大粘贴要分片。
+const TEXT_CHUNK_BYTES: usize = 16 * 1024;
+
+/// 按字符边界切片，避免把 UTF-8 拆坏。
+fn chunk_text(text: &str, max: usize) -> Vec<&str> {
+    if text.len() <= max {
+        return vec![text];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut end = (start + max).min(text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        chunks.push(&text[start..end]);
+        start = end;
+    }
+    chunks
+}
 
 /// HerdrRuntime 支持的能力（v1 不含 WorktreeRemove）。
 const HERDR_CAPABILITIES: &[RuntimeCapability] = &[
@@ -3437,15 +3470,35 @@ impl HerdrRuntime {
         }
     }
 
-    /// 编辑键交给 `pane.send_keys`，其余字节仍走 control `Input`。
+    /// `Task::WriteRaw` 的字节按语义分类：编辑键走 `pane.send_keys`，文本/CSI
+    /// 走 `pane.send_text`，两者都在同一个 API socket 上按顺序执行。
+    fn write_raw_plan(data: &[u8]) -> WriteRawPlan {
+        if let Some(keys) = Self::protocol_keys(data) {
+            return WriteRawPlan::Keys(keys);
+        }
+        match std::str::from_utf8(data) {
+            Ok(text) if !text.is_empty() => WriteRawPlan::Text(text.to_string()),
+            _ => WriteRawPlan::Raw,
+        }
+    }
+
+    /// 编辑键交给 `pane.send_keys`，其余字节仍走 raw text。
     ///
     /// Herdr VT 会跟 shell 协商 kitty / modifyOtherKeys。控制流把 `0x05`
     /// 原样写进 PTY 时，shell 把它回显成 `^E`，行编辑不认。tmux 没有这层
     /// 协商，`send-keys -H` 的同一个字节就能用。这里只翻译纯控制字节
-    /// （Ctrl-A/E/P/N、Tab、Enter、Esc、Backspace），粘贴和 CSI 保持原样。
+    /// （Ctrl-A/E/P/N、Tab、Enter、Esc、Backspace、Alt+字符），粘贴和 CSI 保持原样。
     fn protocol_keys(data: &[u8]) -> Option<Vec<String>> {
         if data.is_empty() || data.len() > 32 {
             return None;
+        }
+        // Alt+X：前端把 Meta 前缀编成 ESC + 字符（macOS 的 Option 也走这条）。
+        // CSI / SS3 以 `ESC [` / `ESC O` 开头；大写的 ESC+X 保留原字节，
+        // 让 shell 自己处理 meta-shift。
+        if let [0x1b, second] = data {
+            if second.is_ascii_lowercase() || second.is_ascii_digit() {
+                return Some(vec![format!("alt+{}", *second as char)]);
+            }
         }
         let mut keys = Vec::with_capacity(data.len());
         for &byte in data {
@@ -4143,18 +4196,37 @@ impl Runtime for HerdrRuntime {
                 Ok(TaskOutcome::Done)
             }
             Task::WriteRaw { target, data } => {
-                // 原始字节一律走 control stream：`pending_input` 的 flush 与
-                // `pane.send_keys` 是两条不同的 socket（client stream 和 API
-                // RPC），跨通道没有顺序保证。把 `\r` 拆去 key RPC 会让远端先
-                // 执行 Enter 再收到文本，逐字输入于是变成 `ech` + 命令不存在。
-                // 按键语义只属于 `Task::SendKeys`。
                 if !self.stream_slots.contains_key(target) {
                     return Ok(TaskOutcome::Rejected {
                         reason: format!("pane {target} 不存在"),
                     });
                 }
-                self.send_control_input(*target, data)
-                    .map_err(|e| anyhow!("terminal control input 失败: {e}"))?;
+                let Some(herdr_pane) = self.herdr_pane(*target).map(str::to_owned) else {
+                    return Ok(TaskOutcome::Rejected {
+                        reason: format!("pane {target} 不存在"),
+                    });
+                };
+                // 焦点与 control 接管语义仍走 client stream（这里不注入字节）。
+                self.send_control_input(*target, &[])?;
+                match Self::write_raw_plan(data) {
+                    WriteRawPlan::Keys(keys) => {
+                        self.session
+                            .pane_send_keys(&herdr_pane, &keys)
+                            .map_err(|e| anyhow!("pane.send_keys 失败: {e}"))?;
+                    }
+                    WriteRawPlan::Text(text) => {
+                        for chunk in chunk_text(&text, TEXT_CHUNK_BYTES) {
+                            self.session
+                                .pane_send_text(&herdr_pane, chunk)
+                                .map_err(|e| anyhow!("pane.send_text 失败: {e}"))?;
+                        }
+                    }
+                    WriteRawPlan::Raw => {
+                        // 非 UTF-8（理论上只来自损坏的粘贴）退回控制流，保持逐字节。
+                        self.send_control_input(*target, data)
+                            .map_err(|e| anyhow!("terminal control input 失败: {e}"))?;
+                    }
+                }
                 Ok(TaskOutcome::Done)
             }
             Task::SendKeys { target, keys } => {
@@ -4802,6 +4874,62 @@ mod tests {
         assert!(HerdrRuntime::protocol_keys(b"\x1b[A").is_none());
         assert!(HerdrRuntime::protocol_keys(b"\x1b[<0;1;1M").is_none());
         assert!(HerdrRuntime::protocol_keys(&[]).is_none());
+    }
+
+    /// Alt+字符：前端发 ESC + 布局字符，Herdr 那边必须是 `alt+x` 而不是裸字节。
+    ///
+    /// 用户报障：Herdr 里 Alt-F 不是「前移一个词」，被当成 `^[f` 回显。
+    #[test]
+    fn alt_letter_pair_becomes_a_herdr_alt_key() {
+        assert_eq!(
+            HerdrRuntime::protocol_keys(b"\x1bf"),
+            Some(vec!["alt+f".into()])
+        );
+        assert_eq!(
+            HerdrRuntime::protocol_keys(b"\x1bb"),
+            Some(vec!["alt+b".into()])
+        );
+        // SS3（ESC O）与 Alt+大写保留原字节。
+        assert!(HerdrRuntime::protocol_keys(b"\x1bOP").is_none());
+        assert!(HerdrRuntime::protocol_keys(b"\x1bF").is_none());
+    }
+
+    /// 编辑键与文本必须分别走 key / raw-text RPC，而且都在 API socket 上。
+    #[test]
+    fn write_raw_plan_routes_keys_and_text_through_the_api_socket() {
+        assert_eq!(
+            HerdrRuntime::write_raw_plan(&[0x01]),
+            WriteRawPlan::Keys(vec!["ctrl+a".into()])
+        );
+        assert_eq!(
+            HerdrRuntime::write_raw_plan(b"\x1bf"),
+            WriteRawPlan::Keys(vec!["alt+f".into()])
+        );
+        assert_eq!(
+            HerdrRuntime::write_raw_plan(b"echo hi"),
+            WriteRawPlan::Text("echo hi".into())
+        );
+        assert_eq!(
+            HerdrRuntime::write_raw_plan(b"\x1b[A"),
+            WriteRawPlan::Text("\x1b[A".into())
+        );
+        assert_eq!(
+            HerdrRuntime::write_raw_plan(&[0xff, 0xfe]),
+            WriteRawPlan::Raw
+        );
+        assert_eq!(HerdrRuntime::write_raw_plan(&[]), WriteRawPlan::Raw);
+    }
+
+    /// 大粘贴分片不能拆坏 UTF-8。
+    #[test]
+    fn text_chunks_keep_utf8_boundaries() {
+        let text = "中".repeat(10);
+        for chunk in chunk_text(&text, 7) {
+            assert!(std::str::from_utf8(chunk.as_bytes()).is_ok());
+            assert!(!chunk.is_empty());
+        }
+        assert_eq!(chunk_text(&text, 7).concat(), text);
+        assert_eq!(chunk_text("short", 16), vec!["short"]);
     }
 
     #[test]
