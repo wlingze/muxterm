@@ -186,7 +186,9 @@ mod tests {
     /// 物理 F 键在 Colemak 锚点是 `t`，旧表把 Option+t 绑成 NewTab。
     #[test]
     fn option_letters_reach_the_terminal() {
-        configure(&ShortcutMap::default(), false, false);
+        // 真实接线：前端吃的就是 Core 默认表（Alt+字母）→ ShortcutMap::from_values。
+        let values = serde_json::to_value(crate::config::ConfigDocument::default()).unwrap();
+        configure(&ShortcutMap::from_values(&values), false, false);
         for (code, layout) in [(3, "f"), (17, "t"), (1, "s"), (9, "v"), (18, "1")] {
             assert_eq!(
                 resolve_native(code, 1 << 19, layout, false),

@@ -16,8 +16,19 @@ pub struct ShortcutMap {
 
 impl ShortcutMap {
     pub fn from_values(values: &Value) -> Self {
+        // macOS 的 Option 是终端的 Meta 前缀（`[platform.macos] option_as_alt`
+        // 默认开）：Core 默认表是 Linux 风格的 Alt 命令键，不能原样当前端覆盖。
+        let filtered;
+        let source: &Value = if crate::frontend::gpui::platform::os()
+            == crate::frontend::gpui::platform::DesktopOs::MacOs
+        {
+            filtered = shortcuts::without_option_default_keybindings(values);
+            &filtered
+        } else {
+            values
+        };
         let qwerty = values.pointer("/shortcuts/preset").and_then(Value::as_str) == Some("qwerty");
-        let custom = shortcuts::parse_values(values)
+        let custom = shortcuts::parse_values(source)
             .into_iter()
             .map(|(mut key, action)| {
                 if qwerty {

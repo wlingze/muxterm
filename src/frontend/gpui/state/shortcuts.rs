@@ -128,3 +128,49 @@ impl GpuiApp {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frontend::gpui::model::shortcuts::KeyChord;
+
+    /// Core 的 `values.keybindings` 是**默认表**（Linux 风格 Alt+字母）。
+    /// macOS 的 Option 是终端的 Meta 前缀，默认 Alt+T 不能被当成窗口动作；
+    /// 用户显式写的 `[shortcuts] overrides` 仍按原样生效。
+    #[test]
+    fn core_default_keybindings_are_only_defaults() {
+        let values = serde_json::to_value(crate::config::ConfigDocument::default()).unwrap();
+        assert!(
+            values["keybindings"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()),
+            "Core 默认表必须非空，这个测试才有意义"
+        );
+        let map = ShortcutMap::from_values(&values);
+        if crate::frontend::gpui::platform::os()
+            == crate::frontend::gpui::platform::DesktopOs::MacOs
+        {
+            // Core 默认表里 new_tab = Alt+T（QWERTY），前端锚点是 Colemak `g`。
+            for key in ["t", "g", "s", "v", "[", "]", "0", "1"] {
+                assert_eq!(
+                    map.resolve(&KeyChord::option(key)),
+                    None,
+                    "Core 默认的 Alt+{key} 不能进入前端覆盖表（Option 是终端 Meta）"
+                );
+            }
+        }
+
+        // 用户显式写的 override 仍然生效。
+        let authored = serde_json::json!({
+            "shortcuts": {"overrides": [
+                {"action": "new_tab", "bindings": [{"key": "t", "modifiers": ["option"]}]}
+            ]}
+        });
+        let map = ShortcutMap::from_values(&authored);
+        assert_eq!(
+            map.resolve(&KeyChord::option("t")),
+            Some(KeyAction::NewTab),
+            "用户显式绑定 Option+T 必须保留"
+        );
+    }
+}
