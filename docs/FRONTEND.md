@@ -136,6 +136,15 @@ AppWindow
   Project 与已保存的现有 runtime 是 Connect / Edit / Delete；未保存的现有 runtime
   是 Attach / Save；提醒是 Jump / Hide；`Open` 这类导航行没有行内动作。
 - **设置页**：schema-driven，见 §4。
+- **窗口顶部**：顺序固定为「菜单条（自绘平台）→ 标题条 → 正文」，
+  `top_chrome_height()` 是唯一来源，侧栏 / 面板 / PaneGrid 都从它扣高度。
+  - macOS：窗口用透明标题栏 + `NSFullSizeContentView`（`platform::titlebar_options_for`），
+    系统只画三个 traffic lights；前端画一条 28pt 的标题条（`NATIVE_STRIP_HEIGHT`），
+    左侧让出 `TRAFFIC_LIGHT_INSET`，整条可拖动窗口、双击缩放。
+    `[ui] show_title_bar = false` 只去掉标题文字，条本身还在——traffic lights 必须有位置，
+    且开/关不能挪动正文。
+  - GNOME Wayland：完整 CSD 标题栏（三个自绘按钮），高度 `TITLE_BAR_HEIGHT`。
+  - 其它（Windows / 服务端装饰的 Linux）：系统标题栏，正文从 y=0 开始。
 
 ### 2.4 交互
 

@@ -33,9 +33,12 @@ pub const fn os() -> DesktopOs {
 
 /// 窗口标题栏配置。
 ///
-/// macOS 侧 `titleVisibility` 是隐藏的：gpui 这里同样不画标题，只留 traffic
-/// lights。Linux / Windows 的标题栏由窗口管理器画，传 `None` 让系统决定
-/// （Wayland 的 xdg-decoration 走服务端装饰，GNOME 才会给关闭按钮）。
+/// macOS：`appears_transparent: true` 让 gpui 用
+/// `NSFullSizeContentView + titlebarAppearsTransparent + titleVisibility=hidden`，
+/// 系统只剩三个 traffic lights 浮在内容上，标题文字由前端自绘（见
+/// `chrome/title_bar.rs` 的原生标题条）。Linux / Windows 的标题栏由窗口
+/// 管理器画，传 `None` 让系统决定（Wayland 的 xdg-decoration 走服务端装饰，
+/// GNOME 才会给关闭按钮）。
 pub fn titlebar_options() -> Option<gpui::TitlebarOptions> {
     titlebar_options_for(os())
 }
@@ -45,7 +48,9 @@ pub fn titlebar_options_for(platform: DesktopOs) -> Option<gpui::TitlebarOptions
     match platform {
         DesktopOs::MacOs => Some(gpui::TitlebarOptions {
             title: Some(" ".into()),
-            appears_transparent: false,
+            // 透明标题栏 + full-size content view：系统不再画那条白底标题栏，
+            // 也不会把标题文字画在内容上；前端自己画 28pt 的标题条。
+            appears_transparent: true,
             traffic_light_position: None,
         }),
         // Windows：gpui 把 `titlebar: None` 当成「隐藏标题栏」（
@@ -101,6 +106,11 @@ pub fn needs_client_title_bar_for(platform: DesktopOs, decorations: gpui::Decora
 /// 当前平台有原生应用菜单栏吗（macOS 是，Linux / Windows 用自绘菜单条）。
 pub const fn uses_native_menu_bar() -> bool {
     os().uses_native_menu_bar()
+}
+
+/// 是否是「系统只留 traffic lights、标题条由前端画」的平台（macOS）。
+pub const fn needs_native_title_strip() -> bool {
+    os().needs_native_title_strip()
 }
 
 /// 运行期生效的命令键。默认值由平台决定（macOS = Command，其它 = Alt），
@@ -325,6 +335,25 @@ pub fn install_menu() -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// macOS：系统只画 traffic lights，标题条由前端画（透明标题栏 + full-size content）。
+    #[test]
+    fn macos_uses_a_transparent_native_title_strip() {
+        let options = titlebar_options_for(DesktopOs::MacOs).expect("macOS 必须有 titlebar 选项");
+        assert!(
+            options.appears_transparent,
+            "macOS 要 NSFullSizeContentView + 隐藏系统标题，否则系统会画一条白底标题栏"
+        );
+        assert!(DesktopOs::MacOs.needs_native_title_strip());
+        assert!(!DesktopOs::Linux.needs_native_title_strip());
+        assert!(!DesktopOs::Windows.needs_native_title_strip());
+        assert!(
+            !titlebar_options_for(DesktopOs::Windows)
+                .expect("Windows 保留系统标题栏")
+                .appears_transparent,
+            "Windows 关掉 transparent 才能保留关闭按钮"
+        );
+    }
 
     #[test]
     fn primary_modifier_defaults_to_platform_choice() {
