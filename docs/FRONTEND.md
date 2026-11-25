@@ -202,6 +202,10 @@ AppWindow
 
 ### 2.5 渲染（像素细节见 SURFACE）
 
+- 宽度用 stretch，不要链式 `w_full()`：gpui 里百分比宽度遇到「由 stretch 撑出来的父宽」
+  会退化成 max-content，卡片会缩成内容宽、行里的标签被压成一列单字
+  （设置页 Shortcuts 报障）。容器（页面列）用一次 `w_full()`，里面的卡片 / 行 / 分隔线
+  靠默认 stretch；需要固定宽度的控件用 `w(px(..))`。
 - pane 创建即建 PaneSurface，pane 关闭即毁，**切换不碰它**。
 - 隐藏 Scene 不绘制，但 VT 继续 feed，画面始终是最新的。
 - 部分渲染：VT 标 dirty rows，同一帧内多次 `PaneOutput` 合并成一次重绘。

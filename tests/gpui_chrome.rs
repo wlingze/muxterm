@@ -6909,3 +6909,89 @@ fn unopened_herdr_worktrees_are_listed_and_open_their_checkout(cx: &mut TestAppC
     );
     assert!(identity.workspace_id.is_none());
 }
+
+/// 布局回归：设置页的卡片、行必须撑满内容区。
+///
+/// 用户报障截图：shortcuts 页的行退化成 max-content，标签列被压成
+/// 「一字一行」，下拉框却保持 210pt 宽。根因是卡片/行用了 `w_full()`：
+/// gpui 里百分比宽度遇到 stretch 出来的父宽会退化成 max-content。
+#[gpui::test]
+fn settings_rows_fill_the_page_instead_of_shrinking_to_max_content(cx: &mut TestAppContext) {
+    let (view, cx) = mount(two_tab_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.open_settings(
+                &settings_manifest(),
+                &serde_json::json!({"shortcuts": {"preset": "colemak", "primary_key": "auto", "overrides": []}}),
+                cx,
+            );
+            app.settings_select("shortcuts", cx);
+        })
+    });
+    cx.run_until_parked();
+    let page = cx.debug_bounds("settings-page").expect("设置页要渲染");
+    for (path, field_selector, control_selector) in [
+        (
+            "/shortcuts/preset",
+            "settings-field-/shortcuts/preset",
+            "settings-control-/shortcuts/preset",
+        ),
+        (
+            "/shortcuts/primary_key",
+            "settings-field-/shortcuts/primary_key",
+            "settings-control-/shortcuts/primary_key",
+        ),
+    ] {
+        let field = cx
+            .debug_bounds(field_selector)
+            .unwrap_or_else(|| panic!("{path} 行要渲染"));
+        let control = cx
+            .debug_bounds(control_selector)
+            .unwrap_or_else(|| panic!("{path} 控件要渲染"));
+        // 页面左右各 28pt 内边距 + 卡片左右 1pt 描边。
+        assert!(
+            f32::from(field.size.width) >= f32::from(page.size.width) - 60.0,
+            "{path} 行必须撑满内容区: field={field:?} page={page:?}"
+        );
+        let label = f32::from(field.size.width) - 36.0 - 20.0 - f32::from(control.size.width);
+        assert!(label >= 140.0, "{path} 标签列被压塌: {label}");
+        assert!(
+            f32::from(control.origin.x + control.size.width)
+                <= f32::from(field.origin.x + field.size.width) - 17.0,
+            "{path} 控件溢出到行外: control={control:?} field={field:?}"
+        );
+    }
+
+    // 设置窗口最小 760pt：这时标签列仍有 ~200pt，控制不能被挤成换行。
+    cx.simulate_resize(size(px(760.), px(560.)));
+    cx.run_until_parked();
+    let page = cx.debug_bounds("settings-page").expect("窄窗口仍要渲染");
+    for (path, field_selector, control_selector) in [
+        (
+            "/shortcuts/preset",
+            "settings-field-/shortcuts/preset",
+            "settings-control-/shortcuts/preset",
+        ),
+        (
+            "/shortcuts/primary_key",
+            "settings-field-/shortcuts/primary_key",
+            "settings-control-/shortcuts/primary_key",
+        ),
+    ] {
+        let field = cx.debug_bounds(field_selector).expect("窄窗口行要渲染");
+        let control = cx.debug_bounds(control_selector).expect("窄窗口控件要渲染");
+        assert!(
+            f32::from(field.size.width) >= f32::from(page.size.width) - 60.0,
+            "{path} 窄窗口也要撑满内容区: field={field:?} page={page:?}"
+        );
+        assert!(
+            f32::from(control.origin.y) >= f32::from(field.origin.y),
+            "{path} 控件必须留在行内: control={control:?} field={field:?}"
+        );
+        assert!(
+            f32::from(control.origin.y + control.size.height)
+                <= f32::from(field.origin.y + field.size.height),
+            "{path} 控件不能被换到行外: control={control:?} field={field:?}"
+        );
+    }
+}

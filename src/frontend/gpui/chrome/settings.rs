@@ -407,6 +407,11 @@ fn category_page(
         div()
             .flex()
             .flex_col()
+            // 这一层是「百分比能解析」的最后一级（父级滚动容器宽度确定）。
+            // 再往下的卡片 / 行必须靠 stretch，不能继续写 `w_full()`，
+            // 否则会退化成 max-content（用户报障截图：标签压成一列单字）。
+            .w_full()
+            .min_w_0()
             .gap(px(18.0))
             .children(sections)
             .into_any_element(),
