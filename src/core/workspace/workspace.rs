@@ -399,22 +399,30 @@ impl Workspace {
             } => {
                 let is_herdr = self.resolved_target.as_ref().is_some_and(|target| {
                     target.canonical.runtime == crate::projects::TargetRuntime::Herdr
-                });
+                }) || self.id.runtime == "herdr";
                 let usable_path = |path: &str| {
                     let path = path.trim();
                     (!path.is_empty() && !(is_herdr && is_herdr_workspace_token(path)))
                         .then(|| path.to_string())
                 };
-                let workdir = self
-                    .resolved_target
-                    .as_ref()
-                    .and_then(|target| usable_path(&target.canonical.path))
-                    .or_else(|| {
-                        self.resolved_target
-                            .as_ref()
-                            .and_then(|target| usable_path(&target.spec.path))
-                    })
-                    .or_else(|| usable_path(&self.id.path));
+                // Herdr 的 attach 规格（spec.path / WorkspaceId.path）是身份字段
+                // `w3` / `wT`，不是目录。只有项目保存的 workpath 能用；没有就
+                // 交给 Runtime 用 worktree checkout / pane cwd 兜底。
+                let workdir = if is_herdr {
+                    self.resolved_target
+                        .as_ref()
+                        .and_then(|target| usable_path(&target.canonical.path))
+                } else {
+                    self.resolved_target
+                        .as_ref()
+                        .and_then(|target| usable_path(&target.canonical.path))
+                        .or_else(|| {
+                            self.resolved_target
+                                .as_ref()
+                                .and_then(|target| usable_path(&target.spec.path))
+                        })
+                        .or_else(|| usable_path(&self.id.path))
+                };
                 Task::NewTab {
                     name,
                     command,
@@ -1058,9 +1066,12 @@ impl Workspace {
     }
 }
 
+/// Herdr workspace id：`w` + 字母数字（`w3`、`wT`、`w12`），不是目录。
 fn is_herdr_workspace_token(path: &str) -> bool {
     let mut chars = path.chars();
-    matches!(chars.next(), Some('w')) && chars.all(|ch| ch.is_ascii_digit()) && path.len() > 1
+    matches!(chars.next(), Some('w'))
+        && path.len() > 1
+        && chars.all(|ch| ch.is_ascii_alphanumeric())
 }
 
 fn pane_agent_status(status: PaneAgentStatus) -> PaneStatus {
@@ -1254,6 +1265,45 @@ mod tests {
         assert!(executed.iter().any(|task| matches!(task,
             Task::NewTab { workdir: Some(path), .. } if path == "~/Developer/work/legion"
         )));
+    }
+
+    /// Herdr 的 workspace id 是 `w` + 字母数字（`w3`、`wT`），从来不是目录。
+    ///
+    /// 用户报障：从 Existing 列表打开的 herdr workspace 新建 tab 会落到奇怪
+    /// 的目录。没有项目 workpath 时 canonical.path 可能就是 `wT`，旧 token
+    /// 判定只认 `w<数字>`，于是把 `wT` 当目录发给 herdr。
+    #[test]
+    fn alphanumeric_herdr_id_is_never_a_new_tab_directory() {
+        use std::sync::{Arc, Mutex};
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut runtime = MockRuntime::with_single_pane();
+        runtime.executed_log = Some(log.clone());
+        let id = WorkspaceId::new("local", None, "default", "herdr", "wT");
+        let mut workspace = Workspace::new(id, "demo".into(), Box::new(runtime));
+        workspace.set_resolved_target(ResolvedTarget {
+            spec: WorkspaceSpec::herdr("default", "wT", "/tmp/herdr.sock"),
+            canonical: ResolvedTargetDescriptor::new(
+                "demo",
+                TargetRuntime::Herdr,
+                TargetTransport::Local,
+                "wT",
+            ),
+        });
+        workspace
+            .execute(Task::NewTab {
+                name: None,
+                command: None,
+                workdir: None,
+            })
+            .unwrap();
+        let executed = log.lock().unwrap();
+        assert!(
+            executed
+                .iter()
+                .any(|task| matches!(task, Task::NewTab { workdir: None, .. })),
+            "attach token 不能当目录，实际 {executed:?}"
+        );
     }
 
     fn workspace(name: &str) -> Workspace {

@@ -285,7 +285,24 @@ fn usable_remote_home(remote_home: Option<&str>) -> Option<String> {
 
 fn is_herdr_workspace_token(path: &str) -> bool {
     let mut chars = path.chars();
-    matches!(chars.next(), Some('w')) && chars.all(|ch| ch.is_ascii_digit()) && path.len() > 1
+    matches!(chars.next(), Some('w'))
+        && path.len() > 1
+        && chars.all(|ch| ch.is_ascii_alphanumeric())
+}
+
+/// NewTab 的启动目录：显式请求优先，其次 workspace 的已知目录。
+///
+/// 请求值可能就是旧的 workspace token（`wT`）或远端无法展开的 `~/...`；
+/// 这时不能把 invalid 值发出去（herdr 会落到 home），要用回退值。
+fn new_tab_cwd(
+    requested: Option<&str>,
+    fallback: Option<&str>,
+    is_ssh: bool,
+    remote_home: Option<&str>,
+) -> Option<String> {
+    requested
+        .and_then(|raw| herdr_launch_directory(raw, is_ssh, remote_home))
+        .or_else(|| fallback.and_then(|raw| herdr_launch_directory(raw, is_ssh, remote_home)))
 }
 
 fn new_tab_params(
@@ -3011,6 +3028,10 @@ impl HerdrRuntime {
         };
         let session = Arc::clone(&self.session);
         let workspace_id = self.workspace_id.clone();
+        // NewTab 的目录在派发时才算：请求值不可用时回退到**当下**已知的
+        // workspace 目录（后到的 worktree checkout 也算），不能把入队时的
+        // 快照写死。
+        let workspace_cwd = self.workspace_default_cwd.clone();
         let (tx, receiver) = mpsc::channel();
         self.mutation_io = Some(PendingMutationIo {
             operation_id,
@@ -3027,7 +3048,13 @@ impl HerdrRuntime {
                         new_tab_params(
                             &workspace_id,
                             new_tab_name.as_deref(),
-                            workdir.as_deref(),
+                            new_tab_cwd(
+                                workdir.as_deref(),
+                                workspace_cwd.as_deref(),
+                                session.is_ssh(),
+                                remote_home.as_deref(),
+                            )
+                            .as_deref(),
                             session.is_ssh(),
                             session.process_utf8_locale(),
                             remote_home.as_deref(),
@@ -4342,9 +4369,9 @@ impl Runtime for HerdrRuntime {
                     .by_id_mut(operation_id)
                     .expect("刚入队必须存在");
                 pending.new_tab_name = name.clone();
-                pending.workdir = workdir
-                    .clone()
-                    .or_else(|| self.workspace_default_cwd.clone());
+                // 只记录请求值；workspace 目录的回退在派发时按最新快照决定，
+                // 否则后到的 worktree checkout 赶不上这个 tab。
+                pending.workdir = workdir.clone();
                 pending.expected_tab = None;
                 pending.expected_pane = None;
                 pending.expected_focus = None;
@@ -6802,6 +6829,7 @@ mod tests {
         let mut snapshot = agent_snapshot(HerdrAgentStatus::Idle, 0, 0, None, false);
         snapshot.panes[0].cwd = Some("/projects/legion".into());
         assert!(runtime.apply_snapshot(&snapshot, true));
+        let fallback = runtime.workspace_default_cwd.clone();
         runtime
             .execute(&Task::NewTab {
                 name: None,
@@ -6810,7 +6838,14 @@ mod tests {
             })
             .unwrap();
         let pending = runtime.mutation_queue.next_undispatched().unwrap();
-        assert_eq!(pending.workdir.as_deref(), Some("/projects/legion"));
+        assert_eq!(
+            pending.workdir, None,
+            "workspace 目录在派发时取，不在入队时写死"
+        );
+        assert_eq!(
+            new_tab_cwd(pending.workdir.as_deref(), fallback.as_deref(), false, None),
+            Some("/projects/legion".into())
+        );
     }
 
     #[test]
@@ -6834,6 +6869,7 @@ mod tests {
             });
         project.panes[0].cwd = Some("/home/wlz".into());
         assert!(runtime.apply_snapshot(&project, false));
+        let fallback = runtime.workspace_default_cwd.clone();
         runtime
             .execute(&Task::NewTab {
                 name: None,
@@ -6842,10 +6878,71 @@ mod tests {
             })
             .unwrap();
         let pending = runtime.mutation_queue.next_undispatched().unwrap();
-        assert_eq!(pending.workdir.as_deref(), Some("/projects/legion"));
+        assert_eq!(pending.workdir, None);
+        assert_eq!(
+            new_tab_cwd(pending.workdir.as_deref(), fallback.as_deref(), false, None),
+            Some("/projects/legion".into())
+        );
     }
 
+    /// NewTab 的启动目录优先级：请求值 → workspace 已知目录。
+    ///
+    /// 回归：请求值是旧的 attach token / 远端无法展开的 `~/...` 时，
+    /// 旧实现直接把 invalid 值发出去，远端就落到 home。
     #[test]
+    fn new_tab_cwd_prefers_the_request_and_falls_back_to_the_workspace() {
+        // 本地：请求值是绝对路径，直接用。
+        assert_eq!(
+            new_tab_cwd(Some("/tmp/x"), Some("/srv/checkout"), false, None),
+            Some("/tmp/x".into())
+        );
+        // 请求值是 attach token：回退到 checkout。
+        assert_eq!(
+            new_tab_cwd(Some("wT"), Some("/srv/checkout"), false, None),
+            Some("/srv/checkout".into())
+        );
+        // SSH 且没有远端 home：`~/repo` 无法展开，回退到 checkout。
+        assert_eq!(
+            new_tab_cwd(Some("~/repo"), Some("/srv/checkout"), true, None),
+            Some("/srv/checkout".into())
+        );
+        // 没有请求值：用 workspace 目录。
+        assert_eq!(
+            new_tab_cwd(None, Some("/srv/checkout"), false, None),
+            Some("/srv/checkout".into())
+        );
+        // 两边都没有：不发 cwd，让 Herdr 用它自己的默认值。
+        assert_eq!(new_tab_cwd(None, None, false, None), None);
+    }
+
+    /// 回退必须在派发时读最新 workspace 目录，不能在入队时就写死。
+    #[test]
+    fn new_tab_defers_the_workspace_fallback_to_dispatch() {
+        use crate::runtime::Runtime as _;
+        let mut runtime = HerdrRuntime::new(
+            Arc::new(HerdrSession::new("test", "/tmp/muxterm-no-socket")),
+            "w2",
+        );
+        runtime.status = BackendStatus::Connected;
+        runtime.workspace_default_cwd = Some("/srv/old-checkout".into());
+        let outcome = runtime
+            .execute(&Task::NewTab {
+                name: None,
+                command: None,
+                workdir: None,
+            })
+            .unwrap();
+        assert!(matches!(outcome, TaskOutcome::Accepted { .. }));
+        let pending = runtime.mutation_queue.head_mut().expect("queued");
+        assert_eq!(pending.workdir, None, "入队时不能烘焙回退值");
+        // 快照后到：派发时用新的 checkout。
+        runtime.workspace_default_cwd = Some("/srv/new-checkout".into());
+        assert_eq!(
+            new_tab_cwd(None, runtime.workspace_default_cwd.as_deref(), false, None),
+            Some("/srv/new-checkout".into())
+        );
+    }
+
     fn explicit_project_path_wins_over_latched_home() {
         let mut runtime = HerdrRuntime::new(
             Arc::new(HerdrSession::new("test", "/tmp/muxterm-no-socket")),
