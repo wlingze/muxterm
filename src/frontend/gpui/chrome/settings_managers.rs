@@ -93,7 +93,7 @@ pub(super) fn projects(
     div()
         .id("settings-control-projects")
         .debug_selector(|| "settings-control-projects".into())
-        .w_full()
+        .min_w_0()
         .flex()
         .flex_col()
         .gap(px(12.0))

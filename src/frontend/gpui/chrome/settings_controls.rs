@@ -21,6 +21,8 @@ pub const CONTROL_WIDTH: f32 = 210.0;
 pub const FONT_CONTROL_WIDTH: f32 = 240.0;
 /// 行高与内边距。
 pub const ROW_HEIGHT: f32 = 58.0;
+/// 标签列的最小宽度：再窄就把右侧控件换到下一行。
+pub const LABEL_MIN_WIDTH: f32 = 160.0;
 const FIELD_HEIGHT: f32 = 30.0;
 
 /// 一张分组卡片：圆角、描边、白底（深色主题下用更亮的底色）。
@@ -28,7 +30,9 @@ pub(super) fn card(theme: &Theme, rows: Vec<AnyElement>) -> AnyElement {
     div()
         .flex()
         .flex_col()
-        .w_full()
+        // 不要 `w_full()`：卡片宽度由父列 stretch 决定。gpui 里百分比宽度
+        // 遇到 stretch 出来的父宽会退化成 max-content，卡片就被内容撑成一条
+        // 窄缝（用户报障截图：标签压成一列单字）。
         .min_w_0()
         .rounded(px(10.0))
         .border_1()
@@ -41,11 +45,9 @@ pub(super) fn card(theme: &Theme, rows: Vec<AnyElement>) -> AnyElement {
 
 /// 卡片里的分隔线（最后一行不画，由调用方控制）。
 pub(super) fn row_separator(theme: &Theme) -> AnyElement {
-    div()
-        .h(px(1.0))
-        .w_full()
-        .bg(theme.border)
-        .into_any_element()
+    // 宽度交给父列 stretch：这里再写 `w_full()` 会因为百分比无法链式解析
+    // 退化成 max-content，1px 线直接消失。
+    div().h(px(1.0)).bg(theme.border).into_any_element()
 }
 
 /// 一行设置：左侧标题 + 说明，右侧控件。
@@ -66,12 +68,13 @@ pub(super) fn field_row(
             move || format!("settings-field-{path}")
         })
         .flex()
+        // 窄窗口时允许控件换行，而不是把标签挤成一字一行。
+        .flex_wrap()
         .items_center()
         .gap(px(20.0))
         .px(px(18.0))
         .py(px(14.0))
         .min_h(px(ROW_HEIGHT))
-        .w_full()
         .min_w_0()
         .when(focused, |style| {
             style.bg(gpui::Rgba {
@@ -93,6 +96,8 @@ pub(super) fn field_row(
                 .gap(px(3.0))
                 .flex_1()
                 .min_w_0()
+                // 窄窗口时宁可让控件换到下一行，也不能把标签压成一字一行。
+                .min_w(px(LABEL_MIN_WIDTH))
                 .child(
                     div()
                         .text_size(px(13.0))
