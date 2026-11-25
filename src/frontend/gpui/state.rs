@@ -5565,6 +5565,28 @@ fn discover_existing_rows(
 mod pump_tests {
     use super::*;
 
+    /// `[ui] show_title_bar = false`：macOS 上不能有窗口标题文字。
+    ///
+    /// 用户报障：设置里选「不显示标题」后，标题栏还画着
+    /// `ryzen-home — Muxterm`。窗口现在是透明标题栏 + full-size content
+    /// （见 `platform::titlebar_options_for`），标题由前端自绘；这条纯函数
+    /// 决定自绘标题条上画不画字，关掉时必须为空串。
+    #[test]
+    fn disabled_title_bar_has_no_window_title_text() {
+        assert_eq!(window_title_text(true, "dev"), "dev — Muxterm");
+        assert_eq!(window_title_text(true, ""), "Muxterm");
+        if crate::frontend::gpui::platform::os().hides_title_text(false) {
+            assert_eq!(
+                window_title_text(false, "dev"),
+                "",
+                "macOS 关掉标题后必须没有标题文字"
+            );
+        } else {
+            // Linux / Windows 的标题栏是系统画的，空标题只会让用户分不清窗口。
+            assert_eq!(window_title_text(false, "dev"), "dev — Muxterm");
+        }
+    }
+
     /// 刚写过输入的那几百毫秒必须保持快轮询：否则回显要等空闲退避的 64ms。
     #[test]
     fn input_keeps_the_pump_fast_until_the_echo_lands() {

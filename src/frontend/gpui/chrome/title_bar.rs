@@ -17,8 +17,12 @@ use gpui::{div, prelude::*, px, AnyElement, Context, MouseButton, Rgba, SharedSt
 use crate::frontend::gpui::state::{window_title_text, GpuiApp};
 use crate::frontend::gpui::theme::TAB_BAR_FONT_SIZE;
 
-/// 标题栏高度：与 GNOME 默认 headerbar（37px）接近，容得下 16px 按钮。
+/// 自绘 CSD 标题栏高度：与 GNOME 默认 headerbar（37px）接近，容得下 16px 按钮。
 pub const TITLE_BAR_HEIGHT: f32 = 36.0;
+/// macOS 原生标题条高度：与系统标题栏一致，正好托住 traffic lights。
+pub const NATIVE_STRIP_HEIGHT: f32 = 28.0;
+/// macOS traffic lights 占掉的左侧宽度（按钮组 + 边距）。
+pub const TRAFFIC_LIGHT_INSET: f32 = 78.0;
 /// 单个窗口控制按钮的宽度（命中区）。
 const BUTTON_WIDTH: f32 = 46.0;
 /// 关闭按钮的 `×` 字号。
@@ -32,14 +36,23 @@ impl GpuiApp {
         crate::frontend::gpui::chrome::menu_bar::menu_bar_height()
             + if self.client_title_bar {
                 TITLE_BAR_HEIGHT
+            } else if crate::frontend::gpui::platform::needs_native_title_strip() {
+                NATIVE_STRIP_HEIGHT
             } else {
                 0.0
             }
     }
 
     /// 自绘标题栏；不需要时返回 `None`。
+    ///
+    /// - macOS：系统只留 traffic lights（透明标题栏 + full-size content），
+    ///   这里画一条 28pt 的标题条：让出左侧按钮组、拖动窗口、可选显示标题。
+    /// - GNOME Wayland：完整 CSD 标题栏（三个自绘按钮）。
     pub(crate) fn render_title_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.client_title_bar {
+            if crate::frontend::gpui::platform::needs_native_title_strip() {
+                return Some(self.render_native_title_strip());
+            }
             return None;
         }
         let theme = self.theme().clone();
@@ -106,6 +119,61 @@ impl GpuiApp {
                 ))
                 .into_any_element(),
         )
+    }
+}
+
+impl GpuiApp {
+    /// macOS 原生标题条：traffic lights 由系统画在这条上，我们只负责
+    /// 背景、拖动、双击缩放，以及可选的标题文字。
+    ///
+    /// `[ui] show_title_bar = false` 时标题文字不渲染，整条退化成
+    /// 「只有 traffic lights」的裸条，且不再占额外高度。
+    fn render_native_title_strip(&self) -> AnyElement {
+        let theme = self.theme().clone();
+        let title = window_title_text(self.show_title_bar(), &self.visible_workspace_name());
+        let title_element = (!title.is_empty()).then(|| {
+            div()
+                .debug_selector(|| "title-bar-text".into())
+                .text_size(px(TAB_BAR_FONT_SIZE))
+                .text_color(theme.muted)
+                .child(SharedString::from(title))
+                .into_any_element()
+        });
+        div()
+            .id("title-bar")
+            // debug selector：无头测试按它取几何（见 tests/gpui_chrome.rs）。
+            .debug_selector(|| "title-bar".into())
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_none()
+            .h(px(NATIVE_STRIP_HEIGHT))
+            .w_full()
+            .bg(theme.chrome_bg)
+            // 按住空白处拖动窗口；双击最大化/还原（系统标题栏的手感）。
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
+            .on_click(|event, window, _| {
+                if event.click_count() == 2 {
+                    window.zoom_window();
+                }
+            })
+            // 左侧让给 traffic lights，右侧留同样宽度让标题真的居中。
+            .child(div().flex_none().w(px(TRAFFIC_LIGHT_INSET)).h_full())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .children(title_element),
+            )
+            .child(div().flex_none().w(px(TRAFFIC_LIGHT_INSET)).h_full())
+            .into_any_element()
     }
 }
 

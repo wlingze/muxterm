@@ -87,6 +87,15 @@ impl DesktopOs {
         matches!(self, Self::MacOs)
     }
 
+    /// 标题条由前端画、系统只留 traffic lights？只有 macOS 是。
+    ///
+    /// gpui 用 `NSFullSizeContentView` + 隐藏系统标题后，内容会铺到窗口顶部，
+    /// traffic lights 盖在内容上；前端必须自己留一条 28pt 的条（拖动 +
+    /// 可选标题），否则侧栏/终端会被按钮压住。
+    pub const fn needs_native_title_strip(self) -> bool {
+        matches!(self, Self::MacOs)
+    }
+
     /// 窗口标题栏是否隐藏（macOS 只留 traffic lights；其它平台交给系统）。
     pub const fn hides_title_text(self, show_title_bar: bool) -> bool {
         // macOS：`[ui] show_title_bar = false` 时标题留空、只留三个按钮。
