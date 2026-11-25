@@ -644,6 +644,35 @@ fn string_list(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// macOS：丢掉 Core 默认表里 Alt-only 的行。
+///
+/// Core 的 `[[keybindings]]` 默认表是 Linux 风格的 Alt 命令键（`Alt+T` 新 tab…）。
+/// macOS 的 Option 是终端的 Meta 前缀（`[platform.macos] option_as_alt` 默认开），
+/// `Alt+F` 必须作为 ESC f 进 shell。只过滤默认表；`[shortcuts] overrides`
+/// 是用户显式写的，原样保留。
+pub fn without_option_default_keybindings(values: &serde_json::Value) -> serde_json::Value {
+    let Some(rows) = values.get("keybindings").and_then(|v| v.as_array()) else {
+        return values.clone();
+    };
+    let kept: Vec<serde_json::Value> = rows
+        .iter()
+        .filter(|row| {
+            let mods = string_list(row.get("mods"));
+            let option_only = mods.iter().any(|m| m == "alt")
+                && !mods
+                    .iter()
+                    .any(|m| m == "command" || m == "super" || m == "control");
+            !option_only
+        })
+        .cloned()
+        .collect();
+    let mut filtered = values.clone();
+    if let Some(object) = filtered.as_object_mut() {
+        object.insert("keybindings".into(), serde_json::Value::Array(kept));
+    }
+    filtered
+}
+
 /// 解析 Core 的 `values`。同时吃旧 `keybindings` 和新 `shortcuts.overrides`；
 /// 后者后写入，同键覆盖。空 bindings 表示关掉该动作。
 pub fn parse_values(values: &serde_json::Value) -> HashMap<KeyChord, KeyAction> {
