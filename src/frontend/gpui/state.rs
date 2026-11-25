@@ -835,6 +835,7 @@ impl GpuiApp {
         dirty |= self.reconcile_closed_panes();
         dirty |= self.reconcile_workspace_lifecycle(cx);
         dirty |= self.poll_panel_operations(cx);
+        dirty |= self.adopt_opened_project_identities();
         dirty |= self.drop_tombstoned_workspaces(cx);
         dirty |= self.apply_pending_config();
         dirty |= self.refresh_status_snapshot_if_due();

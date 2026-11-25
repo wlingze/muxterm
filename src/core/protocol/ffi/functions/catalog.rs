@@ -346,6 +346,9 @@ pub(crate) fn resolved_target_json(resolved: &crate::catalog::ResolvedTarget) ->
             "runtime": resolved.spec.runtime,
             "path": resolved.spec.path,
             "socket": resolved.spec.socket,
+            // 前端要区分「刚生建出来的 workspace」与「attach 已有」：只有新建的
+            // 才该把新身份写回 Project。
+            "create": resolved.spec.create,
             "provenance": resolved.spec.provenance.as_ref().map(|provenance| {
                 serde_json::json!({
                     "project_id": provenance.project_id.as_ref().map(ToString::to_string),
