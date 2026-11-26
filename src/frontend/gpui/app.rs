@@ -252,6 +252,8 @@ impl Render for GpuiApp {
                                     })
                                     .children(self.render_palette(cx))
                                     .children(self.render_info(cx))
+                                    .children(self.render_ports(cx))
+                                    .children(self.render_port_toasts(&theme, cx))
                                     .children(self.render_prompt(cx))
                                     .children(
                                         crate::frontend::gpui::chrome::info::render_image_paste_banner(

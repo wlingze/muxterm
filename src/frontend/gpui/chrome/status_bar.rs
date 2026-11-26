@@ -138,18 +138,26 @@ impl GpuiApp {
             },
         );
         let connection = connection_color(self.visible_backend_status(), &theme);
+        // 状态点：连接状态颜色 + 端口徽标。点它打开端口面板（Info 在菜单栏 About）。
+        let port_badge = self.ports.badge();
+        // 有徽标时按钮要变宽，否则数字被 18pt 的格子裁掉。
+        let dot_width = if port_badge.is_some() {
+            STATUS_DOT_WIDTH + 10.0
+        } else {
+            STATUS_DOT_WIDTH
+        };
         let status_dot = icon_status_button(
             IconButtonSpec {
                 id: "status-dot",
                 icon: crate::frontend::gpui::chrome::icons::Icon::CircleFilled,
                 color: connection,
-                width: STATUS_DOT_WIDTH,
-                badge: None,
+                width: dot_width,
+                badge: port_badge,
             },
             &theme,
             cx,
             |app, _, cx| {
-                app.open_info(cx);
+                app.open_ports(cx);
             },
         );
         div()

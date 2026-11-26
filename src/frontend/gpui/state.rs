@@ -30,6 +30,10 @@ const PUMP_INTERVAL: Duration = Duration::from_millis(8);
 const IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(64);
 /// 活动/注意力快照的刷新间隔（侧栏 Agents/Commands 的数据源）。
 const ATTENTION_INTERVAL: Duration = Duration::from_millis(1_000);
+/// 端口面板打开时的轮询间隔（Core 侧 2s 节流，前端比它略密以免看到滞后）。
+const PORTS_INTERVAL_OPEN: Duration = Duration::from_millis(1_500);
+/// 面板关着时只为了徽标和 toast：`lsof` + `ps` 一次约 80ms，别太勤。
+const PORTS_INTERVAL_CLOSED: Duration = Duration::from_millis(5_000);
 
 /// 一个已打开 pane 的常驻 Surface key。
 type SurfaceKey = (String, u32);
@@ -183,6 +187,10 @@ pub struct GpuiApp {
     input_urgent_until: Option<std::time::Instant>,
     /// 图片粘贴的阶段与横幅（编码 → Core 上传 → 路径写回 pane）。
     image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline,
+    /// 本机 web 服务端口：当前快照 + 新端口提示（状态点徽标 / toast 数据源）。
+    pub(crate) ports: crate::frontend::gpui::model::ports::PortsState,
+    /// 端口面板是否打开（点状态点）。
+    pub(crate) ports_open: bool,
     /// `[ui] show_title_bar`：macOS 主窗口的整条标题栏及原生窗口按钮。
     show_title_bar: bool,
     /// 已经写到原生窗口上的标题，避免每帧重复设置。
@@ -445,6 +453,8 @@ impl GpuiApp {
             config_reload_pending: false,
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
+            ports: crate::frontend::gpui::model::ports::PortsState::default(),
+            ports_open: false,
             show_title_bar,
             applied_window_title: String::new(),
             pane_title_hover: None,
@@ -837,6 +847,7 @@ impl GpuiApp {
         dirty |= self.apply_pending_config();
         dirty |= self.refresh_status_snapshot_if_due();
         dirty |= self.refresh_attention_if_due();
+        dirty |= self.refresh_ports_if_due();
         dirty |= self.poll_image_paste();
         // 焦点跟着 Core 的 active pane 走：切 tab、分屏、Cmd-[ / Cmd-] 之后
         // 键盘输入必须落在屏幕上真正活动的那个 pane 里，否则用户看到的是
@@ -1327,6 +1338,8 @@ impl GpuiApp {
             config_reload_pending: false,
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
+            ports: crate::frontend::gpui::model::ports::PortsState::default(),
+            ports_open: false,
             show_title_bar: true,
             applied_window_title: String::new(),
             pane_title_hover: None,
@@ -1442,6 +1455,93 @@ impl GpuiApp {
         }
         self.attention_at = Some(now);
         self.refresh_attention()
+    }
+
+    /// 拉一次本机 web 服务端口快照，返回是否出现新端口（弹 toast 用）。
+    pub fn refresh_ports(&mut self) -> bool {
+        let Some(pump) = self.pump.as_ref() else {
+            return false;
+        };
+        let Some(workspace) = self.visible.clone() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        match pump.client().workspace_ports(&workspace) {
+            Ok(snapshot) => {
+                // 扫描失败时保留上一份列表：lsof 一次超时不该让面板闪空。
+                if snapshot.error.is_some() && snapshot.ports.is_empty() {
+                    self.ports.error = snapshot.error;
+                    self.ports.pending = snapshot.pending;
+                    self.ports.polled_at = Some(now);
+                    return false;
+                }
+                let added = self
+                    .ports
+                    .apply(snapshot.ports, snapshot.pending, snapshot.error, now);
+                !added.is_empty()
+            }
+            Err(error) => {
+                self.ports.error = Some(error.to_string());
+                self.ports.polled_at = Some(now);
+                false
+            }
+        }
+    }
+
+    /// 按 `PORTS_INTERVAL` 节流拉端口快照；同时清理过期 toast。
+    pub fn refresh_ports_if_due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let mut dirty = self.ports.expire_toasts(now);
+        let interval = if self.ports_open {
+            PORTS_INTERVAL_OPEN
+        } else {
+            PORTS_INTERVAL_CLOSED
+        };
+        if self.visible.is_some() && self.ports.is_due(now, interval) {
+            dirty |= self.refresh_ports();
+        }
+        dirty
+    }
+
+    /// 点状态点：打开端口面板（不再打开 Info；Info 在菜单栏 About）。
+    pub fn open_ports(&mut self, cx: &mut Context<Self>) {
+        self.ports_open = true;
+        // 打开时立刻拉一次，不等到下一个轮询周期。
+        self.ports.polled_at = None;
+        self.refresh_ports_if_due();
+        cx.notify();
+    }
+
+    pub fn close_ports(&mut self, cx: &mut Context<Self>) {
+        if self.ports_open {
+            self.ports_open = false;
+            cx.notify();
+        }
+    }
+
+    /// 验收测试用：直接注入一份端口快照（不经过 FFI）。
+    #[doc(hidden)]
+    pub fn set_ports_for_tests(
+        &mut self,
+        ports: Vec<crate::frontend::utils::corebridge::ClientWorkspacePort>,
+    ) {
+        self.ports
+            .apply(ports, false, None, std::time::Instant::now());
+    }
+
+    pub fn ports_panel_open(&self) -> bool {
+        self.ports_open
+    }
+
+    /// 状态点徽标（端口数；0 → None）。
+    pub fn port_badge(&self) -> Option<String> {
+        self.ports.badge()
+    }
+
+    /// 验收测试用：当前提示条数。
+    #[doc(hidden)]
+    pub fn port_toast_count(&self) -> usize {
+        self.ports.toasts.len()
     }
 
     /// 验收测试用：拿到生产路径上的 Core 客户端（只读操作）。
@@ -2658,6 +2758,7 @@ impl GpuiApp {
                 cx,
             ),
             PaletteAction::Info => self.open_info(cx),
+            PaletteAction::Ports => self.open_ports(cx),
             PaletteAction::OpenLocal => self.open_local_sessions(cx),
             PaletteAction::OpenSsh => self.open_ssh_hosts(cx),
             PaletteAction::RenameTab => self.open_rename_tab(cx),
@@ -4895,6 +4996,15 @@ impl GpuiApp {
                 }
                 _ => self.close_selection_menu(cx),
             }
+        }
+
+        // 端口面板：Esc 关闭，其余无修饰键不落到终端。
+        if self.ports_open && !keystroke.modifiers.platform {
+            if keystroke.key == "escape" {
+                self.close_ports(cx);
+            }
+            cx.stop_propagation();
+            return;
         }
 
         // Muxterm Info 浮层：Esc 关闭，其余无修饰键不落到终端。

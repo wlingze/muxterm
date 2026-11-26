@@ -482,5 +482,14 @@
   "settings_shortcuts_scope_global": "全局",
   "settings_shortcut_press_keys": "请按快捷键…",
   "settings_shortcut_conflict": "{{shortcut}} 已被「{{action}}」占用。",
-  "settings_font": "字体"
+  "settings_font": "字体",
+  "ports_title": "Web 服务",
+  "ports_empty": "这个工作区还没有本机 web 服务",
+  "ports_pending": "正在扫描端口…",
+  "ports_open": "在浏览器打开",
+  "ports_copy_url": "复制地址",
+  "ports_error": "端口扫描不可用：{error}",
+  "ports_new_toast": "端口 {port} 已监听 · {process}",
+  "ports_title_detail": "这个工作区里 pane 启动的本机监听端口",
+  "ports_scope": "只列出本机回环端口 — 归属按这个工作区的进程树判断"
 }

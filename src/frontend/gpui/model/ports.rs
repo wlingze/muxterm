@@ -1,0 +1,280 @@
+//! 本机 web 服务端口的前端状态：当前列表 + 新端口提示时间线。
+//!
+//! Core 每次轮询返回完整快照（`muxterm_workspace_ports_json`），前端自己
+//! 按 `(port, pane)` 做 diff：新增的端口弹一条 toast，消失的直接从列表里
+//! 掉。徽标数字 = 当前端口数，点状态点打开端口面板。
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use crate::frontend::utils::corebridge::ClientWorkspacePort;
+
+/// 新端口提示的停留时间：够看清端口号和进程名，又不至于挡视线。
+pub const PORT_TOAST_HOLD: Duration = Duration::from_secs(4);
+/// 同时最多显示几条提示：一次起十个服务的场景不应该铺满屏幕。
+pub const PORT_TOAST_LIMIT: usize = 3;
+
+/// 一条「新端口已监听」提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortToast {
+    pub port: u16,
+    pub process: String,
+    pub url: String,
+    /// 到期时刻；`None` 表示用户还没关，但 UI 只按时间清理。
+    pub until: Instant,
+}
+
+impl PortToast {
+    pub fn is_active(&self, now: Instant) -> bool {
+        now < self.until
+    }
+}
+
+/// 端口面板 + 状态点徽标的共享状态。
+#[derive(Debug, Default)]
+pub struct PortsState {
+    /// 当前端口快照（Core 返回的完整列表）。
+    pub ports: Vec<ClientWorkspacePort>,
+    /// 上一次快照的身份集合，用来判断「新」端口。
+    seen: HashSet<(u16, u32)>,
+    /// 是否已经有过第一份成功快照：首帧不弹 toast，否则打开窗口就刷一屏。
+    primed: bool,
+    /// 新端口提示（按时间先后）。
+    pub toasts: Vec<PortToast>,
+    /// 扫描还没返回。
+    pub pending: bool,
+    /// 扫描失败原因（`lsof`/`ss` 都不可用等）。
+    pub error: Option<String>,
+    /// 上一次轮询时间。
+    pub polled_at: Option<Instant>,
+}
+
+impl PortsState {
+    /// 吃掉一份新快照，返回需要弹 toast 的新端口。
+    pub fn apply(
+        &mut self,
+        ports: Vec<ClientWorkspacePort>,
+        pending: bool,
+        error: Option<String>,
+        now: Instant,
+    ) -> Vec<ClientWorkspacePort> {
+        let current: HashSet<(u16, u32)> =
+            ports.iter().map(|port| (port.port, port.pane_id)).collect();
+        let added = if self.primed {
+            ports
+                .iter()
+                .filter(|port| !self.seen.contains(&(port.port, port.pane_id)))
+                .cloned()
+                .collect::<Vec<_>>()
+        } else {
+            // 第一份快照只建立基线：打开窗口时已经在跑的服务不算「新启动」。
+            self.primed = true;
+            Vec::new()
+        };
+        self.seen = current;
+        self.ports = ports;
+        self.pending = pending;
+        self.error = error;
+        self.polled_at = Some(now);
+        for port in &added {
+            self.push_toast(port, now);
+        }
+        added
+    }
+
+    fn push_toast(&mut self, port: &ClientWorkspacePort, now: Instant) {
+        let toast = PortToast {
+            port: port.port,
+            process: if port.process.is_empty() {
+                "unknown".to_string()
+            } else {
+                port.process.clone()
+            },
+            url: port.url.clone(),
+            until: now + PORT_TOAST_HOLD,
+        };
+        // 同一端口重复提示没有意义（复用同一行）。
+        self.toasts.retain(|existing| existing.port != toast.port);
+        self.toasts.push(toast);
+        if self.toasts.len() > PORT_TOAST_LIMIT {
+            let excess = self.toasts.len() - PORT_TOAST_LIMIT;
+            self.toasts.drain(..excess);
+        }
+    }
+
+    /// 清掉过期提示（每帧调用，返回是否有变化）。
+    pub fn expire_toasts(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| toast.is_active(now));
+        before != self.toasts.len()
+    }
+
+    /// 用户手动关掉一条提示。
+    pub fn dismiss_toast(&mut self, port: u16) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|toast| toast.port != port);
+        before != self.toasts.len()
+    }
+
+    /// 状态点徽标：当前端口数（0 = 不显示徽标）。
+    pub fn badge(&self) -> Option<String> {
+        (!self.ports.is_empty()).then(|| self.ports.len().to_string())
+    }
+
+    /// 是否到了下一次轮询时间。
+    pub fn is_due(&self, now: Instant, interval: Duration) -> bool {
+        self.polled_at
+            .is_none_or(|at| now.duration_since(at) >= interval)
+    }
+
+    /// 端口按 tab 分组（tab_id → 端口），组内按端口排序。
+    pub fn grouped(&self) -> Vec<(u32, String, Vec<&ClientWorkspacePort>)> {
+        let mut groups: Vec<(u32, String, Vec<&ClientWorkspacePort>)> = Vec::new();
+        for port in &self.ports {
+            match groups.iter_mut().find(|(tab, _, _)| *tab == port.tab_id) {
+                Some((_, _, list)) => list.push(port),
+                None => groups.push((port.tab_id, port.tab_name.clone(), vec![port])),
+            }
+        }
+        for (_, _, list) in groups.iter_mut() {
+            list.sort_by_key(|port| port.port);
+        }
+        // 按 tab id 排序：面板里 tab 顺序应与 tab 条一致（tab id 单调）。
+        groups.sort_by_key(|(tab, _, _)| *tab);
+        groups
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(port: u16, pane: u32) -> ClientWorkspacePort {
+        ClientWorkspacePort {
+            port,
+            pid: 1,
+            process: "node".into(),
+            tab_id: 1,
+            tab_name: "dev".into(),
+            pane_id: pane,
+            url: format!("http://localhost:{port}"),
+        }
+    }
+
+    #[test]
+    fn first_snapshot_primes_without_toasts() {
+        let mut state = PortsState::default();
+        let added = state.apply(vec![port(3000, 1)], false, None, Instant::now());
+        assert!(added.is_empty(), "打开窗口时就已在跑的服务不算新启动");
+        assert_eq!(state.badge().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn new_port_creates_a_toast_and_closing_removes_it() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        state.apply(vec![port(3000, 1)], false, None, now);
+        let added = state.apply(
+            vec![port(3000, 1), port(5173, 1)],
+            false,
+            None,
+            now + Duration::from_secs(2),
+        );
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].port, 5173);
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.badge().as_deref(), Some("2"));
+
+        // 服务关掉：列表里消失，徽标回到 1。
+        let added = state.apply(
+            vec![port(3000, 1)],
+            false,
+            None,
+            now + Duration::from_secs(4),
+        );
+        assert!(added.is_empty());
+        assert_eq!(state.badge().as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn toasts_expire_and_can_be_dismissed() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        state.apply(vec![port(3000, 1)], false, None, now);
+        state.apply(
+            vec![port(3000, 1), port(5173, 1)],
+            false,
+            None,
+            now + Duration::from_secs(1),
+        );
+        assert!(!state.expire_toasts(now + Duration::from_secs(2)));
+        assert!(state.expire_toasts(now + Duration::from_secs(10)));
+        assert!(state.toasts.is_empty());
+
+        state.apply(
+            vec![port(3000, 1), port(5173, 1), port(8080, 2)],
+            false,
+            None,
+            now + Duration::from_secs(11),
+        );
+        assert_eq!(state.toasts.len(), 1);
+        assert!(state.dismiss_toast(8080));
+        assert!(state.toasts.is_empty());
+    }
+
+    #[test]
+    fn repeated_port_is_not_toasted_twice() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        state.apply(vec![port(3000, 1)], false, None, now);
+        state.apply(
+            vec![port(3000, 1), port(5173, 1)],
+            false,
+            None,
+            now + Duration::from_secs(1),
+        );
+        // 同一端口号在另一个 pane 出现：列表里是两条（身份是 port+pane），
+        // 但提示复用同一行——用户关心的是「5173 开了」，不是它开在哪个 pane。
+        state.apply(
+            vec![port(3000, 1), port(5173, 1), port(5173, 2)],
+            false,
+            None,
+            now + Duration::from_secs(2),
+        );
+        assert_eq!(state.ports.len(), 3);
+        assert_eq!(state.toasts.len(), 1);
+        assert_eq!(state.toasts[0].port, 5173);
+    }
+
+    #[test]
+    fn groups_ports_by_tab_in_port_order() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        let mut second = port(9000, 3);
+        second.tab_id = 2;
+        second.tab_name = "api".into();
+        state.apply(vec![port(8080, 1), port(3000, 2), second], false, None, now);
+        let groups = state.grouped();
+        assert_eq!(groups.len(), 2);
+        let dev = groups.iter().find(|(tab, _, _)| *tab == 1).unwrap();
+        assert_eq!(dev.2[0].port, 3000);
+        assert_eq!(dev.2[1].port, 8080);
+    }
+
+    #[test]
+    fn empty_ports_hide_the_badge() {
+        let mut state = PortsState::default();
+        state.apply(Vec::new(), false, None, Instant::now());
+        assert_eq!(state.badge(), None);
+    }
+
+    #[test]
+    fn poll_is_throttled_by_interval() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        assert!(state.is_due(now, Duration::from_secs(2)));
+        state.apply(Vec::new(), false, None, now);
+        assert!(!state.is_due(now + Duration::from_millis(500), Duration::from_secs(2)));
+        assert!(state.is_due(now + Duration::from_secs(2), Duration::from_secs(2)));
+    }
+}
