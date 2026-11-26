@@ -5942,6 +5942,150 @@ fn status_bar_bell_opens_the_attention_panel(cx: &mut TestAppContext) {
     assert_eq!(tab, PanelTab::Attention);
 }
 
+/// 状态点 = 端口入口：点它打开端口面板（不再打开 Info）。
+#[gpui::test]
+fn status_dot_opens_the_ports_panel(cx: &mut TestAppContext) {
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    cx.run_until_parked();
+    let dot = cx.debug_bounds("status-dot").expect("status dot");
+    cx.simulate_mouse_down(
+        dot.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    let opened = cx.update(|_, cx| view.update(cx, |app, _| app.ports_panel_open()));
+    assert!(opened, "状态点必须打开端口面板");
+    assert!(
+        cx.debug_bounds("ports-panel").is_some(),
+        "端口面板必须真的画出来"
+    );
+    // Info 不再被状态点打开（它在菜单栏 About）。
+    assert!(!cx.update(|_, cx| view.update(cx, |app, _| app.info().is_some())));
+    // Esc 关闭。
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| view.update(cx, |app, _| app.ports_panel_open())));
+}
+
+/// 端口面板按 tab 分组列出端口，状态点显示数量徽标。
+#[gpui::test]
+fn ports_panel_lists_ports_and_badges_the_status_dot(cx: &mut TestAppContext) {
+    use muxterm::frontend::utils::corebridge::ClientWorkspacePort;
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ports_for_tests(vec![
+                ClientWorkspacePort {
+                    port: 3000,
+                    pid: 10,
+                    process: "node".into(),
+                    tab_id: 1,
+                    tab_name: "dev".into(),
+                    pane_id: 1,
+                    url: "http://localhost:3000".into(),
+                },
+                ClientWorkspacePort {
+                    port: 5173,
+                    pid: 11,
+                    process: "bun".into(),
+                    tab_id: 1,
+                    tab_name: "dev".into(),
+                    pane_id: 2,
+                    url: "http://localhost:5173".into(),
+                },
+            ]);
+            app.open_ports(cx);
+        })
+    });
+    cx.run_until_parked();
+    for selector in [
+        "port-row-3000",
+        "port-row-5173",
+        "port-open-3000",
+        "port-copy-5173",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "端口面板缺少 {selector}"
+        );
+    }
+    let badge = cx.update(|_, cx| view.update(cx, |app, _| app.port_badge()));
+    assert_eq!(badge.as_deref(), Some("2"), "状态点徽标 = 端口数");
+}
+
+/// 新端口出现 → 右下角 toast；可关闭；端口消失后列表更新。
+#[gpui::test]
+fn new_port_raises_a_toast_and_disappears_when_closed(cx: &mut TestAppContext) {
+    use muxterm::frontend::utils::corebridge::ClientWorkspacePort;
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    let port = |port: u16, process: &str| ClientWorkspacePort {
+        port,
+        pid: 1,
+        process: process.into(),
+        tab_id: 1,
+        tab_name: "dev".into(),
+        pane_id: 1,
+        url: format!("http://localhost:{port}"),
+    };
+    // 首份快照只建立基线，不弹 toast（打开窗口时已在跑的服务）。
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.set_ports_for_tests(vec![port(3000, "node")])
+        })
+    });
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.port_toast_count())),
+        0
+    );
+
+    // 新端口 → toast 出现。
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ports_for_tests(vec![port(3000, "node"), port(5173, "bun")]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.port_toast_count())),
+        1
+    );
+    assert!(
+        cx.debug_bounds("port-toast-5173").is_some(),
+        "新端口必须弹 toast"
+    );
+
+    // 服务关闭 → 从列表里消失，徽标回落到 1。
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ports_for_tests(vec![port(3000, "node")]);
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.port_badge()))
+            .as_deref(),
+        Some("1")
+    );
+
+    // toast 的叉可关掉。
+    let dismiss = cx
+        .debug_bounds("port-toast-dismiss-5173")
+        .expect("toast dismiss");
+    cx.simulate_mouse_down(
+        dismiss.center(),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::none(),
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.port_toast_count())),
+        0
+    );
+}
+
 /// 设置由菜单栏承接：`Settings ▸ All Settings…` 与 `⌘,` 同一条路径。
 #[gpui::test]
 fn settings_open_from_the_menu_and_not_the_status_bar(cx: &mut TestAppContext) {

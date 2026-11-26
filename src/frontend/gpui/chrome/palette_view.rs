@@ -58,6 +58,8 @@ pub enum PaletteAction {
     TabBarBottom,
     /// Muxterm Info：版本 / commit / 调试日志 / GitHub issue。
     Info,
+    /// 端口面板：本机 web 服务列表。
+    Ports,
     /// Local：直接进本机 session 列表。
     OpenLocal,
     /// SSH：先选机器。
@@ -338,6 +340,12 @@ pub fn root_items(tabs: &[String]) -> Vec<PaletteItem> {
             TextKey::MuxtermInfoDetail,
             "about info version commit debug log github issue 关于 版本 日志",
             PaletteAction::Info,
+        ),
+        PaletteItem::localized(
+            TextKey::PortsTitle,
+            TextKey::PortsTitleDetail,
+            "ports web services listen localhost 端口 服务",
+            PaletteAction::Ports,
         ),
     ];
 

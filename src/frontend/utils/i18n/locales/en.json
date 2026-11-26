@@ -482,5 +482,14 @@
   "settings_shortcuts_scope_global": "Global",
   "settings_shortcut_press_keys": "Press keys…",
   "settings_shortcut_conflict": "{{shortcut}} is already used by {{action}}.",
-  "settings_font": "Font"
+  "settings_font": "Font",
+  "ports_title": "Web services",
+  "ports_empty": "No local web services in this workspace",
+  "ports_pending": "Scanning ports…",
+  "ports_open": "Open in browser",
+  "ports_copy_url": "Copy URL",
+  "ports_error": "Port scan unavailable: {error}",
+  "ports_new_toast": "Port {port} is listening · {process}",
+  "ports_title_detail": "Local listening ports owned by panes in this workspace",
+  "ports_scope": "Loopback ports only — discovered from this workspace’s process tree"
 }
