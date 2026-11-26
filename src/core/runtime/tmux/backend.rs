@@ -193,6 +193,9 @@ pub struct TmuxRuntime {
     tabs: Vec<TabInfo>,
     panes: Vec<PaneInfo>,
     layouts: HashMap<TabId, TabLayout>,
+    /// pane 根进程 pid（来自 `#{pane_pid}` 订阅），端口归属用。
+    /// SSH 期间不填：远端 pid 与本机 lsof 无关。
+    pane_pids: HashMap<PaneId, u32>,
     /// pane 累积输出。
     outputs: HashMap<PaneId, Vec<u8>>,
     /// attach 初始 capture 的历史行数（W16a：`capture-pane -S -N`）。
@@ -773,6 +776,7 @@ impl TmuxRuntime {
         fresh.tabs = std::mem::take(&mut self.tabs);
         fresh.panes = std::mem::take(&mut self.panes);
         fresh.layouts = std::mem::take(&mut self.layouts);
+        fresh.pane_pids = std::mem::take(&mut self.pane_pids);
         fresh.outputs = std::mem::take(&mut self.outputs);
         fresh.history_backfill_done = std::mem::take(&mut self.history_backfill_done);
         fresh.initial_history = std::mem::take(&mut self.initial_history);
@@ -830,6 +834,7 @@ impl TmuxRuntime {
             tabs: vec![],
             panes: vec![],
             layouts: HashMap::new(),
+            pane_pids: HashMap::new(),
             outputs: HashMap::new(),
             scrollback_lines: 10_000,
             client_size_from_ui: false,
@@ -2329,6 +2334,21 @@ impl TmuxRuntime {
             Message::SubscriptionChanged { name, value, pane } => {
                 // status-left/right / pane-cmd 订阅推送 → 前端直接消费（零轮询）。
                 let value = if name.starts_with(PANE_CMD_SUBSCRIPTION) {
+                    // 值形如 `#{pane_pid}|#{pane_current_command}`：pid 在这里
+                    // 顺便留下，端口归属不用另外查询。远端 pid 无意义，跳过。
+                    if self.config.ssh_alias.is_none() {
+                        if let (Some(pane), Some(pid)) = (
+                            pane,
+                            value
+                                .split('|')
+                                .next()
+                                .and_then(|pid| pid.trim().parse::<u32>().ok()),
+                        ) {
+                            if pid != 0 {
+                                self.pane_pids.insert(pane, pid);
+                            }
+                        }
+                    }
                     resolve_subscription_value(&value, self.config.ssh_alias.is_none())
                 } else {
                     value
@@ -4809,6 +4829,20 @@ impl Runtime for TmuxRuntime {
             }
         };
         Ok(outcome)
+    }
+
+    fn pane_process_roots(&self) -> Vec<(PaneId, TabId, u32)> {
+        if self.config.ssh_alias.is_some() {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .filter_map(|pane| {
+                self.pane_pids
+                    .get(&pane.id)
+                    .map(|pid| (pane.id, pane.tab, *pid))
+            })
+            .collect()
     }
 
     fn drain_events(&mut self, out: &mut RuntimeBatch) {

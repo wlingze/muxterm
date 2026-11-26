@@ -12,7 +12,7 @@ use anyhow::{ensure, Context, Result};
 use muxterm::test_support::core::catalog::Catalog;
 use muxterm::test_support::core::muxterm::Muxterm;
 use muxterm::test_support::core::protocol::task::{Task, TaskOutcome};
-use muxterm::test_support::core::protocol::PaneId;
+use muxterm::test_support::core::protocol::{PaneId, TabId};
 use muxterm::test_support::core::runtime::herdr::observe::{
     channel, ObserveStream, PaneStreamEvent, StreamMode,
 };
@@ -157,6 +157,70 @@ finally:
         }
     }
     anyhow::bail!("v22 child did not receive click, hover and wheel")
+}
+
+/// 真实 herdr pane：`pane.process_info` 的 `shell_pid` 加上本机进程树，
+/// 能把 pane 里起的 web 服务端口归到这个 pane。
+///
+/// 这条覆盖端口面板最关键的一环：herdr 不给 pid 快照，pid 只能另开一次
+/// `pane.process_info`；归属也不解析 pane 输出，只走 ppid 链。
+#[test]
+#[cfg(unix)]
+fn installed_pane_process_info_attributes_a_local_port() -> Result<()> {
+    use muxterm::test_support::core::ports::attribute_ports;
+
+    let python = std::process::Command::new("python3")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !matches!(python, Ok(status) if status.success()) {
+        return Ok(());
+    }
+
+    let herdr = IsolatedHerdr::start("ports-probe");
+    let (_workspace, _tab, target) = herdr.create_workspace("/tmp", "ports-probe");
+    herdr.wait_for_pane_process(&target);
+    let session = Arc::new(HerdrSession::new(herdr.name(), herdr.socket_path()));
+    let info = session
+        .call(
+            "pane.process_info",
+            serde_json::json!({ "pane_id": target }),
+        )
+        .context("pane.process_info")?;
+    let shell_pid = info["process_info"]["shell_pid"]
+        .as_u64()
+        .context("process_info.shell_pid missing")? as u32;
+    ensure!(shell_pid > 0, "herdr returned shell_pid 0");
+
+    let port = 45_600 + (std::process::id() % 1_000) as u16;
+    session
+        .call(
+            "pane.send_text",
+            serde_json::json!({
+                "pane_id": target,
+                "text": format!("python3 -m http.server {port} --bind 127.0.0.1\n"),
+            }),
+        )
+        .context("start the local web server")?;
+
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(300));
+        let Ok(snapshot) = muxterm::test_support::core::os::local_port_snapshot() else {
+            continue;
+        };
+        let owned = attribute_ports(
+            &snapshot.listeners,
+            &snapshot.parents,
+            &[(PaneId(1), TabId(1), shell_pid)],
+        );
+        if let Some(found) = owned.iter().find(|found| found.port == port) {
+            ensure!(found.pane == PaneId(1), "port attributed to the wrong pane");
+            return Ok(());
+        }
+    }
+    anyhow::bail!("herdr pane shell {shell_pid} never owned port {port}")
 }
 
 #[test]

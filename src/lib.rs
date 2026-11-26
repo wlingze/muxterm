@@ -41,6 +41,8 @@ pub mod muxterm;
 pub mod os;
 #[path = "core/performance.rs"]
 pub(crate) mod performance;
+#[path = "core/ports.rs"]
+pub mod ports;
 #[path = "core/projects/mod.rs"]
 pub mod projects;
 #[path = "core/protocol/mod.rs"]
@@ -74,8 +76,8 @@ pub mod test_support {
         #[cfg(feature = "ffi")]
         pub use crate::muxterm;
         pub use crate::{
-            activity, buffer_cap, catalog, config, discovery, executable, fault, logging, projects,
-            protocol, render_policy, runtime, transport, url_detect, workspace,
+            activity, buffer_cap, catalog, config, discovery, executable, fault, logging, os,
+            ports, projects, protocol, render_policy, runtime, transport, url_detect, workspace,
         };
     }
 

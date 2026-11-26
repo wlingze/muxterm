@@ -1480,6 +1480,20 @@ impl Runtime for ShellRuntime {
         Ok(outcome)
     }
 
+    /// 本机 pane 的 shell pid：端口归属只看本机进程树。
+    ///
+    /// SSH pane 的 pid 是远端进程，本机 `lsof` 看不到，直接不返回。
+    fn pane_process_roots(&self) -> Vec<(PaneId, crate::protocol::TabId, u32)> {
+        if self.ssh_alias.is_some() {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .filter(|pane| pane.pid != 0)
+            .map(|pane| (pane.info.id, pane.info.tab, pane.pid))
+            .collect()
+    }
+
     fn drain_events(&mut self, out: &mut RuntimeBatch) {
         // 先 drain pty 输出，再合并已经分类的 lane batches。
         self.drain_pty_output();

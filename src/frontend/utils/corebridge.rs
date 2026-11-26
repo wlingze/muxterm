@@ -66,6 +66,32 @@ pub struct ClientSshPort {
     pub error: Option<String>,
 }
 
+/// A local TCP listener attributed to a pane/tab by process tree.
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientWorkspacePort {
+    pub port: u16,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub tab_id: u32,
+    #[serde(default)]
+    pub tab_name: String,
+    #[serde(default)]
+    pub pane_id: u32,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// One workspace port snapshot with scan status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientWorkspacePorts {
+    pub ports: Vec<ClientWorkspacePort>,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+
 /// An owned workspace event.  The workspace identity is copied before the C
 /// buffer is released, so callers never retain a pointer into the handle.
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
@@ -2535,6 +2561,20 @@ impl CoreBridge {
             ffi::muxterm_workspace_ssh_ports_json(self.handle.as_ptr(), workspace_id.as_ptr())
         })?;
         Ok(serde_json::from_value(value["ports"].clone())?)
+    }
+
+    /// 本机 web 服务端口（进程树归属到 pane/tab）。每次调用触发一次
+    /// 后台刷新（2s 节流），返回缓存快照 + `pending`。
+    pub fn workspace_ports(&self, workspace_id: &str) -> anyhow::Result<ClientWorkspacePorts> {
+        let workspace_id = cstring(workspace_id);
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_workspace_ports_json(self.handle.as_ptr(), workspace_id.as_ptr())
+        })?;
+        Ok(ClientWorkspacePorts {
+            ports: serde_json::from_value(value["ports"].clone()).unwrap_or_default(),
+            pending: value["pending"].as_bool().unwrap_or(false),
+            error: value["error"].as_str().map(str::to_string),
+        })
     }
 
     pub fn forward_workspace_ssh_port(

@@ -90,6 +90,17 @@ pub struct Muxterm {
     pub(crate) pending_ssh_port_scans:
         HashMap<crate::protocol::WorkspaceId, std::sync::mpsc::Receiver<SshPortScanEvent>>,
     pub(crate) ssh_port_scan_errors: HashMap<crate::protocol::WorkspaceId, String>,
+    /// 本机 TCP 监听端口 → pane/tab 归属（进程树）。
+    /// 只在 local transport 上有值；SSH workspace 由 ssh_ports 负责。
+    pub(crate) workspace_ports: HashMap<crate::protocol::WorkspaceId, Vec<crate::ports::PanePort>>,
+    /// 端口扫描在后台线程跑（lsof/ps 不能占 UI 线程）。
+    pub(crate) pending_port_scans: HashMap<
+        crate::protocol::WorkspaceId,
+        std::sync::mpsc::Receiver<Result<Vec<crate::ports::PanePort>, String>>,
+    >,
+    /// 上次扫描起点，节流用（lsof 在 macOS 上约 50ms）。
+    pub(crate) port_scan_at: HashMap<crate::protocol::WorkspaceId, std::time::Instant>,
+    pub(crate) port_scan_errors: HashMap<crate::protocol::WorkspaceId, String>,
     /// Core-owned Project records projected from the same SettingsService.
     pub(crate) projects: ProjectsService,
     /// Synchronous executor used by the C ABI boundary.
@@ -137,6 +148,13 @@ pub(crate) struct SshPortListing {
     pub scan_error: Option<String>,
     pub remote_host: Option<String>,
     pub remote_host_error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct WorkspacePortListing {
+    pub ports: Vec<crate::ports::PanePort>,
+    pub pending: bool,
+    pub error: Option<String>,
 }
 
 impl Muxterm {
@@ -703,6 +721,10 @@ impl Muxterm {
         self.ssh_browser_hosts.remove(workspace_id);
         self.pending_ssh_port_scans.remove(workspace_id);
         self.ssh_port_scan_errors.remove(workspace_id);
+        self.workspace_ports.remove(workspace_id);
+        self.pending_port_scans.remove(workspace_id);
+        self.port_scan_at.remove(workspace_id);
+        self.port_scan_errors.remove(workspace_id);
         self.pool.close(workspace_id)
     }
 
@@ -773,6 +795,101 @@ impl Muxterm {
                     self.ssh_port_forward_errors.insert(key, error);
                 }
             }
+        }
+    }
+
+    /// 刷新 workspace 的端口快照（进程树归属）。
+    ///
+    /// 扫描在后台线程跑（`lsof`/`ps` 各一条命令），UI 线程只取缓存。
+    /// 2s 节流：短时间内重复调用不会重复 fork。
+    pub(crate) fn refresh_workspace_ports(&mut self, workspace_id: &crate::protocol::WorkspaceId) {
+        self.poll_port_scan(workspace_id);
+        if self.pending_port_scans.contains_key(workspace_id) {
+            return;
+        }
+        if self
+            .port_scan_at
+            .get(workspace_id)
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(2))
+        {
+            return;
+        }
+        let Some(workspace) = self.pool.get(workspace_id) else {
+            return;
+        };
+        // 端口归属靠本机进程树：SSH workspace 的 pid 是远端进程，这里没有可扫描的东西。
+        if workspace_id.transport == "ssh" {
+            self.workspace_ports.remove(workspace_id);
+            self.port_scan_errors.remove(workspace_id);
+            return;
+        }
+        let roots = workspace.runtime().pane_process_roots();
+        if roots.is_empty() {
+            self.workspace_ports.remove(workspace_id);
+            self.port_scan_errors.remove(workspace_id);
+            return;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.port_scan_at
+            .insert(workspace_id.clone(), std::time::Instant::now());
+        self.pending_port_scans
+            .insert(workspace_id.clone(), receiver);
+        std::thread::Builder::new()
+            .name("muxterm-port-scan".into())
+            .spawn(move || {
+                let result = crate::os::local_port_snapshot()
+                    .map(|snapshot| {
+                        crate::ports::attribute_ports(
+                            &snapshot.listeners,
+                            &snapshot.parents,
+                            &roots,
+                        )
+                    })
+                    .map_err(|error| error.to_string());
+                let _ = sender.send(result);
+            })
+            .ok();
+    }
+
+    fn poll_port_scan(&mut self, workspace_id: &crate::protocol::WorkspaceId) {
+        let result = match self.pending_port_scans.get(workspace_id) {
+            Some(receiver) => match receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("port scan worker stopped unexpectedly".to_string()))
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        let Some(result) = result else { return };
+        self.pending_port_scans.remove(workspace_id);
+        match result {
+            Ok(ports) => {
+                self.workspace_ports.insert(workspace_id.clone(), ports);
+                self.port_scan_errors.remove(workspace_id);
+            }
+            Err(error) => {
+                self.port_scan_errors.insert(workspace_id.clone(), error);
+            }
+        }
+    }
+
+    /// 当前缓存的端口（不做扫描）。`pending` 表示后台扫描还在跑。
+    pub(crate) fn workspace_port_snapshot(
+        &mut self,
+        workspace_id: &crate::protocol::WorkspaceId,
+    ) -> WorkspacePortListing {
+        self.poll_port_scan(workspace_id);
+        let ports = self
+            .workspace_ports
+            .get(workspace_id)
+            .cloned()
+            .unwrap_or_default();
+        WorkspacePortListing {
+            pending: self.pending_port_scans.contains_key(workspace_id),
+            error: self.port_scan_errors.get(workspace_id).cloned(),
+            ports,
         }
     }
 
