@@ -273,6 +273,7 @@ impl RuntimeProvider for HerdrDriver {
             RuntimeCapability::MultiTab,
             RuntimeCapability::SplitPane,
             RuntimeCapability::PaneZoom,
+            RuntimeCapability::SplitResize,
             RuntimeCapability::WorktreeList,
             RuntimeCapability::WorktreeCreate,
             RuntimeCapability::WorktreeOpen,

@@ -22,6 +22,9 @@ pub enum RuntimeCapability {
     PaneZoom,
     /// Runtime 的全部 pane 共享一个 client viewport。
     SharedClientResize,
+    /// Runtime 自己维护 split 树：分隔条拖动必须提交绝对轴向尺寸
+    /// （`Task::ResizePaneAxis`），否则前端比例只能活到下次布局刷新。
+    SplitResize,
     /// Runtime 持有终端历史，滚动通过 ScrollPane 返回权威画面。
     ServerScroll,
     /// 能列出当前仓库的 checkout。

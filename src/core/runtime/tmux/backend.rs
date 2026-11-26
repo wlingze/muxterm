@@ -4142,6 +4142,7 @@ impl Runtime for TmuxRuntime {
             RuntimeCapability::SplitPane,
             RuntimeCapability::PaneZoom,
             RuntimeCapability::SharedClientResize,
+            RuntimeCapability::SplitResize,
         ]
     }
 
