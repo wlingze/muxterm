@@ -15,6 +15,7 @@ fn tmux_info() -> muxterm::frontend::utils::corebridge::ClientRuntimeInfo {
             "MultiTab".into(),
             "SplitPane".into(),
             "SharedClientResize".into(),
+            "SplitResize".into(),
         ],
         accepted_transports: vec!["local".into()],
     }
@@ -88,6 +89,92 @@ fn dragging_the_pane_divider_resizes_the_split(cx: &mut TestAppContext) {
     assert!(
         overrides[0].2 > 0.5,
         "拖动后比例应超过起始的 0.4：{overrides:?}"
+    );
+}
+
+/// 只报 `SplitResize`（不报 `SharedClientResize`）的 runtime 信息。
+///
+/// Herdr 就是这种形状：它不给共享 client 尺寸，但自己维护 split 树。
+fn split_resize_only_info() -> muxterm::frontend::utils::corebridge::ClientRuntimeInfo {
+    muxterm::frontend::utils::corebridge::ClientRuntimeInfo {
+        id: "tmux".into(),
+        name: "tmux".into(),
+        support: vec!["MultiTab".into(), "SplitPane".into(), "SplitResize".into()],
+        accepted_transports: vec!["local".into()],
+    }
+}
+
+/// `SplitResize` 单独就够了：不需要 `SharedClientResize` 也必须提交。
+///
+/// 这条盯的是 Herdr：09-xx 之前的 gate 只认 `SharedClientResize`，于是
+/// 拖动结果只活在前端预览里，切 tab 回来又变回 herdr 的旧比例。
+#[gpui::test]
+fn split_resize_alone_commits_the_divider_drag(cx: &mut TestAppContext) {
+    let (view, cx) = mount(split_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.set_runtime_info_for_tests(vec![split_resize_only_info()]);
+        })
+    });
+    cx.run_until_parked();
+    let divider = cx
+        .debug_bounds("pane-divider-10")
+        .expect("分屏必须有可拖动的分隔条");
+    drain(&view, cx);
+    let grab = divider.center();
+    cx.simulate_mouse_down(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let moved = gpui::point(grab.x + px(160.0), grab.y);
+    cx.simulate_mouse_move(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let commands = drain(&view, cx);
+    assert!(
+        commands.iter().any(|command| matches!(
+            command,
+            ClientCommand::ResizePaneAxis {
+                pane_id: 10,
+                horizontal: true,
+                ..
+            }
+        )),
+        "SplitResize 的后端必须收到轴向 resize：{commands:?}"
+    );
+}
+
+/// 没有 `SplitResize` 的后端（本地 shell）不该收到轴向 resize：
+/// 它的 pane 尺寸由前端每帧的 `Resize` 驱动。
+#[gpui::test]
+fn a_runtime_without_split_resize_stays_frontend_only(cx: &mut TestAppContext) {
+    let (view, cx) = mount(split_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.set_runtime_info_for_tests(vec![
+                muxterm::frontend::utils::corebridge::ClientRuntimeInfo {
+                    id: "tmux".into(),
+                    name: "tmux".into(),
+                    support: vec!["MultiTab".into(), "SplitPane".into()],
+                    accepted_transports: vec!["local".into()],
+                },
+            ]);
+        })
+    });
+    cx.run_until_parked();
+    let divider = cx.debug_bounds("pane-divider-10").expect("分隔条");
+    drain(&view, cx);
+    let grab = divider.center();
+    cx.simulate_mouse_down(grab, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let moved = gpui::point(grab.x + px(160.0), grab.y);
+    cx.simulate_mouse_move(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(moved, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    let commands = drain(&view, cx);
+    assert!(
+        !commands
+            .iter()
+            .any(|command| matches!(command, ClientCommand::ResizePaneAxis { .. })),
+        "没有 SplitResize 的后端不该收到轴向 resize：{commands:?}"
     );
 }
 

@@ -53,6 +53,7 @@ impl RuntimeProvider for TmuxDriver {
             RuntimeCapability::SplitPane,
             RuntimeCapability::PaneZoom,
             RuntimeCapability::SharedClientResize,
+            RuntimeCapability::SplitResize,
         ]
     }
 

@@ -147,8 +147,10 @@ impl GpuiApp {
             ratio: drag.ratio,
         });
         let workspace = self.visible.clone();
+        // 只有自己维护 split 树的后端需要绝对轴向尺寸：它的布局是权威，
+        // 前端预览不写回就活不过下一次布局刷新（切 tab 回来会变回原样）。
         let shared_resize = workspace.as_deref().is_some_and(|workspace| {
-            self.workspace_supports(workspace, ClientRuntimeCapability::SharedClientResize)
+            self.workspace_supports(workspace, ClientRuntimeCapability::SplitResize)
         });
         if shared_resize {
             let cell = if drag.horizontal {

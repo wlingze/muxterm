@@ -441,7 +441,7 @@ OSC 8 的 URI 存在 `Grid` 的链接表里，格子只存 `u16` 下标（滚回
 `hovering_a_link_underlines_only_the_link`、`model::links` 6 条纯函数测试、
 `parser` 的 OSC 8 与纯文本两条。
 
-### 5.1 端口面板（状态点）
+### 5.10 端口面板（状态点）
 
 状态栏最右边的绿点是**端口入口**，不是 Info：
 
@@ -453,6 +453,22 @@ OSC 8 的 URI 存在 `Grid` 的链接表里，格子只存 `u16` 下标（滚回
   不解析 pane 输出，所以服务不打印 URL 也能发现。
 - 轮询：面板打开 1.5s，关着 5s（只为徽标和 toast）；Core 侧另有 2s 扫描节流。
 - Info 仍在菜单栏 `About Muxterm` 与命令面板，不再由状态点打开。
+
+### 5.11 分隔条拖动只在前端预览，松手写回后端
+
+拖动过程中只改 `pane_ratio_overrides`（不碰 Core、不发 PTY resize），松手才提交
+`ClientCommand::ResizePaneAxis { pane_id, horizontal, size }`，`size` 是首子树的字符格。
+准入条件是 runtime 报 `SplitResize`（后端自己维护 split 树）：
+
+- **Herdr**：`layout.export` 定位分隔条（方向 + first 边缘叶子）→
+  `layout.set_split_ratio`，Core 随即用响应里的权威树更新产品布局并推 `LayoutChanged`。
+- **tmux**：`resize-pane -x/-y <size>`。
+- 本地 shell 不报这个能力：pane 尺寸本来由前端每帧的 `Resize` 驱动。
+
+不写回后端的话，前端的比例只能活到下一次布局刷新——用户看到的就是
+「拖好了，切 tab 再回来又变回去」。回归：`herdr_pane_axis_resize_persists_in_the_server_layout`（真 named session）、
+`split_resize_alone_commits_the_divider_drag`、
+`a_runtime_without_split_resize_stays_frontend_only`。
 
 ## 6. 数据流与线程
 

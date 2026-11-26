@@ -808,7 +808,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSMenuIt
         }
         content.paneLayout.allowsPaneBreak = terminalManager.supportsMultiTab
         content.paneLayout.onResizeDivider = { [weak self] paneId, horizontal, size in
-            guard let self, self.terminalManager.usesClientResize else { return }
+            guard let self, self.terminalManager.usesSplitResize else { return }
             _ = self.terminalManager.resizePaneAxis(
                 paneId: paneId,
                 horizontal: horizontal,

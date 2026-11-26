@@ -86,6 +86,7 @@ const HERDR_CAPABILITIES: &[RuntimeCapability] = &[
     RuntimeCapability::MultiTab,
     RuntimeCapability::SplitPane,
     RuntimeCapability::PaneZoom,
+    RuntimeCapability::SplitResize,
     RuntimeCapability::WorktreeList,
     RuntimeCapability::WorktreeCreate,
     RuntimeCapability::WorktreeOpen,
@@ -109,6 +110,11 @@ pub struct HerdrRuntime {
     tabs: Vec<TabInfo>,
     panes: Vec<PaneInfo>,
     layouts: HashMap<TabId, TabLayout>,
+    /// 每个 tab 最近一次权威 `LayoutRecord`（含 panes 的格子 rect）。
+    ///
+    /// 分隔条拖动提交时前端只给「首子树多少格」，要换成 Herdr 的 ratio
+    /// 必须知道这个 split 节点占多少格；pane rect 的包围盒就是答案。
+    layout_records: HashMap<TabId, LayoutRecord>,
     /// 每 tab 的权威 active pane：只由 session.snapshot（apply_snapshot）与
     /// 本地已同步到 server 的焦点意图（SwitchPane / mutation settle）更新。
     /// `layout.updated` 事件流记录可能携带旧 focused_pane_id（事件与快照
@@ -461,6 +467,7 @@ impl HerdrRuntime {
             tabs: vec![],
             panes: vec![],
             layouts: HashMap::new(),
+            layout_records: HashMap::new(),
             snapshot_active: HashMap::new(),
             frame_sizes: HashMap::new(),
             preferred_client_size: None,
@@ -610,6 +617,116 @@ impl HerdrRuntime {
             new_ws,
             self.session.socket_path().to_string_lossy(),
         ))
+    }
+
+    /// 把「首子树多少格」写回 Herdr 的 split 比例。
+    ///
+    /// Herdr 的 ratio 是首子树占比，且 `first = round(extent * ratio)`（不额外
+    /// 扣分隔列，实测 120 格 0.3 → 36）。所以：
+    /// 1. `layout.export` 拿权威 BSP 树，按「方向 + first 边缘叶子」定位分隔条；
+    /// 2. 这个节点的格子跨度 = 它所有叶子 rect 的包围盒；
+    /// 3. `ratio = size / extent`，`layout.set_split_ratio` 写回。
+    fn resize_pane_axis(
+        &mut self,
+        tab: TabId,
+        dir: SplitDir,
+        herdr_pane: &str,
+        size: u16,
+    ) -> Result<(), String> {
+        let Some(herdr_tab) = self.tab_to_herdr_tab.get(&tab) else {
+            return Err(format!("tab {tab} 缺 Herdr id"));
+        };
+        let exported = self
+            .session
+            .call("layout.export", serde_json::json!({ "tab_id": herdr_tab }))
+            .map_err(|error| format!("Herdr layout.export 失败: {error}"))?;
+        let root = exported
+            .get("layout")
+            .and_then(|layout| layout.get("root"))
+            .ok_or_else(|| "Herdr layout.export 缺 root".to_string())?;
+        let tree = ExportNode::from_json(root)
+            .ok_or_else(|| "Herdr layout.export root 无法解析".to_string())?;
+        let (path, node) = tree
+            .find_split(herdr_pane, dir)
+            .ok_or_else(|| format!("pane {herdr_pane} 所在的 {dir:?} 分隔条不存在"))?;
+
+        let mut leaves = Vec::new();
+        node.collect_leaves(&mut leaves);
+        let extent = self
+            .split_extent_cells(tab, &leaves, dir)
+            .ok_or_else(|| format!("分隔条 {path:?} 的格子跨度未知（布局还没落定）"))?;
+        let extent = extent.max(2);
+        let ratio = (f32::from(size) / f32::from(extent)).clamp(0.05, 0.95);
+        let applied = self
+            .session
+            .call(
+                "layout.set_split_ratio",
+                serde_json::json!({
+                    "tab_id": herdr_tab,
+                    "path": path,
+                    "ratio": ratio,
+                }),
+            )
+            .map_err(|error| format!("Herdr layout.set_split_ratio 失败: {error}"))?;
+
+        // 写回成功后立刻按响应里的权威树更新产品布局。
+        //
+        // 不更新的话 Core 停留在旧比例，前端把预览 override 一丢（切 tab、
+        // 或者下一帧 prune 认为后端已经跟上）就会看到布局回退。
+        if let Some(tree) = applied
+            .get("layout")
+            .and_then(|layout| layout.get("root"))
+            .and_then(ExportNode::from_json)
+            .and_then(|node| node.to_layout_node(&self.herdr_pane_to_pane))
+        {
+            self.apply_ratio_layout(tab, tree);
+        }
+        Ok(())
+    }
+
+    /// 只改树的比例：保留当前 active pane，并让前端收到一次布局事件。
+    fn apply_ratio_layout(&mut self, tab: TabId, tree: LayoutNode) {
+        let leaves = tree.leaves();
+        if leaves.is_empty() {
+            return;
+        }
+        let active = self
+            .layouts
+            .get(&tab)
+            .map(|layout| layout.active)
+            .filter(|pane| leaves.contains(pane))
+            .unwrap_or(leaves[0]);
+        let layout = TabLayout { tab, tree, active };
+        self.layouts.insert(tab, layout.clone());
+        Self::push_control(
+            &mut self.events,
+            ControlEvent::LayoutChanged { tab, layout },
+        );
+    }
+
+    /// 一组 pane 在某个轴上的格子跨度（rect 包围盒）。
+    ///
+    /// Herdr 的 ratio 按整个节点算，所以节点跨度必须取**所有**子树叶子：
+    /// first 的右边界与 second 的左边界相邻，没有额外分隔列。
+    fn split_extent_cells(&self, tab: TabId, leaves: &[&str], dir: SplitDir) -> Option<u16> {
+        let record = self.layout_records.get(&tab)?;
+        let mut start: Option<u16> = None;
+        let mut end: Option<u16> = None;
+        for leaf in leaves {
+            let rect = record
+                .panes
+                .iter()
+                .find(|pane| pane.pane_id == *leaf)
+                .map(|pane| pane.rect)?;
+            let (from, to) = match dir {
+                SplitDir::Horizontal => (rect.x, rect.x.saturating_add(rect.width)),
+                SplitDir::Vertical => (rect.y, rect.y.saturating_add(rect.height)),
+            };
+            start = Some(start.map_or(from, |value| value.min(from)));
+            end = Some(end.map_or(to, |value| value.max(to)));
+        }
+        let extent = end? - start?;
+        (extent > 0).then_some(extent)
     }
 
     /// 测试/诊断：当前绑定的 Herdr workspace id。
@@ -1059,6 +1176,7 @@ impl HerdrRuntime {
         let Some(tab) = self.herdr_tab_to_tab.get(&layout.tab_id).copied() else {
             return false;
         };
+        self.layout_records.insert(tab, layout.clone());
 
         for source_pane in &layout.panes {
             let Some(pane) = self.herdr_pane_to_pane.get(&source_pane.pane_id).copied() else {
@@ -3884,6 +4002,144 @@ struct MappedLayoutPane {
     rect: LayoutRect,
 }
 
+/// `layout.export` / `layout.set_split_ratio` 返回的 BSP 节点。
+///
+/// 与快照里的 `splits` 不同，这里带完整的嵌套结构：前端拖的那条分隔条
+/// 必须靠它定位（`set_split_ratio` 只认从根开始的 path）。
+#[derive(Debug, Clone, PartialEq)]
+enum ExportNode {
+    Pane(String),
+    Split {
+        dir: SplitDir,
+        ratio: f32,
+        first: Box<ExportNode>,
+        second: Box<ExportNode>,
+    },
+}
+
+impl ExportNode {
+    fn from_json(v: &serde_json::Value) -> Option<Self> {
+        match v.get("type")?.as_str()? {
+            "pane" => Some(Self::Pane(v.get("pane_id")?.as_str()?.to_string())),
+            "split" => {
+                let dir = match v.get("direction")?.as_str()? {
+                    "right" => SplitDir::Horizontal,
+                    "down" => SplitDir::Vertical,
+                    _ => return None,
+                };
+                Some(Self::Split {
+                    dir,
+                    ratio: v.get("ratio").and_then(serde_json::Value::as_f64)? as f32,
+                    first: Box::new(Self::from_json(v.get("first")?)?),
+                    second: Box::new(Self::from_json(v.get("second")?)?),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// 子树最靠分隔条的叶子（一直走 `second`），与前端 `edge_pane_id` 同构。
+    fn edge_pane(&self) -> &str {
+        match self {
+            Self::Pane(pane) => pane,
+            Self::Split { second, .. } => second.edge_pane(),
+        }
+    }
+
+    fn collect_leaves<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Self::Pane(pane) => out.push(pane),
+            Self::Split { first, second, .. } => {
+                first.collect_leaves(out);
+                second.collect_leaves(out);
+            }
+        }
+    }
+
+    /// 换成产品布局树：Herdr public pane id → 产品 `PaneId`。
+    fn to_layout_node(&self, panes: &HashMap<String, PaneId>) -> Option<LayoutNode> {
+        match self {
+            Self::Pane(pane) => panes.get(pane).copied().map(LayoutNode::Leaf),
+            Self::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => Some(LayoutNode::Split {
+                dir: *dir,
+                ratio: (ratio * 1000.0).round().clamp(0.0, 1000.0) as u16,
+                first: Box::new(first.to_layout_node(panes)?),
+                second: Box::new(second.to_layout_node(panes)?),
+            }),
+        }
+    }
+
+    /// 拖动的那条分隔条：方向一致，且 `first` 子树的边缘叶子就是前端报的 pane。
+    ///
+    /// 前端和 Core 的树都来自同一份 Herdr 布局，正常情况下一次命中；万一
+    /// 结构算法在边界上分到不同侧，就退一步取「方向一致、first 子树含这个
+    /// pane」的最深节点，避免拖动被静默丢掉。
+    fn find_split<'a>(&'a self, edge: &str, dir: SplitDir) -> Option<(Vec<bool>, &'a Self)> {
+        self.find_split_edge(edge, dir)
+            .or_else(|| self.find_split_containing(edge, dir))
+    }
+
+    fn find_split_edge<'a>(&'a self, edge: &str, dir: SplitDir) -> Option<(Vec<bool>, &'a Self)> {
+        let Self::Split {
+            dir: node_dir,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        if *node_dir == dir && first.edge_pane() == edge {
+            return Some((Vec::new(), self));
+        }
+        if let Some((mut path, node)) = first.find_split_edge(edge, dir) {
+            path.insert(0, false);
+            return Some((path, node));
+        }
+        if let Some((mut path, node)) = second.find_split_edge(edge, dir) {
+            path.insert(0, true);
+            return Some((path, node));
+        }
+        None
+    }
+
+    fn find_split_containing<'a>(
+        &'a self,
+        pane: &str,
+        dir: SplitDir,
+    ) -> Option<(Vec<bool>, &'a Self)> {
+        let Self::Split {
+            dir: node_dir,
+            first,
+            second,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        // 先递归（更深优先），再判断自己。
+        if let Some((mut path, node)) = first.find_split_containing(pane, dir) {
+            path.insert(0, false);
+            return Some((path, node));
+        }
+        if let Some((mut path, node)) = second.find_split_containing(pane, dir) {
+            path.insert(0, true);
+            return Some((path, node));
+        }
+        if *node_dir != dir {
+            return None;
+        }
+        let mut leaves = Vec::new();
+        first.collect_leaves(&mut leaves);
+        leaves.contains(&pane).then_some((Vec::new(), self))
+    }
+}
+
 /// 用 Herdr split path 重建 BSP 树。path false/true 分别表示 first/second；
 /// pane 没有显式 path，因此按权威 split rect + ratio 将 pane rect 分区。
 fn layout_tree_from_record(
@@ -4218,6 +4474,27 @@ impl Runtime for HerdrRuntime {
                     .pane_zoom_toggle(herdr_pane)
                     .map_err(|error| anyhow!("Herdr pane.zoom 失败: {error}"))?;
                 Ok(TaskOutcome::Done)
+            }
+            // 分隔条拖动提交：写成 Herdr 自己的 split 比例。
+            //
+            // 前端只维护预览（`pane_ratio_overrides`），切 tab 回来就会丢；
+            // 不写回 server 的话用户看到的就是「拖好了又变回去」。
+            Task::ResizePaneAxis { target, dir, size } => {
+                let Some(pane) = self.panes.iter().find(|pane| pane.id == *target) else {
+                    return Ok(TaskOutcome::Rejected {
+                        reason: format!("pane {target} 不存在"),
+                    });
+                };
+                let tab = pane.tab;
+                let Some(herdr_pane) = self.pane_to_herdr_pane.get(target).cloned() else {
+                    return Ok(TaskOutcome::Rejected {
+                        reason: format!("pane {target} 缺 Herdr id"),
+                    });
+                };
+                match self.resize_pane_axis(tab, *dir, &herdr_pane, *size) {
+                    Ok(()) => Ok(TaskOutcome::Done),
+                    Err(reason) => Ok(TaskOutcome::Rejected { reason }),
+                }
             }
             Task::RenameWorkspace { name } => {
                 if name.trim().is_empty() {
@@ -8302,6 +8579,125 @@ mod tests {
             "stale Closed/Error 不得把 current generation 打进 Backoff"
         );
         assert_eq!(runtime.stream_slots.get(&pane).unwrap().retry_count, 0);
+    }
+
+    /// 真机 wire 的 split 记录没有 `path` 字段（Herdr 0.9.5 的 `pane.layout`
+    /// 只给 id / direction / ratio / rect），路径编码在 id 里（`split_1_1`
+    /// 表示 root 的 second 子节点）。这条用真机抓到的载荷（3 个 pane、
+    /// 右分割 + 下分割）验证重建结果：方向、比例、左右/上下顺序都不能错。
+    /// `layout.export` 的树 → 分隔条 path + 产品布局树。
+    ///
+    /// 载荷取自真机：root 是先左右、右边再上下。
+    #[test]
+    fn export_tree_locates_the_dragged_divider() {
+        let raw = serde_json::json!({
+            "type": "split",
+            "direction": "right",
+            "ratio": 0.3,
+            "first": {"type": "pane", "pane_id": "w1:p1"},
+            "second": {
+                "type": "split",
+                "direction": "down",
+                "ratio": 0.7,
+                "first": {"type": "pane", "pane_id": "w1:p2"},
+                "second": {"type": "pane", "pane_id": "w1:p3"}
+            }
+        });
+        let tree = ExportNode::from_json(&raw).expect("parse export tree");
+
+        let (path, node) = tree
+            .find_split("w1:p1", SplitDir::Horizontal)
+            .expect("root divider");
+        assert!(path.is_empty(), "根分隔条 path 是空的");
+        let mut leaves = Vec::new();
+        node.collect_leaves(&mut leaves);
+        assert_eq!(
+            leaves,
+            vec!["w1:p1", "w1:p2", "w1:p3"],
+            "根分隔条跨整棵树（算跨度时要用全部叶子）"
+        );
+
+        let (path, node) = tree
+            .find_split("w1:p2", SplitDir::Vertical)
+            .expect("nested divider");
+        assert_eq!(path, vec![true], "嵌套分隔条在 root 的 second 侧");
+        let mut leaves = Vec::new();
+        node.collect_leaves(&mut leaves);
+        assert_eq!(leaves, vec!["w1:p2", "w1:p3"], "嵌套分隔条只跨右侧");
+
+        // 方向对不上就不能乱挑一条分隔条。
+        assert!(tree.find_split("w1:p3", SplitDir::Horizontal).is_none());
+
+        let panes = HashMap::from([
+            ("w1:p1".to_string(), PaneId(1)),
+            ("w1:p2".to_string(), PaneId(2)),
+            ("w1:p3".to_string(), PaneId(3)),
+        ]);
+        assert_eq!(
+            tree.to_layout_node(&panes),
+            Some(LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 300,
+                first: Box::new(LayoutNode::Leaf(PaneId(1))),
+                second: Box::new(LayoutNode::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 700,
+                    first: Box::new(LayoutNode::Leaf(PaneId(2))),
+                    second: Box::new(LayoutNode::Leaf(PaneId(3))),
+                }),
+            })
+        );
+        // 缺映射（pane 还没进产品状态）时不能造半个树。
+        let partial = HashMap::from([("w1:p1".to_string(), PaneId(1))]);
+        assert_eq!(tree.to_layout_node(&partial), None);
+    }
+
+    #[test]
+    fn real_wire_split_ids_encode_the_bsp_path() {
+        let raw: serde_json::Value = serde_json::from_str(
+            r#"{
+                "workspace_id": "w1",
+                "tab_id": "w1:t1",
+                "zoomed": false,
+                "area": {"x": 0, "y": 0, "width": 120, "height": 40},
+                "focused_pane_id": "w1:p1",
+                "panes": [
+                    {"pane_id": "w1:p1", "focused": true, "rect": {"x": 0, "y": 0, "width": 36, "height": 40}},
+                    {"pane_id": "w1:p2", "focused": false, "rect": {"x": 36, "y": 0, "width": 84, "height": 28}},
+                    {"pane_id": "w1:p3", "focused": false, "rect": {"x": 36, "y": 28, "width": 84, "height": 12}}
+                ],
+                "splits": [
+                    {"id": "split_0_root", "direction": "right", "ratio": 0.3,
+                     "rect": {"x": 0, "y": 0, "width": 120, "height": 40}},
+                    {"id": "split_1_1", "direction": "down", "ratio": 0.7,
+                     "rect": {"x": 36, "y": 0, "width": 84, "height": 40}}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let layout = LayoutRecord::from_json(&raw).expect("parse real wire layout");
+        // split 记录本身没有 path 字段；路径编码在 id 里（`split_1_1` → [true]）。
+        assert_eq!(layout.splits[0].path, Vec::<bool>::new());
+        assert_eq!(layout.splits[1].path, vec![true]);
+        let pane_ids = HashMap::from([
+            ("w1:p1".into(), PaneId(1)),
+            ("w1:p2".into(), PaneId(2)),
+            ("w1:p3".into(), PaneId(3)),
+        ]);
+        assert_eq!(
+            layout_tree_from_record(&layout, &pane_ids),
+            Some(LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                ratio: 300,
+                first: Box::new(LayoutNode::Leaf(PaneId(1))),
+                second: Box::new(LayoutNode::Split {
+                    dir: SplitDir::Vertical,
+                    ratio: 700,
+                    first: Box::new(LayoutNode::Leaf(PaneId(2))),
+                    second: Box::new(LayoutNode::Leaf(PaneId(3))),
+                }),
+            })
+        );
     }
 
     #[test]

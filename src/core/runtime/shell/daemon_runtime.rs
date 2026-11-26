@@ -530,6 +530,7 @@ impl Runtime for DaemonRuntime {
                 RuntimeCapability::MultiTab,
                 RuntimeCapability::SplitPane,
                 RuntimeCapability::SharedClientResize,
+                RuntimeCapability::SplitResize,
             ],
             // The daemon host owns the shell lifetime.  Closing this IPC
             // client must detach from it; only an explicit Shutdown task may

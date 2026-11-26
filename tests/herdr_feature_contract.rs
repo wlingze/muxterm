@@ -24,6 +24,109 @@ use support::herdr_test_support::{
 /// 与 SSH 契约同量级（15s）。
 const HERDR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// 真实 named session：分隔条拖动提交必须写到 Herdr 自己的布局里。
+///
+/// 前端只按自己的比例画预览，一旦切 tab 回来就会丢掉这个预览；如果 Core
+/// 没把新比例交给 Herdr，用户看到的就是「拖好了，切走再回来又变回去」。
+#[test]
+fn herdr_pane_axis_resize_persists_in_the_server_layout() {
+    if !herdr_available() {
+        eprintln!("skip: 无 herdr 二进制");
+        return;
+    }
+    let herdr = IsolatedHerdr::start("axis-resize");
+    let (workspace_id, tab_id, first) = herdr.create_workspace("/tmp", "mux-axis-resize");
+    let second = herdr.split_pane(&first, "right");
+    herdr.paint_until_token(&first, "HERDR_RESIZE_SURFACE");
+    herdr.paint_until_token(&second, "HERDR_RESIZE_SURFACE");
+    let session = Arc::new(HerdrSession::new(herdr.name(), herdr.socket_path()));
+    let runtime = HerdrRuntime::new(Arc::clone(&session), &workspace_id);
+    let mut workspace = Workspace::new(
+        WorkspaceId::new("local", None, herdr.name(), "herdr", &workspace_id),
+        "herdr-axis-resize".to_string(),
+        Box::new(runtime),
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .expect("tokio");
+    rt.block_on(workspace.connect())
+        .expect("attach named Herdr");
+    seed_herdr_viewport(&mut workspace, 60, 40).expect("seed viewport");
+
+    let deadline = Instant::now() + HERDR_TIMEOUT;
+    let mut first_pane = None;
+    while Instant::now() < deadline && first_pane.is_none() {
+        workspace.refresh();
+        first_pane = workspace
+            .state()
+            .layout(&workspace.state().tabs()[0].id)
+            .filter(|layout| layout.tree.leaves().len() == 2)
+            .and_then(|layout| layout.tree.leaves().first().copied());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let first_pane = first_pane.expect("two-leaf layout");
+    let split = |session: &HerdrSession| {
+        session
+            .pane_layout(&first)
+            .expect("server pane layout")
+            .splits
+            .first()
+            .cloned()
+            .expect("root split")
+    };
+    let before = split(&session);
+    assert!(
+        (before.ratio - 0.5).abs() < 0.02,
+        "夹具必须从左右各半开始：{}",
+        before.ratio
+    );
+
+    // 首子树 120 格里要 90 格 → 比例约 0.756（Herdr 扣掉 1 格分隔列）。
+    workspace
+        .execute(Task::ResizePaneAxis {
+            target: first_pane,
+            dir: SplitDir::Horizontal,
+            size: 90,
+        })
+        .expect("resize task");
+    let after = split(&session);
+    assert!(
+        (after.ratio - 0.756).abs() < 0.02,
+        "分隔条提交必须写进 Herdr 布局：{}",
+        after.ratio
+    );
+    let _ = tab_id;
+
+    // 切到新 tab 再回来：服务端比例没变，Core 投影也不能回退成 500/500。
+    let active = workspace.state().active_tab().map(|tab| tab.id);
+    workspace
+        .execute(Task::NewTab {
+            name: None,
+            command: None,
+            workdir: None,
+        })
+        .expect("new tab while resized");
+    if let Some(active) = active {
+        workspace
+            .execute(Task::SwitchTab { target: active })
+            .expect("switch back");
+    }
+    let layout = workspace
+        .state()
+        .layout(&workspace.state().tabs()[0].id)
+        .expect("layout after tab round-trip");
+    let LayoutNode::Split { ratio, dir, .. } = layout.tree else {
+        panic!("tab round-trip must keep the split: {:?}", layout.tree);
+    };
+    assert_eq!(dir, SplitDir::Horizontal);
+    assert!(
+        (ratio as i32 - 756).abs() <= 20,
+        "切 tab 回来比例不能回退：{ratio}"
+    );
+}
+
 /// Real named-session regression: a pane zoom task must reach Herdr itself.
 /// A frontend-only layout projection leaves the server split at its old size.
 #[test]

@@ -161,10 +161,18 @@ pub trait RuntimeProvider: Send + Sync {
 | `MultiTab` | `NewTab` / `SwitchTab` 有意义 | 是 | 是 | 是 |
 | `SplitPane` | `SplitPane` 有意义 | 是 | 是 | 是 |
 | `SharedClientResize` | 一条控制通道上的 client 尺寸 | 是 | 否 | 视协议 |
+| `SplitResize` | 后端维护 split 树，分隔条拖动要提交绝对轴向尺寸 | 是 | 否 | 是 |
 | `WorktreeList` | **runtime 原生**列出 checkout | 否 | 否 | 是 |
 | `WorktreeCreate` | **runtime 原生**建 checkout 并打开 | 否 | 否 | 是 |
 | `WorktreeOpen` | **runtime 原生**打开已有 checkout | 否 | 否 | 是 |
 | `WorktreeRemove` | **runtime 原生** `git worktree remove`（不删分支） | 否 | 否 | 是 |
+
+`SplitResize` 是 `Task::ResizePaneAxis { target, dir, size }` 的准入条件：前端拖动时只改本地
+预览（`pane_ratio_overrides`），松手才提交 `size`（首子树的字符格）。后端必须把比例落到自己的
+布局里——Herdr 走 `layout.export` 定位分隔条（方向 + first 边缘叶子）再 `layout.set_split_ratio`，
+tmux 走 `resize-pane`。不写回的话前端预览一丢（切 tab、下一次布局刷新）用户就看到「又变回去」。
+`size → ratio` 的换算在 Core：Herdr 的 ratio 是 `first = round(extent * ratio)`（不额外扣分隔列），
+所以 `extent` 取该节点所有叶子 rect 的包围盒。
 
 `Worktree*` 收窄为「runtime 原生」。tmux / shell 不报这些能力，**不等于**用户没有 worktree：
 Projects service 用 generic 策略（git over TargetConnection）补齐，见 [`WORKSPACE.md`](WORKSPACE.md) §3。

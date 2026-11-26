@@ -1099,6 +1099,15 @@ final class TerminalManager: TerminalInputHandler {
         }
     }
 
+    /// 分隔条拖动要不要提交绝对轴向尺寸。
+    ///
+    /// 后端自己维护 split 树时必须写回（`SplitResize`）：只改前端比例的话，
+    /// 切 tab 回来/下次布局刷新就变回原样。
+    var usesSplitResize: Bool {
+        guard let runtimeID else { return false }
+        return bridge?.runtimeSupports(runtimeID, capability: "SplitResize") ?? false
+    }
+
     var supportsPaneZoom: Bool {
         guard let runtimeID else { return false }
         return bridge?.runtimeSupports(runtimeID, capability: "PaneZoom") ?? false
