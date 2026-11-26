@@ -92,6 +92,21 @@ const HERDR_CAPABILITIES: &[RuntimeCapability] = &[
     RuntimeCapability::WorktreeOpen,
 ];
 
+/// 同时在飞的 stream start 上限。
+///
+/// 串行开流（留 2 个位置给「切 pane 时的快速替换」）让每个 SSH channel
+/// 都能握手成功；不设限时 50 个 pane 一起开流会全部失败。
+const MAX_CONCURRENT_STREAM_STARTS: usize = 2;
+
+/// 连续失败多少个 start 之后整个 workspace 一起退避。
+const STREAM_STORM_THRESHOLD: u32 = 4;
+
+/// 风暴退避：第 n 次连续失败等多少毫秒（最后一档封顶）。
+const STREAM_STORM_BACKOFF_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
+
+/// 单个 start 的兜底上限：worker 既不 Started 也不 Failed 时不能让限流闸门卡死。
+const STREAM_START_WATCHDOG: Duration = Duration::from_secs(20);
+
 /// Herdr headless/background snapshots use zero-sized rects until a client
 /// provides a viewport. Keep that wire sentinel inside this adapter.
 const DEFAULT_HERDR_COLS: u16 = 80;
@@ -164,6 +179,20 @@ pub struct HerdrRuntime {
     /// start worker 完成结果（generation-tagged）。
     start_rx: Option<mpsc::Receiver<StreamStartResult>>,
     start_tx: Option<mpsc::Sender<StreamStartResult>>,
+    /// 正在握手的 stream start 数（跨 pane 全局）。
+    ///
+    /// 一个 workspace 可能有几十个 pane。一次 reconcile 就给每个 pane 开一个
+    /// SSH channel 会打满连接：实测 50 个 pane 在同一毫秒开流，全部在 Welcome
+    /// 阶段失败，然后锁步重试 900 次/2min，整机卡顿。开流必须限流排队。
+    stream_starts_inflight: usize,
+    /// 等空位的 start 请求（同一 pane 只保留最后一次）。
+    stream_start_queue: VecDeque<(PaneId, StreamMode, bool)>,
+    /// 最近一次 start 释放的时刻（worker 卡死的兜底）。
+    stream_start_at: Option<Instant>,
+    /// 连续失败的 start 数；成功一次清零。
+    stream_start_failures: u32,
+    /// 风暴退避到期时间：整个 workspace 在这之前不再开新流。
+    stream_cooldown_until: Option<Instant>,
     event_rx: Option<mpsc::Receiver<EventStreamEvent>>,
     event_tx: Option<mpsc::Sender<EventStreamEvent>>,
     event_stream: Option<EventStream>,
@@ -490,6 +519,11 @@ impl HerdrRuntime {
             stream_tx: None,
             start_rx: None,
             start_tx: None,
+            stream_starts_inflight: 0,
+            stream_start_queue: VecDeque::new(),
+            stream_start_at: None,
+            stream_start_failures: 0,
+            stream_cooldown_until: None,
             event_rx: None,
             event_tx: None,
             event_stream: None,
@@ -1848,6 +1882,24 @@ impl HerdrRuntime {
             slot.desired_mode = mode;
         }
 
+        let now = Instant::now();
+        if let Some(cooldown) = self.stream_cooldown_until.filter(|until| now < *until) {
+            // 传输层正在退避：建完 slot 就停，别把 50 个 pane 一起重新开流。
+            // 但要开流的 pane 记成 `Backoff + retry_at=cooldown`，
+            // `maybe_start_pending_retries` 会在冷却结束后拉起——否则一次
+            // 冷却就把这些 pane 的流意图丢了（事件流也断时永远不恢复）。
+            let panes: Vec<PaneId> = self.panes.iter().map(|pane| pane.id).collect();
+            for pane in panes {
+                if let Some(slot) = self.stream_slots.get_mut(&pane) {
+                    if slot.state == SlotState::Absent {
+                        slot.state = SlotState::Backoff;
+                        slot.retry_at = Some(cooldown);
+                        slot.transitions.push("defer:cooldown-reconcile".into());
+                    }
+                }
+            }
+            return;
+        }
         let transitions: Vec<(PaneId, StreamMode, bool)> = self
             .panes
             .iter()
@@ -1995,6 +2047,22 @@ impl HerdrRuntime {
             }
             return;
         }
+        // 传输层刚刚连续失败：整个 workspace 一起退避，别让每个 pane 各自
+        // 锁步重试（一次 tab 切换就能再触发一轮 50 个 channel）。
+        let now = Instant::now();
+        if self.stream_cooldown_active(now) {
+            if let Some(slot) = self.stream_slots.get_mut(&pane) {
+                slot.state = SlotState::Backoff;
+                slot.retry_at = self.stream_cooldown_until;
+                slot.transitions.push("defer:cooldown".into());
+            }
+            return;
+        }
+        // 开流限流：多出来的请求排队，等前面握手完再起。
+        if self.stream_starts_inflight >= MAX_CONCURRENT_STREAM_STARTS {
+            self.queue_stream_start(pane, mode, takeover);
+            return;
+        }
         let Some(slot) = self.stream_slots.get_mut(&pane) else {
             return;
         };
@@ -2056,6 +2124,109 @@ impl HerdrRuntime {
             event_tx,
             start_tx,
         );
+        self.stream_starts_inflight += 1;
+        self.stream_start_at = Some(now);
+    }
+
+    /// 排队一个 start：同一个 pane 只保留最后一次请求（mode/takeover 取最新）。
+    ///
+    /// Control 是用户正在看的 pane（Control Hello 会写远端 PTY 尺寸），
+    /// 必须插到背景 Observe 前面：几十个 pane 的 workspace 里，可见 pane
+    /// 不能排在 48 个后台流后面等好几秒。
+    fn queue_stream_start(&mut self, pane: PaneId, mode: StreamMode, takeover: bool) {
+        let existing = self
+            .stream_start_queue
+            .iter()
+            .position(|(queued, _, _)| *queued == pane);
+        if let Some(index) = existing {
+            let mut entry = self.stream_start_queue.remove(index).expect("index");
+            entry.1 = mode;
+            entry.2 = takeover;
+            if mode.is_control() {
+                self.stream_start_queue.push_front(entry);
+            } else {
+                self.stream_start_queue
+                    .insert(index.min(self.stream_start_queue.len()), entry);
+            }
+            return;
+        }
+        if mode.is_control() {
+            self.stream_start_queue.push_front((pane, mode, takeover));
+        } else {
+            self.stream_start_queue.push_back((pane, mode, takeover));
+        }
+        if let Some(slot) = self.stream_slots.get_mut(&pane) {
+            slot.transitions.push("queued:start".into());
+        }
+    }
+
+    /// 有空位就起队首；没空位或冷却中就等下一 tick。
+    fn pump_stream_start_queue(&mut self) {
+        while self.stream_starts_inflight < MAX_CONCURRENT_STREAM_STARTS {
+            if self.stream_cooldown_active(Instant::now()) {
+                return;
+            }
+            let Some((pane, mode, takeover)) = self.stream_start_queue.pop_front() else {
+                return;
+            };
+            self.start_stream_replacing(pane, mode, takeover);
+        }
+    }
+
+    /// worker 卡死（既不 Started 也不 Failed）时不能把限流闸门永久堵死。
+    fn pump_stream_start_queue_watchdog(&mut self, now: Instant) {
+        if self.stream_starts_inflight == 0 {
+            self.stream_start_at = None;
+            return;
+        }
+        if self
+            .stream_start_at
+            .is_some_and(|at| now.duration_since(at) < STREAM_START_WATCHDOG)
+        {
+            return;
+        }
+        tracing::warn!(
+            target = "muxterm::herdr",
+            workspace = %self.workspace_id,
+            inflight = self.stream_starts_inflight,
+            "pane stream start 超时未回：重置限流闸门"
+        );
+        self.stream_starts_inflight = 0;
+        self.stream_start_at = Some(now);
+        self.pump_stream_start_queue();
+    }
+
+    /// 释放一个 start 名额（worker 有结果时调用）。
+    fn release_stream_start(&mut self) {
+        self.stream_starts_inflight = self.stream_starts_inflight.saturating_sub(1);
+    }
+
+    fn stream_cooldown_active(&self, now: Instant) -> bool {
+        self.stream_cooldown_until.is_some_and(|until| now < until)
+    }
+
+    /// 连续失败：超过阈值就整块退避，指数增长、封顶。
+    fn note_stream_start_failure(&mut self, now: Instant) {
+        self.stream_start_failures = self.stream_start_failures.saturating_add(1);
+        if self.stream_start_failures < STREAM_STORM_THRESHOLD {
+            return;
+        }
+        let step = (self.stream_start_failures - STREAM_STORM_THRESHOLD) as usize;
+        let delay = STREAM_STORM_BACKOFF_MS[step.min(STREAM_STORM_BACKOFF_MS.len() - 1)];
+        self.stream_cooldown_until = Some(now + Duration::from_millis(delay));
+        tracing::warn!(
+            target = "muxterm::herdr",
+            workspace = %self.workspace_id,
+            failures = self.stream_start_failures,
+            cooldown_ms = delay,
+            "pane stream 连续失败：整个 workspace 一起退避"
+        );
+    }
+
+    /// 一次成功就清掉风暴计数：传输恢复了。
+    fn note_stream_start_success(&mut self) {
+        self.stream_start_failures = 0;
+        self.stream_cooldown_until = None;
     }
 
     /// 把产品焦点切到某 pane（本地 focus edge：新 control intent，可 takeover）。
@@ -2669,6 +2840,7 @@ impl HerdrRuntime {
             return;
         };
         let results: Vec<StreamStartResult> = rx.try_iter().collect();
+        let drained = !results.is_empty();
         for result in results {
             match result {
                 StreamStartResult::Started {
@@ -2676,6 +2848,8 @@ impl HerdrRuntime {
                     generation,
                     stream,
                 } => {
+                    self.release_stream_start();
+                    self.note_stream_start_success();
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
@@ -2746,6 +2920,11 @@ impl HerdrRuntime {
                     generation,
                     message,
                 } => {
+                    self.release_stream_start();
+                    let now = Instant::now();
+                    // 风暴计数先记：连续失败会让整个 workspace 一起退避。
+                    self.note_stream_start_failure(now);
+                    let cooldown = self.stream_cooldown_until;
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
@@ -2761,17 +2940,33 @@ impl HerdrRuntime {
                     );
                     slot.state = SlotState::Backoff;
                     slot.actual_mode = None;
-                    if slot.schedule_retry(Instant::now()).is_none() {
-                        slot.state = SlotState::Degraded;
-                        slot.drop_pending_input("degraded");
+                    match slot.schedule_retry(now) {
+                        Some(at) => {
+                            // 传输层连续失败：per-pane 退避太小，等全局冷却。
+                            if let Some(cooldown) = cooldown {
+                                slot.retry_at = Some(at.max(cooldown));
+                            }
+                        }
+                        None => {
+                            slot.state = SlotState::Degraded;
+                            slot.drop_pending_input("degraded");
+                        }
                     }
                 }
             }
+        }
+        if drained {
+            // 有 worker 回来了：空位/冷却状态可能变了，补上排队的 start。
+            self.pump_stream_start_queue();
         }
     }
 
     /// 每 poll tick：启动到期的自动 retry（含稳定窗口恢复预算）。
     fn maybe_start_pending_retries(&mut self, now: Instant) {
+        // 冷却期由全局闸门统一放行，per-pane 的 retry_at 已经夹到冷却之后。
+        if self.stream_cooldown_active(now) {
+            return;
+        }
         let due: Vec<PaneId> = self
             .stream_slots
             .iter()
@@ -2877,6 +3072,11 @@ impl HerdrRuntime {
                 },
             );
         }
+        self.stream_start_queue.clear();
+        self.stream_starts_inflight = 0;
+        self.stream_start_at = None;
+        self.stream_start_failures = 0;
+        self.stream_cooldown_until = None;
         for slot in self.stream_slots.values_mut() {
             slot.state = SlotState::Stopped;
             slot.stream = None;
@@ -5102,6 +5302,7 @@ impl Runtime for HerdrRuntime {
         self.maybe_probe_pane_pids(Instant::now());
         self.drain_stream();
         self.drain_start_results();
+        self.pump_stream_start_queue_watchdog(Instant::now());
         let now = Instant::now();
         self.degrade_stalled_streams(now);
         self.maybe_start_pending_retries(now);
@@ -6399,6 +6600,238 @@ mod tests {
         assert_eq!(slot.generation, 1, "Observe 必须已经开流");
         // 开流用的 viewport 取窗口 preferred，不是默认 80×24。
         assert_eq!(runtime.hello_client_size(hidden), (178, 50));
+    }
+
+    /// 造一个可以开流的 runtime（socket 不存在 → worker 立刻失败）。
+    fn runtime_with_panes(count: u32) -> HerdrRuntime {
+        let mut runtime = HerdrRuntime::new(
+            Arc::new(HerdrSession::new("test", "/tmp/muxterm-no-socket")),
+            "w1",
+        );
+        runtime.status = BackendStatus::Connected;
+        runtime.preferred_client_size = Some((80, 24));
+        let (event_tx, event_rx) = super::super::observe::channel();
+        let (start_tx, start_rx) = mpsc::channel();
+        runtime.stream_tx = Some(event_tx);
+        runtime.stream_rx = Some(event_rx);
+        runtime.start_tx = Some(start_tx);
+        runtime.start_rx = Some(start_rx);
+        for index in 1..=count {
+            let pane = PaneId(index);
+            runtime.panes.push(PaneInfo {
+                id: pane,
+                tab: TabId(1),
+                active: index == 1,
+                title: format!("pane {index}"),
+                cols: 80,
+                rows: 24,
+            });
+            let herdr = format!("w1:p{index}");
+            runtime.pane_to_herdr_pane.insert(pane, herdr.clone());
+            runtime
+                .stream_slots
+                .insert(pane, PaneStreamSlot::new(pane, herdr, StreamMode::Observe));
+            runtime.pane_client_sizes.insert(pane, (80, 24));
+        }
+        runtime
+    }
+
+    /// 一次 reconcile 不能给几十个 pane 同时开 SSH channel。
+    ///
+    /// 真实日志：50 个 pane 在同一毫秒开流，全部在 Welcome 阶段失败，然后
+    /// 锁步重试 900 次/2min —— 用户看到的就是整机卡顿。开流必须限流排队。
+    #[test]
+    fn stream_starts_are_capped_and_queued() {
+        let mut runtime = runtime_with_panes(6);
+        for index in 1..=6 {
+            runtime.start_stream_replacing(PaneId(index), StreamMode::Observe, false);
+        }
+        assert_eq!(
+            runtime.stream_starts_inflight, MAX_CONCURRENT_STREAM_STARTS,
+            "同时在飞的 start 必须被限流"
+        );
+        assert_eq!(
+            runtime.stream_start_queue.len(),
+            6 - MAX_CONCURRENT_STREAM_STARTS,
+            "多出来的 pane 要排队：{:?}",
+            runtime.stream_start_queue
+        );
+        // 同一个 pane 重复请求只保留一次（最后一次的 mode 生效）。
+        runtime.start_stream_replacing(PaneId(6), StreamMode::Control, false);
+        assert_eq!(
+            runtime.stream_start_queue.len(),
+            6 - MAX_CONCURRENT_STREAM_STARTS,
+            "队列必须按 pane 去重"
+        );
+        assert!(runtime
+            .stream_start_queue
+            .iter()
+            .any(|(pane, mode, _)| *pane == PaneId(6) && *mode == StreamMode::Control));
+    }
+
+    /// 用户正在看的 Control 流不能排在几十个后台 Observe 后面。
+    #[test]
+    fn control_streams_jump_the_start_queue() {
+        let mut runtime = runtime_with_panes(4);
+        // 先把闸门占满。
+        for index in 1..=MAX_CONCURRENT_STREAM_STARTS as u32 {
+            runtime.start_stream_replacing(PaneId(index), StreamMode::Observe, false);
+        }
+        runtime.start_stream_replacing(PaneId(3), StreamMode::Observe, false);
+        runtime.start_stream_replacing(PaneId(4), StreamMode::Observe, false);
+        assert_eq!(runtime.stream_start_queue.len(), 2);
+        // 可见 pane 的 Control 请求插队。
+        runtime.start_stream_replacing(PaneId(4), StreamMode::Control, true);
+        assert_eq!(
+            runtime
+                .stream_start_queue
+                .front()
+                .map(|(pane, mode, _)| (*pane, *mode)),
+            Some((PaneId(4), StreamMode::Control)),
+            "Control 必须在队首：{:?}",
+            runtime.stream_start_queue
+        );
+        assert_eq!(runtime.stream_start_queue.len(), 2, "去重后仍然只有 2 条");
+    }
+
+    /// 一个 start 回来就补位：限流不能把队列永久堵住。
+    #[test]
+    fn completing_a_start_pumps_the_next_queued_pane() {
+        let mut runtime = runtime_with_panes(4);
+        for index in 1..=4 {
+            runtime.start_stream_replacing(PaneId(index), StreamMode::Observe, false);
+        }
+        assert_eq!(runtime.stream_starts_inflight, MAX_CONCURRENT_STREAM_STARTS);
+        assert_eq!(runtime.stream_start_queue.len(), 2);
+        let generation = runtime.stream_slots[&PaneId(1)].generation;
+        let (start_tx, start_rx) = mpsc::channel();
+        runtime.start_tx = Some(start_tx.clone());
+        runtime.start_rx = Some(start_rx);
+        start_tx
+            .send(super::super::observe::StreamStartResult::Failed {
+                pane: PaneId(1),
+                generation,
+                message: "read Welcome".into(),
+            })
+            .unwrap();
+        let mut out = RuntimeBatch::default();
+        runtime.drain_events(&mut out);
+        assert_eq!(
+            runtime.stream_starts_inflight, MAX_CONCURRENT_STREAM_STARTS,
+            "释放一个名额后必须马上补位"
+        );
+        assert_eq!(
+            runtime.stream_start_queue.len(),
+            1,
+            "队列要往前走：{:?}",
+            runtime.stream_start_queue
+        );
+    }
+
+    /// 连续失败要给整个 workspace 一个共同的冷却期，而不是每个 pane 各自
+    /// 100/200/400ms 锁步重试。
+    #[test]
+    fn repeated_start_failures_open_a_workspace_cooldown() {
+        let mut runtime = runtime_with_panes(1);
+        let now = Instant::now();
+        assert!(!runtime.stream_cooldown_active(now), "没失败过不该退避");
+        for _ in 0..STREAM_STORM_THRESHOLD {
+            runtime.note_stream_start_failure(now);
+        }
+        assert!(
+            runtime.stream_cooldown_active(now),
+            "连续失败后必须立刻退避"
+        );
+        assert!(
+            !runtime.stream_cooldown_active(now + Duration::from_secs(9)),
+            "冷却期必须有上限：{:?}",
+            runtime.stream_cooldown_until
+        );
+        // 成功一次就把风暴计数清零。
+        runtime.note_stream_start_success();
+        assert!(!runtime.stream_cooldown_active(now));
+        assert_eq!(runtime.stream_start_failures, 0);
+    }
+
+    /// 冷却期里被压下的 reconcile 意图不能丢：记成 Backoff，冷却结束后拉起。
+    #[test]
+    fn cooldown_defers_reconcile_intents_into_backoff() {
+        let mut runtime = runtime_with_panes(2);
+        let now = Instant::now();
+        for _ in 0..STREAM_STORM_THRESHOLD {
+            runtime.note_stream_start_failure(now);
+        }
+        runtime.reconcile_stream_modes();
+        let cooldown = runtime.stream_cooldown_until.expect("cooldown");
+        for index in 1..=2 {
+            let slot = &runtime.stream_slots[&PaneId(index)];
+            assert_eq!(slot.state, SlotState::Backoff);
+            assert_eq!(slot.retry_at, Some(cooldown));
+        }
+        // 冷却到期（retry_at 已过）：重试闸门必须把它们拉起来。
+        let expired = Instant::now() - Duration::from_millis(1);
+        runtime.stream_cooldown_until = Some(expired);
+        for index in 1..=2 {
+            runtime
+                .stream_slots
+                .get_mut(&PaneId(index))
+                .unwrap()
+                .retry_at = Some(expired);
+        }
+        runtime.maybe_start_pending_retries(Instant::now());
+        assert_eq!(
+            runtime.stream_starts_inflight, 2,
+            "冷却结束后必须补上被压下的流"
+        );
+    }
+
+    /// 冷却期内 reconcile 不能再开流（切 tab / 焦点变化都会调它）。
+    #[test]
+    fn cooldown_suppresses_reconcile_restarts() {
+        let mut runtime = runtime_with_panes(3);
+        let now = Instant::now();
+        for _ in 0..STREAM_STORM_THRESHOLD {
+            runtime.note_stream_start_failure(now);
+        }
+        runtime.reconcile_stream_modes();
+        assert_eq!(
+            runtime.stream_starts_inflight, 0,
+            "冷却期里 reconcile 不能开流"
+        );
+        assert!(runtime.stream_start_queue.is_empty());
+    }
+
+    /// 失败结果回来时，重试时间要推到全局冷却之后。
+    #[test]
+    fn failure_retry_waits_for_the_cooldown() {
+        let mut runtime = runtime_with_panes(1);
+        let pane = PaneId(1);
+        let now = Instant::now();
+        for _ in 0..STREAM_STORM_THRESHOLD {
+            runtime.note_stream_start_failure(now);
+        }
+        let cooldown = runtime.stream_cooldown_until.expect("cooldown");
+        let (start_tx, start_rx) = mpsc::channel();
+        runtime.start_tx = Some(start_tx.clone());
+        runtime.start_rx = Some(start_rx);
+        runtime.stream_slots.get_mut(&pane).unwrap().state = SlotState::Starting;
+        start_tx
+            .send(super::super::observe::StreamStartResult::Failed {
+                pane,
+                generation: 0,
+                message: "读 Herdr Welcome 失败".into(),
+            })
+            .unwrap();
+        let mut out = RuntimeBatch::default();
+        runtime.drain_events(&mut out);
+        let slot = runtime.stream_slots.get(&pane).unwrap();
+        assert_eq!(slot.state, SlotState::Backoff);
+        assert!(
+            slot.retry_at.is_some_and(|at| at >= cooldown),
+            "重试必须等冷却结束：{:?} vs {:?}",
+            slot.retry_at,
+            Some(cooldown)
+        );
     }
 
     #[test]

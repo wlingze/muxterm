@@ -251,6 +251,27 @@ suppression、intent 被替换或 stale completion 都必须以明确 input-not-
 100ms -> 200ms -> 400ms -> 800ms -> 1600ms
 ```
 
+### 4.4.1 开流限流与风暴退避（2026-11-26）
+
+per-pane 退避还不够：一个 workspace 可能有几十个 pane，一次 reconcile 就会给每个
+pane 各开一条 SSH channel。真实日志（2026-11-26 09:51–09:52，transport=ssh 的
+`ryzen` 断开）：50 个 pane 在同一毫秒 `start pane stream`，全部在 `读 Herdr Welcome`
+阶段失败，然后锁步重试 **900 次 / 2min**，每个都是一次 channel open + 一个线程，
+用户看到的就是整机卡顿。
+
+两条硬限制：
+
+- **限流**：同一时刻最多 `MAX_CONCURRENT_STREAM_STARTS = 2` 个 in-flight start；
+  多出来的请求按 pane 去重排队（同一 pane 只保留最后一次 mode/takeover），
+  worker 一回来就补位。Control 请求（用户正在看的 pane）插到队首：
+  几十个 pane 的 workspace 里可见 pane 不能排在 48 个后台 Observe 后面。worker 既不 Started 也不 Failed 时由
+  `STREAM_START_WATCHDOG`（20s）兜底重置闸门，不能把队列永久堵死。
+- **风暴退避**：连续失败 `STREAM_STORM_THRESHOLD = 4` 次后整个 workspace 一起退避
+  （`1s -> 2s -> 4s -> 8s` 封顶，成功一次清零）。冷却期内 `reconcile_stream_modes`
+  不重新开流，只把要开流的 pane 记成 `Backoff + retry_at = 冷却结束`，
+  冷却结束后由 `maybe_start_pending_retries` 拉起——不能因为一次冷却把流意图丢了。
+  单个 pane 的 retry_at 也会夹到全局冷却之后。
+
 初始 start/用户显式 promote 不计 retry。普通故障后最多自动 retry 五次，分别在
 `100/200/400/800/1600ms` 到期时启动；第五个 retry 再失败后进入 `Degraded`，且同一时刻
 只有一个 in-flight start。只在新的 focus、input，或确实改变 pane terminal
