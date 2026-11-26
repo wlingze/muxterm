@@ -164,6 +164,13 @@ pub struct HerdrRuntime {
     event_start: Option<(u64, mpsc::Receiver<Result<EventStream>>)>,
     event_restart_pending: bool,
     pending_index_seeds: HashMap<PaneId, mpsc::Receiver<Result<Vec<u8>>>>,
+    /// pane 根进程 pid（`pane.process_info` 的 shell_pid），端口归属用。
+    ///
+    /// 只在 local transport 上有意义：SSH 的 pid 是远端进程，本机 lsof
+    /// 看不到。后台线程按 5s 节流刷新，`pane_process_roots()` 只读缓存。
+    pane_pids: HashMap<PaneId, u32>,
+    pane_pid_probe: Option<mpsc::Receiver<Vec<(PaneId, u32)>>>,
+    pane_pid_probe_at: Option<Instant>,
     /// 异步 tab/pane mutation 队列（W5：同时至多一个 in-flight）。
     mutation_queue: MutationQueue,
     /// 网络请求在 worker 执行；每个 Runtime 至多一个 mutation/probe 请求。
@@ -482,6 +489,9 @@ impl HerdrRuntime {
             event_start: None,
             event_restart_pending: false,
             pending_index_seeds: HashMap::new(),
+            pane_pids: HashMap::new(),
+            pane_pid_probe: None,
+            pane_pid_probe_at: None,
             mutation_queue: MutationQueue::new(),
             mutation_io: None,
             pending_closes: HashMap::new(),
@@ -1423,6 +1433,84 @@ impl HerdrRuntime {
         std::thread::spawn(move || {
             let _ = tx.send(session.pane_read_ansi(&target));
         });
+    }
+
+    /// 刷新 pane 根进程 pid（端口归属）。只在 local transport 上探测。
+    fn maybe_probe_pane_pids(&mut self, now: Instant) {
+        // 后台 workspace 不必刷新：切到前台后下一轮 drain 会补上。
+        if !self.foreground || self.session.is_ssh() || self.panes.is_empty() {
+            return;
+        }
+        if self.pane_pid_probe.is_some() {
+            return;
+        }
+        // 大多数时候 shell pid 不变；5s 一次足够了，且不在 UI 线程上跑 IPC。
+        if self
+            .pane_pid_probe_at
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(5))
+        {
+            return;
+        }
+        let targets: Vec<(PaneId, String)> = self
+            .panes
+            .iter()
+            .filter_map(|pane| {
+                self.pane_to_herdr_pane
+                    .get(&pane.id)
+                    .map(|name| (pane.id, name.clone()))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let session = Arc::clone(&self.session);
+        let (tx, rx) = mpsc::channel();
+        self.pane_pid_probe = Some(rx);
+        self.pane_pid_probe_at = Some(now);
+        std::thread::spawn(move || {
+            let mut pids = Vec::new();
+            for (pane, target) in targets {
+                let result = session.call(
+                    "pane.process_info",
+                    serde_json::json!({ "pane_id": target }),
+                );
+                let Ok(result) = result else { continue };
+                let Some(pid) = result
+                    .get("process_info")
+                    .and_then(|info| info.get("shell_pid"))
+                    .and_then(serde_json::Value::as_u64)
+                else {
+                    continue;
+                };
+                if let Ok(pid) = u32::try_from(pid) {
+                    pids.push((pane, pid));
+                }
+            }
+            let _ = tx.send(pids);
+        });
+    }
+
+    fn drain_pane_pid_probe(&mut self) {
+        let Some(rx) = self.pane_pid_probe.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(pids) => {
+                self.pane_pid_probe = None;
+                for (pane, pid) in pids {
+                    if self.panes.iter().any(|known| known.id == pane) && pid != 0 {
+                        self.pane_pids.insert(pane, pid);
+                    }
+                }
+                // pane 关掉后清掉缓存。
+                let alive: HashSet<PaneId> = self.panes.iter().map(|pane| pane.id).collect();
+                self.pane_pids.retain(|pane, _| alive.contains(pane));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.pane_pid_probe = None;
+            }
+        }
     }
 
     fn drain_index_seeds(&mut self) {
@@ -2789,6 +2877,7 @@ impl HerdrRuntime {
             self.agents.clear();
             self.agent_versions.clear();
             self.outputs.clear();
+            self.pane_pids.clear();
             self.herdr_tab_to_tab.clear();
             self.herdr_pane_to_pane.clear();
             self.tab_to_herdr_tab.clear();
@@ -4712,12 +4801,28 @@ impl Runtime for HerdrRuntime {
         }
     }
 
+    fn pane_process_roots(&self) -> Vec<(crate::protocol::PaneId, crate::protocol::TabId, u32)> {
+        if self.session.is_ssh() {
+            return Vec::new();
+        }
+        self.panes
+            .iter()
+            .filter_map(|pane| {
+                self.pane_pids
+                    .get(&pane.id)
+                    .map(|pid| (pane.id, pane.tab, *pid))
+            })
+            .collect()
+    }
+
     fn drain_events(&mut self, out: &mut RuntimeBatch) {
         self.poll_runtime_update();
         self.drain_close_results();
         self.drain_event_start();
         self.drain_event_stream();
         self.drain_index_seeds();
+        self.drain_pane_pid_probe();
+        self.maybe_probe_pane_pids(Instant::now());
         self.drain_stream();
         self.drain_start_results();
         let now = Instant::now();

@@ -176,6 +176,29 @@ Projects service 用 generic 策略（git over TargetConnection）补齐，见 [
 if spec.runtime == "herdr" { show_worktree_ui() }
 ```
 
+### 3.2.1 pane 进程根（端口归属用）
+
+```rust
+fn pane_process_roots(&self) -> Vec<(PaneId, TabId, u32)>;
+```
+
+默认空实现。Runtime 回答「这个 pane 里跑的东西，进程号从哪开始」：
+
+| Runtime | 来源 | 说明 |
+|---|---|---|
+| `Shell` | `LocalPane.pid` | SSH 工作区返回空：远端 pid 在本机没有意义 |
+| `Tmux` | `#{pane_pid}` 订阅值 | 只存本机 pid |
+| `Herdr` | `pane.process_info` → `shell_pid` | 后台线程 5s 节流，前台 workspace 才探 |
+
+它只用于**归属**：`core::ports` 把监听端口的 pid 沿 ppid 链往上走（最多 64 层），
+撞到哪个 pane 根就归给哪个 pane。这样不解析 pane 输出、不猜 cwd，服务不打印 URL
+也能定位。Runtime 仍然不暴露 concrete type；`(pane, tab, pid)` 是产品层的三元组。
+
+`core::os::local_port_snapshot()` 采集本机事实（unix：`lsof -nP -iTCP -sTCP:LISTEN`，
+缺 `lsof` 时退 `ss -ltnpH` + `ps -eo pid=,ppid=`；Windows：`netstat -ano` + `tasklist`
++ `Win32_Process`）。`Muxterm::refresh_workspace_ports()` 2s 节流、后台线程扫描，
+SSH 工作区跳过（远端端口走已有的 `ssh_ports` 转发通道）。
+
 ### 3.3 Runtime 权威 agent 状态
 
 Agent lifecycle 不是 Herdr 专属产品类型，也不新增 `RuntimeCapability`。能提供结构化状态的

@@ -34,6 +34,8 @@ pub struct MockRuntime {
     pub foreground_calls: Vec<bool>,
     /// 可选共享 foreground 日志：池淘汰/关闭测试在 Workspace 被移出后仍能检查。
     pub foreground_log: Option<Arc<Mutex<Vec<bool>>>>,
+    /// 测试注入的 pane 根进程（端口归属用）。
+    pub pane_process_roots: Vec<(PaneId, TabId, u32)>,
 }
 
 impl Default for MockRuntime {
@@ -58,6 +60,7 @@ impl MockRuntime {
             capabilities: &[],
             foreground_calls: vec![],
             foreground_log: None,
+            pane_process_roots: Vec::new(),
         }
     }
 
@@ -146,6 +149,10 @@ impl Runtime for MockRuntime {
 
     fn support(&self) -> &'static [RuntimeCapability] {
         self.capabilities
+    }
+
+    fn pane_process_roots(&self) -> Vec<(PaneId, TabId, u32)> {
+        self.pane_process_roots.clone()
     }
 
     fn set_foreground(&mut self, foreground: bool) {

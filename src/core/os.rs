@@ -214,6 +214,107 @@ pub fn unix_socket_unsupported(what: &str) -> anyhow::Error {
     )
 }
 
+/// 本机监听端口快照：listener 列表 + 进程父链。
+///
+/// 端口到 pane 的归属由 `crate::ports` 的纯函数完成；这里只负责按平台
+/// 选命令、跑命令、把输出交给解析函数。
+pub struct LocalPortSnapshot {
+    pub listeners: Vec<crate::ports::ListenerSocket>,
+    pub parents: std::collections::HashMap<u32, u32>,
+}
+
+/// 采集本机 TCP 监听端口与进程父链。
+///
+/// 失败不是致命错误：调用方把错误展示成「端口扫描不可用」，pane 照常工作。
+/// 扫描本身可能耗时几十毫秒，**只能在后台线程调用**。
+pub fn local_port_snapshot() -> std::io::Result<LocalPortSnapshot> {
+    #[cfg(unix)]
+    {
+        let listeners = unix_listeners()?;
+        let parents = parse_ps_tree(&run_quiet("ps", &["-eo", "pid=,ppid="])?);
+        Ok(LocalPortSnapshot { listeners, parents })
+    }
+    #[cfg(windows)]
+    {
+        windows_port_snapshot()
+    }
+}
+
+/// 跑一个只读命令，返回 stdout。命令不存在或非零退出都算错误。
+#[cfg(unix)]
+fn run_quiet(program: &str, args: &[&str]) -> std::io::Result<String> {
+    let output = std::process::Command::new(program).args(args).output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{program} exited with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Unix：优先 `lsof`（macOS 自带），Linux 上没有 lsof 时退回 iproute2 的 `ss`。
+#[cfg(unix)]
+fn unix_listeners() -> std::io::Result<Vec<crate::ports::ListenerSocket>> {
+    if let Ok(output) = run_quiet("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpcn"]) {
+        let listeners = crate::ports::parse_lsof_listeners(&output);
+        // 空结果也可能真的没有监听端口；但一条 p 记录都没有说明 lsof
+        // 在这个内核上不可用（容器里常见），退回 ss。
+        if !listeners.is_empty() || output.contains("\np") {
+            return Ok(listeners);
+        }
+    }
+    let output = run_quiet("ss", &["-ltnpH"])?;
+    Ok(crate::ports::parse_ss_listeners(&output))
+}
+
+/// `ps -eo pid=,ppid=` → 父链。
+#[cfg(unix)]
+fn parse_ps_tree(output: &str) -> std::collections::HashMap<u32, u32> {
+    crate::ports::parse_ps_parents(output)
+}
+
+/// Windows：`netstat -ano` 给 pid + 端口，`tasklist` 给进程名，
+/// PowerShell 给父链（`Get-CimInstance`；wmic 在新系统上已被移除）。
+#[cfg(windows)]
+fn windows_port_snapshot() -> std::io::Result<LocalPortSnapshot> {
+    let netstat = run_quiet_windows("netstat", &["-ano"])?;
+    let tasklist = run_quiet_windows("tasklist", &["/FO", "CSV", "/NH"]).unwrap_or_default();
+    let names = crate::ports::parse_tasklist_names(&tasklist);
+    let listeners = crate::ports::parse_netstat_listeners(&netstat, &names);
+    let parents = run_quiet_windows(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+        ],
+    )
+    .map(|output| crate::ports::parse_ps_parents(&output))
+    .unwrap_or_default();
+    Ok(LocalPortSnapshot { listeners, parents })
+}
+
+#[cfg(windows)]
+fn run_quiet_windows(program: &str, args: &[&str]) -> std::io::Result<String> {
+    use std::os::windows::process::CommandExt;
+    /// `CREATE_NO_WINDOW`：不要在用户屏幕上闪控制台窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "{program} exited with {}",
+            output.status
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

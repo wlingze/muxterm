@@ -48,7 +48,9 @@ impl std::fmt::Display for PaneId {
 }
 
 /// Product-level tab identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct TabId(pub u32);
 
 impl TabId {

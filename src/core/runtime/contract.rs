@@ -130,6 +130,14 @@ pub trait Runtime: State + Send {
 
     /// Shut down the Runtime and release its resources.
     async fn shutdown(&mut self) -> RuntimeResult<()>;
+
+    /// Pane 根进程（shell）pid，用于把本机监听端口归属到 pane。
+    ///
+    /// 只对跑在本机的 Runtime 有意义：远端 transport 的 pid 是远端进程，
+    /// 本机 `lsof` 看不到，默认返回空。返回值必须廉价（读缓存，不做网络请求）。
+    fn pane_process_roots(&self) -> Vec<(PaneId, crate::protocol::TabId, u32)> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
