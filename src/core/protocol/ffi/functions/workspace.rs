@@ -235,7 +235,13 @@ pub unsafe extern "C" fn muxterm_workspace_usage_json(h: *mut MuxtermHandle) -> 
             return json_error("handle is null");
         }
         let handle = &*h;
-        json_string(handle.workspace_usage_json())
+        // 前端统一走 `discovery_json` 的成功信封（`ok: true` + 数据字段）。
+        // 少了 ok 会被当成失败，面板的 attach 频率排序永远是空的。
+        let mut value = handle.workspace_usage_json();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("ok".into(), serde_json::Value::Bool(true));
+        }
+        json_string(value)
     }))
     .unwrap_or_else(|_| json_error("workspace_usage_json panic"))
 }

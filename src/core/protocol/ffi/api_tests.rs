@@ -1092,6 +1092,10 @@ fn ffi_workspace_usage_json_snapshot() {
             value["entries"].is_array(),
             "面板排序要拿到 entries 数组: {text}"
         );
+        // 前端统一走 `discovery_json` 的成功信封：少了 ok=true 会被当成
+        // 失败（gpui 日志里就是「读 attach 频率失败: unknown Core discovery
+        // error」，面板排序永远空）。
+        assert_eq!(value["ok"], true, "usage 快照必须带成功信封: {text}");
         muxterm_free(h);
     }
 }
