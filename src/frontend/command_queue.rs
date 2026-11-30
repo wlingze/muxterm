@@ -94,6 +94,11 @@ pub enum ClientCommand {
 #[derive(Debug, Default)]
 pub struct CommandQueue {
     pending: VecDeque<ClientCommand>,
+    /// 最近一次命令失败的原因（面板显示用，`take_error` 取走即清）。
+    ///
+    /// 退出码只有一个 int，用户看到的红字必须说清是哪一步失败
+    ///（「Core rejected the operation」这种话没法排查）。
+    last_error: Option<String>,
 }
 
 impl CommandQueue {
@@ -119,13 +124,30 @@ impl CommandQueue {
         self.pending.drain(..).collect()
     }
 
+    /// 取走最近一次失败原因（没有失败返回 `None`）。
+    pub fn take_error(&mut self) -> Option<String> {
+        self.last_error.take()
+    }
+
     /// Submit the current batch without making UI callers wait for a result.
     /// Return codes are retained for diagnostics, not used as synchronous UI
     /// state; Core events remain the source of truth for completion.
     pub fn flush(&mut self, client: &FfiClient) -> Vec<i32> {
         self.drain()
             .into_iter()
-            .map(|command| dispatch(client, command))
+            .map(|command| {
+                // 打开类命令的失败原因要能显示出来：`dispatch` 只回 int。
+                if let ClientCommand::OpenCandidate { request } = &command {
+                    return match client.start_open(request) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            self.last_error = Some(format!("{error:#}"));
+                            -1
+                        }
+                    };
+                }
+                dispatch(client, command)
+            })
             .collect()
     }
 }
@@ -378,6 +400,35 @@ mod tests {
     }
 
     #[test]
+    /// 打开失败要把 Core 的原因留下来：面板只显示「Core rejected the
+    /// operation」的话，用户和 agent 都没法判断是哪个 target 出了问题。
+    #[test]
+    fn open_failure_keeps_the_core_reason() {
+        let client = FfiClient::new_catalog().expect("catalog handle");
+        let request: crate::frontend::utils::corebridge::ClientOpenRequest =
+            serde_json::from_value(serde_json::json!({
+                "candidate": {"kind": "project", "value": {"project_id": "missing-project"}},
+                "intent": "attach_only",
+            }))
+            .expect("open request");
+        let mut first = CommandQueue::default();
+        first.push(ClientCommand::OpenCandidate {
+            request: request.clone(),
+        });
+        assert_eq!(first.flush(&client), vec![0], "第一次打开要被接受");
+
+        // 同一次打开还没落地：第二次必须被拒，而且原因要能显示出来。
+        let mut second = CommandQueue::default();
+        second.push(ClientCommand::OpenCandidate { request });
+        assert_eq!(second.flush(&client), vec![-1], "重复打开要被拒绝");
+        let reason = second.take_error().expect("失败原因");
+        assert!(
+            reason.contains("already pending"),
+            "原因要具体到「上一个打开还没完成」：{reason}"
+        );
+        assert_eq!(second.take_error(), None, "取走即清");
+    }
+
     fn flush_dispatches_owned_workspace_batch_and_consumes_it() {
         let client = FfiClient::new_catalog().expect("catalog handle");
         let mut queue = CommandQueue::default();

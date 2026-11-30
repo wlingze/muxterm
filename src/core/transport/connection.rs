@@ -351,23 +351,46 @@ impl Drop for SshTcpPortForward {
     }
 }
 
+/// 取（或启动）某个远端路径的 SSH UnixSocket forward。
+///
+/// 启动 forward 可能要等满 5s（ssh 要先把本地 socket 建出来）。**不能**拿着
+/// 注册表锁等：同一个连接上几十个 pane 同时在开流时，一个慢 forward 会把
+/// 所有 channel open（包括打开 workspace 的 `session.snapshot`）串行堵住，
+/// 用户看到的就是「打开一直转圈，30s 后报 Core rejected」。
+fn forward_for_path(
+    forwards: &std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<SshUnixSocketForward>>>,
+    remote_path: &Path,
+    start: impl FnOnce() -> anyhow::Result<SshUnixSocketForward>,
+) -> anyhow::Result<Arc<SshUnixSocketForward>> {
+    {
+        let guard = forwards
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
+        if let Some(forward) = guard.get(remote_path) {
+            return Ok(Arc::clone(forward));
+        }
+        // 交还锁再启动：并发请求各自启动，输的那份 Drop 时杀掉自己的 ssh。
+    }
+    let forward = Arc::new(start()?);
+    let mut guard = forwards
+        .lock()
+        .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
+    if let Some(existing) = guard.get(remote_path) {
+        return Ok(Arc::clone(existing));
+    }
+    guard.insert(remote_path.to_path_buf(), Arc::clone(&forward));
+    Ok(forward)
+}
+
 impl Connect {
     #[cfg(unix)]
     fn ssh_unix_socket_forward(
         &self,
         remote_path: &Path,
     ) -> anyhow::Result<Arc<SshUnixSocketForward>> {
-        let mut forwards = self
-            .unix_forwards
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
-        if let Some(forward) = forwards.get(remote_path) {
-            return Ok(Arc::clone(forward));
-        }
-
-        let forward = Arc::new(SshUnixSocketForward::start(&self.target, remote_path)?);
-        forwards.insert(remote_path.to_path_buf(), Arc::clone(&forward));
-        Ok(forward)
+        forward_for_path(&self.unix_forwards, remote_path, || {
+            SshUnixSocketForward::start(&self.target, remote_path)
+        })
     }
 
     #[cfg(unix)]
@@ -957,6 +980,61 @@ mod tests {
         assert!(error.contains("forward bind failed"), "{error}");
         assert!(error.contains("42"), "{error}");
         assert!(error.contains("test-alias"), "{error}");
+    }
+
+    /// 启动 forward 时不能拿着注册表锁：慢 forward 会把同一连接上所有
+    /// channel open（包括打开 workspace 的 snapshot）串行堵死。
+    ///
+    /// 用「启动闭包先发信号再睡」把并发暴露出来：持锁实现里第二个线程
+    /// 根本进不了闭包，`recv_timeout` 直接超时。
+    #[cfg(unix)]
+    #[test]
+    fn forward_start_does_not_hold_the_registry_lock() {
+        use std::sync::{mpsc, Arc, Mutex};
+
+        let forwards: Arc<Mutex<std::collections::HashMap<PathBuf, Arc<SshUnixSocketForward>>>> =
+            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        let path = PathBuf::from("/remote/herdr.sock");
+
+        let first = {
+            let forwards = Arc::clone(&forwards);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                forward_for_path(&forwards, &path, || {
+                    let _ = first_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    Err(anyhow::anyhow!("slow forward"))
+                })
+            })
+        };
+        first_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .expect("第一个 forward 必须真的开始启动");
+
+        // 第二个请求必须能并发进入自己的启动闭包，而不是排在锁后面。
+        let second = {
+            let forwards = Arc::clone(&forwards);
+            let path = path.clone();
+            std::thread::spawn(move || {
+                forward_for_path(&forwards, &path, || {
+                    let _ = second_tx.send(());
+                    Err(anyhow::anyhow!("second forward"))
+                })
+            })
+        };
+        second_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .expect("第二个 forward 必须能并发启动，不能排在上一个的锁后面");
+        assert!(
+            second.join().expect("second thread").is_err(),
+            "启动失败要如实返回错误"
+        );
+        assert!(
+            first.join().expect("first thread").is_err(),
+            "启动失败要如实返回错误"
+        );
     }
 
     #[test]
