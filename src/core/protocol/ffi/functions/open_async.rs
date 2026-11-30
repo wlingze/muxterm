@@ -2,6 +2,7 @@
 use std::ffi::{c_char, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use crate::catalog::ResolvedTarget;
 use crate::muxterm::Muxterm;
@@ -16,9 +17,24 @@ enum Opened {
     New(Box<Workspace>),
 }
 
+/// 一次打开请求最多占住 `pending_open` 多久。
+///
+/// 前端 30s 就放弃（`OPEN_TIMEOUT`），Core 不能永远留着它：一次挂住的
+/// SSH channel open 会让之后**所有**打开都返回「already pending」，
+/// 用户只能重启应用（2026-11-30 真机就是这样）。
+const OPEN_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) struct PendingOpen {
     receiver: Receiver<(ConnectionRegistry, anyhow::Result<Opened>)>,
     request: Option<OpenRequest>,
+    started_at: Instant,
+}
+
+impl PendingOpen {
+    /// worker 超过 `OPEN_PENDING_TIMEOUT` 没回结果：这次打开已经死了。
+    fn expired(&self, now: Instant) -> bool {
+        now.duration_since(self.started_at) >= OPEN_PENDING_TIMEOUT
+    }
 }
 
 /// Start one asynchronous open without moving or borrowing the live pool.
@@ -34,8 +50,16 @@ pub unsafe extern "C" fn muxterm_open_start_json(
             return json_error("handle or request is null");
         }
         let handle = &mut *h;
-        if handle.pending_open.is_some() {
-            return json_error("a workspace open is already pending");
+        if let Some(pending) = handle.pending_open.as_ref() {
+            if !pending.expired(Instant::now()) {
+                return json_error("a workspace open is already pending");
+            }
+            // 挂住的旧打开已经不可能再被采纳：丢点它，让新请求继续。
+            tracing::warn!(
+                target = "muxterm::open",
+                "上一个打开请求超时未完成，丢弃后重试"
+            );
+            handle.pending_open = None;
         }
         let value: serde_json::Value = match CStr::from_ptr(request)
             .to_str()
@@ -126,7 +150,11 @@ pub unsafe extern "C" fn muxterm_open_start_json(
         if let Err(error) = spawned {
             return json_error(error);
         }
-        handle.pending_open = Some(PendingOpen { receiver, request });
+        handle.pending_open = Some(PendingOpen {
+            receiver,
+            request,
+            started_at: Instant::now(),
+        });
         json_string(serde_json::json!({"ok": true}))
     }))
     .unwrap_or_else(|_| json_error("open start panic"))
@@ -147,9 +175,19 @@ pub unsafe extern "C" fn muxterm_open_poll_json(
         let Some(pending) = handle.pending_open.as_ref() else {
             return json_error("no workspace open pending");
         };
+        let expired = pending.expired(Instant::now());
         let received = match pending.receiver.try_recv() {
             Ok(received) => received,
-            Err(TryRecvError::Empty) => return json_string(serde_json::json!({"ok": true, "pending": true})),
+            Err(TryRecvError::Empty) if expired => {
+                // 先把 pending 清掉再报错：否则前端重试还是被拒。
+                handle.pending_open = None;
+                return json_error(
+                    "workspace open timed out after 30s (the remote channel never answered)",
+                );
+            }
+            Err(TryRecvError::Empty) => {
+                return json_string(serde_json::json!({"ok": true, "pending": true}))
+            }
             Err(TryRecvError::Disconnected) => {
                 handle.pending_open = None;
                 return json_error("workspace open worker disconnected");
@@ -197,4 +235,75 @@ pub unsafe extern "C" fn muxterm_open_poll_json(
             "resolved_target": workspace.resolved_target().map(super::catalog::resolved_target_json),
         }))
     })).unwrap_or_else(|_| json_error("open completion panic"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ffi::{muxterm_catalog_new, muxterm_free, muxterm_free_string};
+    use std::ffi::CString;
+    use std::time::{Duration, Instant};
+
+    fn value(ptr: *mut c_char) -> serde_json::Value {
+        assert!(!ptr.is_null());
+        let text = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe { muxterm_free_string(ptr) };
+        serde_json::from_str(&text).expect("open json")
+    }
+
+    /// 一个永远不回结果的 pending open，开始时间拨到超时之前。
+    fn stalled_pending(h: *mut MuxtermHandle) {
+        let (sender, receiver) = mpsc::channel();
+        std::mem::forget(sender); // 通道不 Disconnect，模拟 worker 挂住
+        unsafe {
+            (*h).pending_open = Some(PendingOpen {
+                receiver,
+                request: None,
+                started_at: Instant::now() - OPEN_PENDING_TIMEOUT - Duration::from_secs(1),
+            });
+        }
+    }
+
+    /// 一次挂住的打开不能把之后**所有**打开都堵死。
+    ///
+    /// 真机：SSH channel open 挂住 → 前端 30s 放弃 → Core 的 `pending_open`
+    /// 永远留着 → 之后每次打开都返回「a workspace open is already pending」，
+    /// 用户只能重启应用（截图里的红字就是这个）。
+    #[test]
+    fn expired_pending_open_does_not_block_the_next_open() {
+        let h = muxterm_catalog_new();
+        assert!(!h.is_null());
+        stalled_pending(h);
+        let request = CString::new("{}").expect("request");
+        let result = value(unsafe { muxterm_open_start_json(h, request.as_ptr()) });
+        assert_eq!(result["ok"], false, "空请求必须被拒绝: {result}");
+        let message = result["error"].as_str().unwrap_or_default().to_string();
+        assert!(
+            !message.contains("already pending"),
+            "stale pending 必须先丢掉再处理新请求：{message}"
+        );
+        unsafe { muxterm_free(h) };
+    }
+
+    /// 超时的 pending 由 poll 报可读错误并清掉，前端能显示原因、还能重试。
+    #[test]
+    fn polling_an_expired_open_reports_timeout_and_clears() {
+        let h = muxterm_catalog_new();
+        assert!(!h.is_null());
+        stalled_pending(h);
+        let result = value(unsafe { muxterm_open_poll_json(h, false) });
+        assert_eq!(result["ok"], false, "{result}");
+        let message = result["error"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("timed out"),
+            "错误要说明是打开超时：{message}"
+        );
+        unsafe {
+            assert!(
+                (*h).pending_open.is_none(),
+                "报错后必须清掉 pending，否则下一次打开还是被拒"
+            );
+            muxterm_free(h);
+        }
+    }
 }

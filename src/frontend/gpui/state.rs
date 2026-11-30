@@ -824,8 +824,11 @@ impl GpuiApp {
             if outcomes.iter().any(|code| *code != 0)
                 && (self.open_pending || self.projects_pending)
             {
-                self.panel.picker.error =
-                    Some("Core rejected the operation; no changes were applied".into());
+                // 把 Core 的真实原因带到面板上：只说「被拒绝」没法排查。
+                self.panel.picker.error = Some(match self.commands.take_error() {
+                    Some(reason) => format!("Open failed: {reason}"),
+                    None => "Core rejected the operation; no changes were applied".to_string(),
+                });
                 self.open_pending = false;
                 self.projects_pending = false;
             }
