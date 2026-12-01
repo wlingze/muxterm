@@ -4,6 +4,7 @@
 //! 两者都不跨线程：C handle 只在 gpui 主线程被持有（见 docs/FRONTEND-GPUI.md §6）。
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -34,6 +35,20 @@ const ATTENTION_INTERVAL: Duration = Duration::from_millis(1_000);
 const PORTS_INTERVAL_OPEN: Duration = Duration::from_millis(1_500);
 /// 面板关着时只为了徽标和 toast：`lsof` + `ps` 一次约 80ms，别太勤。
 const PORTS_INTERVAL_CLOSED: Duration = Duration::from_millis(5_000);
+
+/// 卡顿诊断：pump 每完成一拍更新心跳。watchdog 线程在 [`STALL_AFTER_MS`]
+/// 没有心跳时，把各线程的 wchan / syscall 写进日志。没有这层，UI 线程卡在
+/// 系统调用里时进程一条日志都不会写（archmini 就查不到现场）。
+static PUMP_EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
+static PUMP_HEARTBEAT_MS: AtomicU64 = AtomicU64::new(0);
+static PUMP_WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
+/// 单拍超过这个值记 WARN（正常 8–16ms）。
+const SLOW_PUMP_TICK_MS: u64 = 400;
+/// 单个阶段（收事件 / 发命令）超过这个值记 WARN。
+const SLOW_STAGE_MS: u64 = 200;
+/// 心跳停超过这个值就认为 UI 线程卡住。
+const STALL_AFTER_MS: u64 = 3_000;
 
 /// 一个已打开 pane 的常驻 Surface key。
 type SurfaceKey = (String, u32);
@@ -634,10 +649,12 @@ impl GpuiApp {
     }
 
     fn start_pump(&mut self, cx: &mut Context<Self>) {
+        start_pump_watchdog();
         cx.spawn(async move |this, cx| {
             let mut delay = PUMP_INTERVAL;
             loop {
                 Timer::after(delay).await;
+                let tick_started = std::time::Instant::now();
                 let outcome = this.update(cx, |app, cx| {
                     let dirty = app.pump_once(cx);
                     if dirty {
@@ -646,6 +663,11 @@ impl GpuiApp {
                     let quit = app.quit_requested();
                     (dirty, app.input_is_pending(), quit)
                 });
+                let tick_ms = tick_started.elapsed().as_millis() as u64;
+                mark_pump_tick();
+                if tick_ms >= SLOW_PUMP_TICK_MS {
+                    tracing::warn!(target = "muxterm::pump", tick_ms, "pump tick slow");
+                }
                 let Ok((dirty, pending, quit)) = outcome else {
                     break;
                 };
@@ -851,31 +873,54 @@ impl GpuiApp {
         let mut dirty = false;
         let mut settings_result = None;
         if let Some(pump) = self.pump.as_ref() {
+            let poll_started = std::time::Instant::now();
             let events = pump.poll_into_with_events(&mut self.store);
+            let poll_ms = poll_started.elapsed().as_millis() as u64;
             dirty |= events.iter().any(|event| event.event.is_topology());
             // `commands` 与 `pump` 是不同字段，借用互不冲突。
-            let outcomes = self.commands.flush(pump.client());
-            if self.settings_pending && !outcomes.is_empty() {
-                settings_result = Some(outcomes.iter().all(|code| *code == 0));
+            let flush_started = std::time::Instant::now();
+            let report = self.commands.flush(pump.client());
+            let flush_ms = flush_started.elapsed().as_millis() as u64;
+            if poll_ms >= SLOW_STAGE_MS || flush_ms >= SLOW_STAGE_MS {
+                tracing::warn!(
+                    target = "muxterm::pump",
+                    poll_ms,
+                    flush_ms,
+                    commands = report.codes.len(),
+                    deferred = report.deferred,
+                    events = events.len(),
+                    "pump stage slow"
+                );
             }
-            if outcomes.iter().any(|code| *code != 0) {
-                // 把 Core 的真实原因带到面板上：只说「被拒绝」没法排查。
-                let reason = self.commands.take_error();
-                if self.open_pending || self.projects_pending {
-                    self.panel.picker.error = Some(match reason {
-                        Some(reason) => format!("Open failed: {reason}"),
-                        None => "Core rejected the operation; no changes were applied".to_string(),
-                    });
-                    self.clear_open_pending();
-                    self.projects_pending = false;
-                } else if self.ports_open {
-                    // 端口转发失败（端口被占、SSH workspace 不支持）必须看得见。
-                    self.ports.action_error = Some(reason.unwrap_or_else(|| {
-                        crate::frontend::utils::i18n::tr(
-                            crate::frontend::utils::i18n::TextKey::PortsActionRejected,
-                        )
-                        .to_string()
-                    }));
+            if !self.commands.is_empty() {
+                // 预算用尽还有命令没发：下一拍立即继续，不退避到 64ms。
+                dirty = true;
+            }
+            if self.settings_pending {
+                settings_result = report.settings_ok;
+            }
+            // 只有「打开命令本身」失败才结束等待。批次里的输入 / resize /
+            // 配置失败与打开无关；拿它清 `open_pending` 会把 Core 已完成
+            // 的打开结果丢掉（archmini 真机：打开永远不落地）。
+            let open_failure = open_failure_message(&report, self.open_pending);
+            let mut open_failed = false;
+            if let Some(message) = open_failure {
+                self.panel.picker.error = Some(message);
+                self.open_pending = false;
+                self.open_started = None;
+                open_failed = true;
+            }
+            if self.projects_pending && report.projects_ok == Some(false) {
+                self.projects_pending = false;
+                if !open_failed {
+                    self.panel.picker.error =
+                        Some("Core rejected the operation; no changes were applied".to_string());
+                }
+            }
+            // 端口转发失败（端口被占、SSH workspace 不支持）必须看得见。
+            if let Some(reason) = report.port_error {
+                if self.ports_open {
+                    self.ports.action_error = Some(reason);
                 }
             }
         }
@@ -4616,13 +4661,21 @@ impl GpuiApp {
         let Some(data) = mouse::encode_with_modifiers(kind, col, row, mode, sgr, modifiers) else {
             return true;
         };
-        self.commands.push(ClientCommand::Input {
-            workspace_id: Some(workspace),
-            pane_id,
-            data,
-            quiet: false,
-        });
-        self.note_input_sent();
+        if kind == MouseEventKind::Move {
+            self.commands.push(ClientCommand::Hover {
+                workspace_id: workspace,
+                pane_id,
+                data,
+            });
+        } else {
+            self.commands.push(ClientCommand::Input {
+                workspace_id: Some(workspace),
+                pane_id,
+                data,
+                quiet: false,
+            });
+            self.note_input_sent();
+        }
         true
     }
 
@@ -4917,6 +4970,12 @@ impl GpuiApp {
         if self.select_aggregate_tab(tab_id, cx) {
             return;
         }
+        tracing::info!(
+            target: "muxterm::navigation",
+            tab = tab_id,
+            queued_commands = self.commands.len(),
+            "tab switch requested"
+        );
         self.commands.push(ClientCommand::Task {
             workspace_id: self.visible.clone(),
             task: crate::frontend::utils::corebridge::ClientTask::SwitchTab { tab_id },
@@ -5859,6 +5918,69 @@ pub fn pump_delay(current: Duration, dirty: bool) -> Duration {
     (current * 2).min(IDLE_PUMP_INTERVAL)
 }
 
+/// 记录一次「UI 线程完成了一拍」。
+fn mark_pump_tick() {
+    let ms = PUMP_EPOCH.elapsed().as_millis() as u64;
+    PUMP_HEARTBEAT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// 启动卡顿 watchdog（进程内只起一个）。
+///
+/// 读心跳只在 watchdog 线程，不和 UI 线程抢锁；卡住时把每个线程的
+/// wchan / syscall 逐行写 WARN，下一次复现就能直接看到阻塞点。
+fn start_pump_watchdog() {
+    if PUMP_WATCHDOG_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("muxterm-pump-watch".into())
+        .spawn(|| {
+            let mut last_report = 0u64;
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let beat = PUMP_HEARTBEAT_MS.load(Ordering::Relaxed);
+                let now = PUMP_EPOCH.elapsed().as_millis() as u64;
+                // 第一拍之前 beat=0：窗口还在初始化，不算卡。
+                if beat == 0 || now.saturating_sub(beat) < STALL_AFTER_MS {
+                    continue;
+                }
+                if now.saturating_sub(last_report) < 2_000 {
+                    continue;
+                }
+                last_report = now;
+                tracing::warn!(
+                    target = "muxterm::pump",
+                    stalled_ms = now.saturating_sub(beat),
+                    "pump stalled: UI thread is not making progress"
+                );
+                for row in crate::frontend::gpui::platform::thread_states() {
+                    tracing::warn!(target = "muxterm::pump", thread = %row, "pump stalled thread state");
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(target = "muxterm::pump", %error, "pump watchdog thread failed to start");
+    }
+}
+
+/// 这一批命令里有没有「打开」失败。
+///
+/// 只有打开命令自己的失败才能结束等待。批次里其它命令（发往已关闭 pane
+/// 的输入 / resize、配置事务）失败与打开无关：拿它清 `open_pending`
+/// 会让 Core 已完成的打开结果永远没人取，workspace 永远不出现。
+fn open_failure_message(
+    report: &crate::frontend::command_queue::FlushReport,
+    open_pending: bool,
+) -> Option<String> {
+    if !open_pending {
+        return None;
+    }
+    report
+        .open_error
+        .as_ref()
+        .map(|reason| format!("Open failed: {reason}"))
+}
+
 fn measure_cell_size(theme: &Theme, text_system: &gpui::WindowTextSystem) -> (f32, f32) {
     use gpui::px;
     let font = crate::frontend::gpui::theme::terminal_font(theme);
@@ -6001,5 +6123,38 @@ mod pump_tests {
         assert_eq!(delay, IDLE_PUMP_INTERVAL, "空闲不能超过上限");
         assert_eq!(pump_delay(IDLE_PUMP_INTERVAL, false), IDLE_PUMP_INTERVAL);
         assert_eq!(pump_delay(IDLE_PUMP_INTERVAL, true), PUMP_INTERVAL);
+    }
+
+    /// archmini 2026-12-01：打开还在等 Core 时，一条发往已关闭 pane 的
+    /// 命令失败，被当成打开失败，`open_pending` 被清掉，Core 完成后的
+    /// 结果永远没人取。只有打开命令自己的失败能结束等待。
+    #[test]
+    fn unrelated_command_failures_do_not_end_a_pending_open() {
+        use crate::frontend::command_queue::FlushReport;
+
+        let unrelated = FlushReport {
+            codes: vec![-1],
+            ..Default::default()
+        };
+        assert_eq!(
+            open_failure_message(&unrelated, true),
+            None,
+            "输入 / resize 失败不是打开失败"
+        );
+
+        let opening = FlushReport {
+            codes: vec![-1],
+            open_error: Some("a workspace open is already pending".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            open_failure_message(&opening, true).as_deref(),
+            Some("Open failed: a workspace open is already pending")
+        );
+        assert_eq!(
+            open_failure_message(&opening, false),
+            None,
+            "没有打开在等时不要报打开错误"
+        );
     }
 }

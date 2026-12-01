@@ -5,6 +5,7 @@
 //! and resize commands are coalesced, while input keeps its original order.
 
 use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 use crate::frontend::utils::corebridge::{ClientTask, FfiClient};
 
@@ -26,6 +27,12 @@ pub enum ClientCommand {
         pane_id: u32,
         data: Vec<u8>,
         quiet: bool,
+    },
+    /// 仅无按键移动；不能与点击、拖动、滚轮或键盘输入混在一起合并。
+    Hover {
+        workspace_id: String,
+        pane_id: u32,
+        data: Vec<u8>,
     },
     Resize {
         workspace_id: Option<String>,
@@ -105,12 +112,34 @@ pub enum ClientCommand {
 #[derive(Debug, Default)]
 pub struct CommandQueue {
     pending: VecDeque<ClientCommand>,
-    /// 最近一次命令失败的原因（面板显示用，`take_error` 取走即清）。
-    ///
-    /// 退出码只有一个 int，用户看到的红字必须说清是哪一步失败
-    ///（「Core rejected the operation」这种话没法排查）。
-    last_error: Option<String>,
 }
+
+/// 一次 flush 的结果。
+///
+/// `codes` 保持「每条命令一个退出码」的既有形状；`open_error` 只记录
+/// **打开类**命令自己的失败原因。批次里别的命令（输入到已关闭 pane、
+/// resize、配置事务）失败不能当成「这次打开失败」：否则还在等待的
+/// 打开结果会被丢掉，Core 里已经完成的 workspace 永远没人采纳
+///（archmini 真机：打开转圈，30s 后报错，重试又被拒）。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FlushReport {
+    pub codes: Vec<i32>,
+    pub open_error: Option<String>,
+    /// 手动端口转发 / 停止被拒的原因（端口被占、SSH 不支持）。
+    pub port_error: Option<String>,
+    pub settings_ok: Option<bool>,
+    pub projects_ok: Option<bool>,
+    /// 预算用尽后留到下一拍的命令数（顺序保留）。
+    pub deferred: usize,
+}
+
+/// 单次 flush 的墙钟预算。
+///
+/// 一个命令在 SSH 目标上是一到两次**同步** RPC（真机单条可到 100ms+）。
+/// 一次把几十条全发完，UI 线程会锁死数秒（archmini 就是这样）。
+const FLUSH_BUDGET: Duration = Duration::from_millis(40);
+/// 单条命令超过这个值记 WARN：定位是哪一种在等网络。
+const SLOW_COMMAND: Duration = Duration::from_millis(100);
 
 impl CommandQueue {
     pub fn push(&mut self, command: ClientCommand) {
@@ -131,68 +160,214 @@ impl CommandQueue {
         self.pending.len()
     }
 
-    pub fn drain(&mut self) -> Vec<ClientCommand> {
-        self.pending.drain(..).collect()
+    pub fn has_queued_open(&self) -> bool {
+        self.pending.iter().any(|c| {
+            matches!(
+                c,
+                ClientCommand::OpenCandidate { .. } | ClientCommand::OpenTarget { .. }
+            )
+        })
     }
 
-    /// 取走最近一次失败原因（没有失败返回 `None`）。
-    pub fn take_error(&mut self) -> Option<String> {
-        self.last_error.take()
+    pub fn has_project_write(&self) -> bool {
+        self.pending
+            .iter()
+            .any(|c| matches!(c, ClientCommand::ConfigApply { path, .. } if path == "projects"))
+    }
+
+    pub fn drain(&mut self) -> Vec<ClientCommand> {
+        self.pending.drain(..).collect()
     }
 
     /// Submit the current batch without making UI callers wait for a result.
     /// Return codes are retained for diagnostics, not used as synchronous UI
     /// state; Core events remain the source of truth for completion.
-    pub fn flush(&mut self, client: &FfiClient) -> Vec<i32> {
-        self.drain()
-            .into_iter()
-            .map(|command| {
-                // 打开类命令的失败原因要能显示出来：`dispatch` 只回 int。
-                if let ClientCommand::OpenCandidate { request } = &command {
-                    return match client.start_open(request) {
+    ///
+    /// 每拍最多花 `FLUSH_BUDGET`；剩下的按原顺序留到下一拍。
+    pub fn flush(&mut self, client: &FfiClient) -> FlushReport {
+        let mut report = FlushReport::default();
+        let started = Instant::now();
+        let mut deferred: VecDeque<ClientCommand> = VecDeque::new();
+        let mut over_budget = false;
+        let mut input_blocked = false;
+        for command in dedupe_resizes(self.drain()) {
+            if over_budget || (!report.codes.is_empty() && started.elapsed() >= FLUSH_BUDGET) {
+                over_budget = true;
+                deferred.push_back(command);
+                continue;
+            }
+            if input_blocked
+                && !matches!(
+                    &command,
+                    ClientCommand::Task {
+                        workspace_id: Some(_),
+                        task: ClientTask::SwitchTab { .. } | ClientTask::SwitchPane { .. }
+                    } | ClientCommand::AttentionViewed { .. }
+                )
+            {
+                // 焦点可越过绑定到具体 pane 的输入，不能越过关闭等有副作用的命令。
+                if !matches!(
+                    &command,
+                    ClientCommand::Input {
+                        workspace_id: Some(_),
+                        ..
+                    } | ClientCommand::Hover { .. }
+                ) {
+                    over_budget = true;
+                }
+                deferred.push_back(command);
+                continue;
+            }
+            let tag = command.tag();
+            let settings = matches!(&command, ClientCommand::ConfigApplyTransaction { .. });
+            let projects =
+                matches!(&command, ClientCommand::ConfigApply {path, ..} if path == "projects");
+            let command_started = Instant::now();
+            // 打开类命令的失败原因要能显示出来：`dispatch` 只回 int。
+            let queued_input = match &command {
+                ClientCommand::Input {
+                    workspace_id: Some(ws),
+                    pane_id,
+                    data,
+                    quiet,
+                } => Some(client.try_queue_workspace_input(ws, *pane_id, data, *quiet, false)),
+                ClientCommand::Hover {
+                    workspace_id,
+                    pane_id,
+                    data,
+                } => {
+                    Some(client.try_queue_workspace_input(workspace_id, *pane_id, data, true, true))
+                }
+                _ => None,
+            };
+            let code = if let Some(code) = queued_input {
+                if code == 1 {
+                    // Core 没有接收：保留输入顺序，但不要把切换 tab 堵在输入后面。
+                    deferred.push_back(command);
+                    input_blocked = true;
+                    continue;
+                }
+                code
+            } else {
+                match command {
+                    ClientCommand::OpenCandidate { request } => match client.start_open(&request) {
                         Ok(()) => 0,
                         Err(error) => {
-                            self.last_error = Some(format!("{error:#}"));
+                            report.open_error = Some(format!("{error:#}"));
                             -1
                         }
-                    };
-                }
-                // 手动端口转发同理：「被拒绝」对用户没用，端口被占/SSH 不
-                // 支持这些原因必须显示出来。
-                if let ClientCommand::ManualPortForward {
-                    workspace_id,
-                    target_port,
-                    allow_lan,
-                } = &command
-                {
-                    return match client.forward_workspace_manual_port(
+                    },
+                    ClientCommand::OpenTarget { target, intent } => {
+                        match client.start_open_target(&target, intent) {
+                            Ok(()) => 0,
+                            Err(error) => {
+                                report.open_error = Some(format!("{error:#}"));
+                                -1
+                            }
+                        }
+                    }
+                    // 手动端口转发的失败原因要显示出来：「被拒绝」没法排查。
+                    ClientCommand::ManualPortForward {
                         workspace_id,
-                        *target_port,
-                        *allow_lan,
+                        target_port,
+                        allow_lan,
+                    } => match client.forward_workspace_manual_port(
+                        &workspace_id,
+                        target_port,
+                        allow_lan,
                     ) {
                         Ok(_) => 0,
                         Err(error) => {
-                            self.last_error = Some(format!("{error:#}"));
+                            report.port_error = Some(format!("{error:#}"));
                             -1
                         }
-                    };
-                }
-                if let ClientCommand::ManualPortStop {
-                    workspace_id,
-                    target_port,
-                } = &command
-                {
-                    return match client.stop_workspace_manual_port(workspace_id, *target_port) {
+                    },
+                    ClientCommand::ManualPortStop {
+                        workspace_id,
+                        target_port,
+                    } => match client.stop_workspace_manual_port(&workspace_id, target_port) {
                         Ok(_) => 0,
                         Err(error) => {
-                            self.last_error = Some(format!("{error:#}"));
+                            report.port_error = Some(format!("{error:#}"));
                             -1
                         }
-                    };
+                    },
+                    other => dispatch(client, other),
                 }
-                dispatch(client, command)
-            })
-            .collect()
+            };
+            let took = command_started.elapsed();
+            if took >= SLOW_COMMAND {
+                tracing::warn!(
+                    target = "muxterm::command",
+                    command = tag,
+                    took_ms = took.as_millis() as u64,
+                    "slow command"
+                );
+            }
+            if settings {
+                report.settings_ok = Some(code == 0);
+            }
+            if projects {
+                report.projects_ok = Some(code == 0);
+            }
+            report.codes.push(code);
+        }
+        report.deferred = deferred.len();
+        // 放回队首，保持顺序：下一拍先发这些。
+        for command in deferred.into_iter().rev() {
+            self.pending.push_front(command);
+        }
+        report
+    }
+}
+
+/// 一次拖拽会给每个 pane 发很多 `Resize`。只保留每个 (workspace, pane)
+/// 的最后一条：中间尺寸没有意义，而每一条都是同步 RPC。
+fn dedupe_resizes(commands: Vec<ClientCommand>) -> Vec<ClientCommand> {
+    let mut keep = vec![true; commands.len()];
+    let mut seen = std::collections::HashSet::new();
+    for (index, command) in commands.iter().enumerate().rev() {
+        if let ClientCommand::Resize {
+            workspace_id,
+            pane_id,
+            ..
+        } = command
+        {
+            if !seen.insert((workspace_id.clone(), *pane_id)) {
+                keep[index] = false;
+            }
+        }
+    }
+    commands
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(command, keep)| keep.then_some(command))
+        .collect()
+}
+
+impl ClientCommand {
+    /// 诊断标签：慢命令日志用它，不把 payload 打进去。
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::PaneColours { .. } => "pane_colours",
+            Self::Task { .. } => "task",
+            Self::Input { .. } => "input",
+            Self::Hover { .. } => "hover",
+            Self::Resize { .. } => "resize",
+            Self::ResizePaneAxis { .. } => "resize_axis",
+            Self::ManualPortForward { .. } => "manual_port_forward",
+            Self::ManualPortStop { .. } => "manual_port_stop",
+            Self::ActivateWorkspace(_) => "activate_workspace",
+            Self::CloseWorkspace(_) => "close_workspace",
+            Self::AttentionViewed { .. } => "attention_viewed",
+            Self::ConfigApply { .. } => "config_apply",
+            Self::ConfigApplyTransaction { .. } => "config_tx",
+            Self::OpenCandidate { .. } => "open_candidate",
+            Self::OpenTarget { .. } => "open_target",
+            Self::RenameTab { .. } => "rename_tab",
+            Self::RenameWorkspace { .. } => "rename_workspace",
+            Self::MoveTab { .. } => "move_tab",
+        }
     }
 }
 
@@ -209,6 +384,18 @@ fn coalesces(previous: &ClientCommand, next: &ClientCommand) -> bool {
             },
         ) => previous_workspace == next_workspace,
         (ClientCommand::ActivateWorkspace(_), ClientCommand::ActivateWorkspace(_)) => true,
+        (
+            ClientCommand::Hover {
+                workspace_id: a,
+                pane_id: p,
+                ..
+            },
+            ClientCommand::Hover {
+                workspace_id: b,
+                pane_id: q,
+                ..
+            },
+        ) => a == b && p == q,
         (
             ClientCommand::Resize {
                 workspace_id: previous_workspace,
@@ -248,18 +435,22 @@ fn dispatch(client: &FfiClient, command: ClientCommand) -> i32 {
             |workspace_id| client.execute_workspace_task(&workspace_id, task),
         ),
         ClientCommand::Input {
-            workspace_id,
+            workspace_id: None,
             pane_id,
             data,
             quiet,
-        } => match workspace_id {
-            Some(workspace_id) if quiet => {
-                client.send_workspace_input_quiet(&workspace_id, pane_id, &data)
+        } => {
+            if quiet {
+                client.send_input_quiet(pane_id, &data)
+            } else {
+                client.send_input(pane_id, &data)
             }
-            Some(workspace_id) => client.send_workspace_input(&workspace_id, pane_id, &data),
-            None if quiet => client.send_input_quiet(pane_id, &data),
-            None => client.send_input(pane_id, &data),
-        },
+        }
+        ClientCommand::Hover { .. }
+        | ClientCommand::Input {
+            workspace_id: Some(_),
+            ..
+        } => unreachable!("addressed input is submitted by flush"),
         ClientCommand::Resize {
             workspace_id,
             pane_id,
@@ -323,12 +514,9 @@ fn dispatch(client: &FfiClient, command: ClientCommand) -> i32 {
                 -1
             }
         },
-        ClientCommand::OpenCandidate { request } => client.start_open(&request).map_or(-1, |_| 0),
-        ClientCommand::OpenTarget { target, intent } => {
-            match client.start_open_target(&target, intent) {
-                Ok(_) => 0,
-                Err(_) => -1,
-            }
+        // 打开类命令在 `flush` 里单独处理，为了带上失败原因（这里只回 int）。
+        ClientCommand::OpenCandidate { .. } | ClientCommand::OpenTarget { .. } => {
+            unreachable!("open commands are dispatched by CommandQueue::flush")
         }
         ClientCommand::RenameTab {
             workspace_id,
@@ -458,7 +646,6 @@ mod tests {
         );
     }
 
-    #[test]
     /// 打开失败要把 Core 的原因留下来：面板只显示「Core rejected the
     /// operation」的话，用户和 agent 都没法判断是哪个 target 出了问题。
     #[test]
@@ -474,20 +661,86 @@ mod tests {
         first.push(ClientCommand::OpenCandidate {
             request: request.clone(),
         });
-        assert_eq!(first.flush(&client), vec![0], "第一次打开要被接受");
+        assert_eq!(first.flush(&client).codes, vec![0], "第一次打开要被接受");
 
         // 同一次打开还没落地：第二次必须被拒，而且原因要能显示出来。
         let mut second = CommandQueue::default();
         second.push(ClientCommand::OpenCandidate { request });
-        assert_eq!(second.flush(&client), vec![-1], "重复打开要被拒绝");
-        let reason = second.take_error().expect("失败原因");
+        let report = second.flush(&client);
+        assert_eq!(report.codes, vec![-1], "重复打开要被拒绝");
+        let reason = report.open_error.expect("失败原因");
         assert!(
             reason.contains("already pending"),
             "原因要具体到「上一个打开还没完成」：{reason}"
         );
-        assert_eq!(second.take_error(), None, "取走即清");
     }
 
+    /// 批次里别的命令失败，不是「这次打开失败」。
+    ///
+    /// archmini 真机：打开还在等 Core 时，一条发往已关闭 pane 的 Input /
+    /// Resize 失败，前端把整批都当成打开失败，清掉 `open_pending`，
+    /// 于是 Core 完成后的结果永远没人取。
+    #[test]
+    fn unrelated_failure_is_not_an_open_failure() {
+        let client = FfiClient::new_catalog().expect("catalog handle");
+        let request: crate::frontend::utils::corebridge::ClientOpenRequest =
+            serde_json::from_value(serde_json::json!({
+                "candidate": {"kind": "project", "value": {"project_id": "missing-project"}},
+                "intent": "attach_only",
+            }))
+            .expect("open request");
+        let mut queue = CommandQueue::default();
+        queue.push(ClientCommand::Resize {
+            workspace_id: Some("local//missing/shell/".into()),
+            pane_id: Some(7),
+            cols: 80,
+            rows: 24,
+        });
+        queue.push(ClientCommand::OpenCandidate { request });
+
+        let report = queue.flush(&client);
+        assert_eq!(report.codes.len(), 2);
+        assert_ne!(report.codes[0], 0, "不存在的 workspace 上 resize 必须失败");
+        assert_eq!(report.codes[1], 0, "打开命令本身要被接受");
+        assert_eq!(report.open_error, None, "别的命令失败不能算打开失败");
+    }
+
+    /// `OpenTarget`（目标配置窗口那条路）失败也要带原因，不能只回 -1。
+    #[test]
+    fn open_target_failure_keeps_a_reason() {
+        let client = FfiClient::new_catalog().expect("catalog handle");
+        let request: crate::frontend::utils::corebridge::ClientOpenRequest =
+            serde_json::from_value(serde_json::json!({
+                "candidate": {"kind": "project", "value": {"project_id": "missing-project"}},
+                "intent": "attach_only",
+            }))
+            .expect("open request");
+        let mut first = CommandQueue::default();
+        first.push(ClientCommand::OpenCandidate { request });
+        assert_eq!(first.flush(&client).codes, vec![0]);
+
+        let mut second = CommandQueue::default();
+        second.push(ClientCommand::OpenTarget {
+            target: crate::frontend::utils::corebridge::ClientTarget {
+                name: "probe".into(),
+                runtime: "tmux".into(),
+                transport: "local".into(),
+                target: None,
+                path: "~".into(),
+                session: Some("probe".into()),
+                socket: None,
+                workspace_id: None,
+            },
+            intent: crate::frontend::utils::corebridge::ClientOpenIntent::AttachOnly,
+        });
+        let reason = second
+            .flush(&client)
+            .open_error
+            .expect("OpenTarget 失败也要有原因");
+        assert!(reason.contains("already pending"), "原因要能显示：{reason}");
+    }
+
+    #[test]
     fn flush_dispatches_owned_workspace_batch_and_consumes_it() {
         let client = FfiClient::new_catalog().expect("catalog handle");
         let mut queue = CommandQueue::default();
@@ -498,10 +751,14 @@ mod tests {
             quiet: false,
         });
 
-        let results = queue.flush(&client);
+        let report = queue.flush(&client);
 
-        assert_eq!(results.len(), 1);
-        assert_ne!(results[0], 0, "catalog must reject the missing workspace");
+        assert_eq!(report.codes.len(), 1);
+        assert_ne!(
+            report.codes[0], 0,
+            "catalog must reject the missing workspace"
+        );
+        assert_eq!(report.open_error, None, "输入失败不是打开失败");
         assert!(queue.is_empty());
     }
 }

@@ -140,8 +140,8 @@ fn gpui_surface_renders_shell_output_end_to_end() {
         data: typed,
         quiet: false,
     });
-    let codes = commands.flush(pump.client());
-    assert_eq!(codes, vec![0], "输入提交必须成功");
+    let report = commands.flush(pump.client());
+    assert_eq!(report.codes, vec![0], "输入提交必须成功");
 
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

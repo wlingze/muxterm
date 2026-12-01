@@ -26,6 +26,46 @@ pub use macos_menu::{install_menu, refresh_menu};
 #[allow(unexpected_cfgs)]
 pub mod macos_keys;
 
+/// 诊断：导出本进程所有线程的当前状态（卡顿现场取样）。
+///
+/// Linux 读 `/proc/self/task/*`：线程名、调度状态、内核等待点（wchan）
+/// 和当前系统调用。主线程卡在 `read`/`poll`/`futex` 时能从日志看出来。
+/// 其它平台返回空，调用方只记耗时。
+pub fn thread_states() -> Vec<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut rows = Vec::new();
+        let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+            return rows;
+        };
+        for entry in tasks.flatten() {
+            let tid = entry.file_name().to_string_lossy().to_string();
+            let read = |name: &str| {
+                std::fs::read_to_string(entry.path().join(name))
+                    .map(|text| text.trim().to_string())
+                    .unwrap_or_default()
+            };
+            let comm = read("comm");
+            let stat = read("stat");
+            // `stat` 的 comm 字段带括号且可能包含空格，从最后一个 ')' 往后数。
+            let state = stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .unwrap_or("?");
+            let wchan = read("wchan");
+            let syscall = read("syscall");
+            rows.push(format!(
+                "tid={tid} comm={comm} state={state} wchan={wchan} syscall={syscall}"
+            ));
+        }
+        rows
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
 /// 仅主终端的真实窗口调用；不能用 NSApp.keyWindow（Apply 时它是设置窗口）。
 #[cfg(target_os = "macos")]
 pub fn bind_main_window_controls(

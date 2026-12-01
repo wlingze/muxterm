@@ -2175,6 +2175,9 @@ fn pane_input(
                 .filter_map(|command| match command {
                     ClientCommand::Input {
                         pane_id: id, data, ..
+                    }
+                    | ClientCommand::Hover {
+                        pane_id: id, data, ..
                     } if id == pane_id => Some(data),
                     _ => None,
                 })
