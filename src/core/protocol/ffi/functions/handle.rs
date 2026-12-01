@@ -262,6 +262,7 @@ fn boxed_handle(
         pending_ssh_port_scans: std::collections::HashMap::new(),
         ssh_port_scan_errors: std::collections::HashMap::new(),
         workspace_ports: std::collections::HashMap::new(),
+        manual_port_forwards: std::collections::HashMap::new(),
         pending_port_scans: std::collections::HashMap::new(),
         port_scan_at: std::collections::HashMap::new(),
         port_scan_errors: std::collections::HashMap::new(),

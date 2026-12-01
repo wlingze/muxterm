@@ -270,6 +270,72 @@ pub fn diff_ports(previous: &[PanePort], current: &[PanePort]) -> PortsDiff {
     }
 }
 
+/// 不属于任何 pane 的本机监听端口（面板的「本机」区）。
+///
+/// 归属靠进程树，服务一旦被 daemonize（父进程退出、被 launchd 收养）就跟
+/// pane 断链了。这类端口不能凭空消失：至少要在面板里列出来，用户自己判断。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MachinePort {
+    pub port: u16,
+    pub pid: u32,
+    pub process: String,
+}
+
+impl MachinePort {
+    /// 浏览器地址：本地服务一律走 loopback。
+    pub fn url(&self) -> String {
+        format!("http://localhost:{}", self.port)
+    }
+}
+
+/// 一次扫描的结果：workspace 归属 + 本机其余监听端口。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortScan {
+    /// 归属到本 workspace pane 的端口：徽标、toast、tab 分组只看这份。
+    pub attributed: Vec<PanePort>,
+    /// 本机其余监听端口（按端口排序，每个端口一条）。
+    pub machine: Vec<MachinePort>,
+}
+
+impl PortScan {
+    pub fn is_empty(&self) -> bool {
+        self.attributed.is_empty() && self.machine.is_empty()
+    }
+}
+
+/// 监听端口 → workspace 归属 + 本机其余端口。
+///
+/// 归属成功的端口只出现在 `attributed`（否则面板会把它列两遍）；同一个端口
+/// 在「本机」区只保留一条。
+pub fn scan_ports(
+    listeners: &[ListenerSocket],
+    parents: &HashMap<u32, u32>,
+    pane_roots: &[(PaneId, TabId, u32)],
+) -> PortScan {
+    let attributed = attribute_ports(listeners, parents, pane_roots);
+    let claimed: HashSet<u16> = attributed.iter().map(|port| port.port).collect();
+    let mut seen = HashSet::new();
+    let mut machine = Vec::new();
+    for listener in listeners {
+        if claimed.contains(&listener.port) {
+            continue;
+        }
+        if !seen.insert(listener.port) {
+            continue;
+        }
+        machine.push(MachinePort {
+            port: listener.port,
+            pid: listener.pid,
+            process: listener.process.clone(),
+        });
+    }
+    machine.sort();
+    PortScan {
+        attributed,
+        machine,
+    }
+}
+
 /// tab 分组（设置面板/端口面板展示用）：tab → 端口列表，按端口排序。
 pub fn group_by_tab(ports: &[PanePort]) -> BTreeMap<TabId, Vec<&PanePort>> {
     let mut grouped: BTreeMap<TabId, Vec<&PanePort>> = BTreeMap::new();
@@ -440,6 +506,56 @@ LISTEN 0      4096   *:9000               *:*          users:((\"bun\",pid=7,fd=
         parents.insert(11, 10);
         let listeners = parse_lsof_listeners("p10\ncx\nf3\nn*:1234\n");
         assert!(attribute_ports(&listeners, &parents, &[]).is_empty());
+    }
+
+    /// 用户报的 bug：面板只看「归属到本 workspace 的端口」，一旦归属断链
+    /// （daemonize、父进程退出）就只剩一句「没有 web 服务」，而机器上其实
+    /// 跑着一堆。机器端口必须单独列出来，且不能和归属结果重复。
+    #[test]
+    fn scan_splits_attributed_ports_from_machine_ports() {
+        // 100 = pane shell → 200 → 300 服务；777 = ControlCenter（launchd 收养）
+        let parents = parse_ps_parents(
+            "100 1
+200 100
+300 200
+",
+        );
+        let listeners = parse_lsof_listeners(
+            "p300
+cnode
+f3
+n127.0.0.1:5173
+p777
+cControlCenter
+f3
+n*:7000
+bogus\n",
+        );
+        let roots = [(PaneId(10), TabId(1), 100)];
+        let scan = scan_ports(&listeners, &parents, &roots);
+        assert_eq!(
+            scan.attributed
+                .iter()
+                .map(|port| port.port)
+                .collect::<Vec<_>>(),
+            vec![5173]
+        );
+        assert_eq!(
+            scan.machine,
+            vec![MachinePort {
+                port: 7000,
+                pid: 777,
+                process: "ControlCenter".into(),
+            }],
+            "归属成功的端口不能再进本机列表"
+        );
+        assert!(!scan.is_empty());
+
+        // 一个都归属不上时，本机列表仍然可用 —— 面板不该是空的。
+        let scan = scan_ports(&listeners, &parents, &[]);
+        assert!(scan.attributed.is_empty());
+        assert_eq!(scan.machine.len(), 2);
+        assert_eq!(scan.machine[0].url(), "http://localhost:5173");
     }
 
     #[test]

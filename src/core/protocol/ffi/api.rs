@@ -31,7 +31,10 @@ pub use super::functions::handle::{
     muxterm_new_connect_sized, muxterm_resolve_launch_log_json,
 };
 pub use super::functions::open_async::{muxterm_open_poll_json, muxterm_open_start_json};
-pub use super::functions::ports::muxterm_workspace_ports_json;
+pub use super::functions::ports::{
+    muxterm_workspace_manual_port_forward_json, muxterm_workspace_manual_port_stop_json,
+    muxterm_workspace_ports_json,
+};
 pub use super::functions::runtime::{
     muxterm_connect, muxterm_detach, muxterm_runtime_list_json, muxterm_shutdown,
     muxterm_status_subscription_active, muxterm_traffic_down, muxterm_traffic_up,

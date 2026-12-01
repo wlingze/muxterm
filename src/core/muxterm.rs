@@ -90,14 +90,16 @@ pub struct Muxterm {
     pub(crate) pending_ssh_port_scans:
         HashMap<crate::protocol::WorkspaceId, std::sync::mpsc::Receiver<SshPortScanEvent>>,
     pub(crate) ssh_port_scan_errors: HashMap<crate::protocol::WorkspaceId, String>,
-    /// 本机 TCP 监听端口 → pane/tab 归属（进程树）。
-    /// 只在 local transport 上有值；SSH workspace 由 ssh_ports 负责。
-    pub(crate) workspace_ports: HashMap<crate::protocol::WorkspaceId, Vec<crate::ports::PanePort>>,
+    /// 本机 TCP 监听端口 → pane/tab 归属（进程树）+ 其余本机端口。
+    pub(crate) workspace_ports: HashMap<crate::protocol::WorkspaceId, crate::ports::PortScan>,
     /// 端口扫描在后台线程跑（lsof/ps 不能占 UI 线程）。
     pub(crate) pending_port_scans: HashMap<
         crate::protocol::WorkspaceId,
-        std::sync::mpsc::Receiver<Result<Vec<crate::ports::PanePort>, String>>,
+        std::sync::mpsc::Receiver<Result<crate::ports::PortScan, String>>,
     >,
+    /// 用户手动添加的端口转发（会话级）：listener 在本机，目标 127.0.0.1:port。
+    pub(crate) manual_port_forwards:
+        HashMap<(crate::protocol::WorkspaceId, u16), crate::forward::ManualForward>,
     /// 上次扫描起点，节流用（lsof 在 macOS 上约 50ms）。
     pub(crate) port_scan_at: HashMap<crate::protocol::WorkspaceId, std::time::Instant>,
     pub(crate) port_scan_errors: HashMap<crate::protocol::WorkspaceId, String>,
@@ -152,9 +154,22 @@ pub(crate) struct SshPortListing {
     pub remote_host_error: Option<String>,
 }
 
+/// 一条手动端口转发的前端视图。
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct ManualForwardView {
+    pub target_port: u16,
+    /// 真实监听端口：目标端口被服务自己占着时是临时端口。
+    pub local_port: u16,
+    pub bind: &'static str,
+    pub url: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct WorkspacePortListing {
     pub ports: Vec<crate::ports::PanePort>,
+    /// 归属不到本 workspace 的本机监听端口（面板的「本机」区）。
+    pub machine: Vec<crate::ports::MachinePort>,
+    pub forwards: Vec<ManualForwardView>,
     pub pending: bool,
     pub error: Option<String>,
 }
@@ -727,6 +742,8 @@ impl Muxterm {
         self.pending_port_scans.remove(workspace_id);
         self.port_scan_at.remove(workspace_id);
         self.port_scan_errors.remove(workspace_id);
+        self.manual_port_forwards
+            .retain(|(id, _), _| id != workspace_id);
         self.pool.close(workspace_id)
     }
 
@@ -825,12 +842,9 @@ impl Muxterm {
             self.port_scan_errors.remove(workspace_id);
             return;
         }
+        // 归属靠 pane 根进程；归属不到不代表没有端口 —— 面板还有「本机」区，
+        // 所以 roots 为空也照扫，只是 attributed 会是空的。
         let roots = workspace.runtime().pane_process_roots();
-        if roots.is_empty() {
-            self.workspace_ports.remove(workspace_id);
-            self.port_scan_errors.remove(workspace_id);
-            return;
-        }
         let (sender, receiver) = std::sync::mpsc::channel();
         self.port_scan_at
             .insert(workspace_id.clone(), std::time::Instant::now());
@@ -841,11 +855,7 @@ impl Muxterm {
             .spawn(move || {
                 let result = crate::os::local_port_snapshot()
                     .map(|snapshot| {
-                        crate::ports::attribute_ports(
-                            &snapshot.listeners,
-                            &snapshot.parents,
-                            &roots,
-                        )
+                        crate::ports::scan_ports(&snapshot.listeners, &snapshot.parents, &roots)
                     })
                     .map_err(|error| error.to_string());
                 let _ = sender.send(result);
@@ -883,16 +893,83 @@ impl Muxterm {
         workspace_id: &crate::protocol::WorkspaceId,
     ) -> WorkspacePortListing {
         self.poll_port_scan(workspace_id);
-        let ports = self
+        let scan = self
             .workspace_ports
             .get(workspace_id)
             .cloned()
             .unwrap_or_default();
+        let mut forwards: Vec<ManualForwardView> = self
+            .manual_port_forwards
+            .iter()
+            .filter(|((id, _), _)| id == workspace_id)
+            .map(|((_, target_port), forward)| ManualForwardView {
+                target_port: *target_port,
+                local_port: forward.local_port(),
+                bind: forward.scope().as_str(),
+                url: forward.url(),
+            })
+            .collect();
+        forwards.sort_by_key(|forward| forward.target_port);
+        // 转发自己的 listener 不要在本机区再列一遍：那一条属于上面的「转发」段，
+        // 混进「本机」会让用户以为机器上还有一个叫 muxterm 的服务。
+        let forward_ports: std::collections::HashSet<u16> =
+            forwards.iter().map(|forward| forward.local_port).collect();
         WorkspacePortListing {
             pending: self.pending_port_scans.contains_key(workspace_id),
             error: self.port_scan_errors.get(workspace_id).cloned(),
-            ports,
+            ports: scan.attributed,
+            machine: scan
+                .machine
+                .into_iter()
+                .filter(|port| !forward_ports.contains(&port.port))
+                .collect(),
+            forwards,
         }
+    }
+
+    /// 手动端口转发（会话级）：本机 listener → `127.0.0.1:target_port`。
+    ///
+    /// 只做本机：SSH workspace 的端口在远端，本机 listener 转发不到，
+    /// 那是 `forward_ssh_port` 的职责（它走 SSH 通道）。这里明确拒绝，
+    /// 免得用户在面板里以为自己「绑出来了」。
+    pub(crate) fn start_manual_port_forward(
+        &mut self,
+        workspace_id: &crate::protocol::WorkspaceId,
+        target_port: u16,
+        allow_lan: bool,
+    ) -> anyhow::Result<u16> {
+        anyhow::ensure!(target_port != 0, "port must be between 1 and 65535");
+        self.pool
+            .get(workspace_id)
+            .ok_or_else(|| anyhow::anyhow!("workspace does not exist"))?;
+        anyhow::ensure!(
+            workspace_id.transport != "ssh",
+            "manual port forwarding is not available for SSH workspaces yet"
+        );
+        let scope = crate::forward::BindScope::from_lan(allow_lan);
+        let key = (workspace_id.clone(), target_port);
+        if let Some(existing) = self.manual_port_forwards.get(&key) {
+            if existing.scope() == scope {
+                return Ok(existing.local_port());
+            }
+            // 换绑定范围要换 listener：先关掉旧的，端口不会同时在两种范围暴露。
+            self.manual_port_forwards.remove(&key);
+        }
+        let forward = crate::forward::ManualForward::start(target_port, scope)?;
+        let local_port = forward.local_port();
+        self.manual_port_forwards.insert(key, forward);
+        Ok(local_port)
+    }
+
+    /// 关掉一条手动转发；没有这条时返回 false。
+    pub(crate) fn stop_manual_port_forward(
+        &mut self,
+        workspace_id: &crate::protocol::WorkspaceId,
+        target_port: u16,
+    ) -> bool {
+        self.manual_port_forwards
+            .remove(&(workspace_id.clone(), target_port))
+            .is_some()
     }
 
     pub(crate) fn clear_event_bufs(&mut self) {
