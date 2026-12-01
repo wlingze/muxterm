@@ -30,6 +30,7 @@ use crate::runtime::{
 };
 
 use super::events::{EventStream, EventStreamEvent, HerdrEventKind};
+use super::input::{ApiInput, InputWriter};
 use super::mutation::{MutationQueue, PendingMutation};
 use super::observe::{
     mouse_capture_decset, ObserveStream, PaneStreamEvent, StreamMode, StreamStartResult,
@@ -45,22 +46,11 @@ use super::session::{
 };
 use super::wire_compat::WireProtocol;
 
-/// `Task::WriteRaw` 的投递计划。
-///
-/// 语义按键走 `pane.send_keys`（Herdr 按 pane 的键盘协议编码），文本与 CSI
-/// 走 `pane.send_text`（原样写 PTY）；两者同一个 API socket，顺序不变。
-#[derive(Debug, PartialEq, Eq)]
-enum WriteRawPlan {
-    Keys(Vec<String>),
-    Text(String),
-    Raw,
-}
-
 /// 单条 `pane.send_text` 的上限：API 是 JSON 行，超大粘贴要分片。
-const TEXT_CHUNK_BYTES: usize = 16 * 1024;
+pub(super) const TEXT_CHUNK_BYTES: usize = 16 * 1024;
 
 /// 按字符边界切片，避免把 UTF-8 拆坏。
-fn chunk_text(text: &str, max: usize) -> Vec<&str> {
+pub(super) fn chunk_text(text: &str, max: usize) -> Vec<&str> {
     if text.len() <= max {
         return vec![text];
     }
@@ -218,6 +208,7 @@ pub struct HerdrRuntime {
     update_error: Option<String>,
     /// 远端 focus 串行执行，排队期间只保留最后一次用户意图。
     focus_tx: Option<mpsc::Sender<FocusRequest>>,
+    input_writer: Option<InputWriter>,
     /// lifecycle generation：detach/shutdown 后晚到的 mutation 结果直接丢弃。
     lifecycle_generation: u64,
     /// §6.4 完成态焦点：settle Completed 后，事件流里可能还排着 pane.focus
@@ -541,6 +532,7 @@ impl HerdrRuntime {
             update_reconnecting: None,
             update_error: None,
             focus_tx: None,
+            input_writer: None,
             lifecycle_generation: 0,
             focus_pin: None,
             forward: None,
@@ -1481,10 +1473,18 @@ impl HerdrRuntime {
     /// `layout.updated` 事件流记录与快照两条通道无序，晚到旧事件会把
     /// focused_pane_id 回退到 split 之前，因此恢复绝不能读事件污染的 layout。
     fn restore_active_for(&self, target: TabId) -> Option<PaneId> {
+        let belongs = |id: &PaneId| self.panes.iter().any(|p| p.tab == target && p.id == *id);
         self.snapshot_active
             .get(&target)
             .copied()
-            .or_else(|| self.layouts.get(&target).map(|layout| layout.active))
+            .filter(belongs)
+            .or_else(|| {
+                self.layouts
+                    .get(&target)
+                    .map(|layout| layout.active)
+                    .filter(belongs)
+            })
+            .or_else(|| self.panes.iter().find(|p| p.tab == target).map(|p| p.id))
     }
 
     /// `apply_layout_record` 只改 `layouts[tab].active`；若该 tab 正是 active tab，
@@ -2264,6 +2264,10 @@ impl HerdrRuntime {
         if self.active_pane != Some(pane) {
             self.execute(&Task::SwitchPane { target: pane })?;
         }
+        self.write_control_input_to(pane, data)
+    }
+
+    fn write_control_input_to(&mut self, pane: PaneId, data: &[u8]) -> Result<()> {
         let pane_size = self
             .pane_client_sizes
             .get(&pane)
@@ -3054,6 +3058,7 @@ impl HerdrRuntime {
 
     /// 停止全部流（detach/shutdown/drop）。
     fn stop_all_streams(&mut self) {
+        self.input_writer = None;
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
         self.pending_index_seeds.clear();
         self.event_start = None;
@@ -3879,14 +3884,14 @@ impl HerdrRuntime {
 
     /// `Task::WriteRaw` 的字节按语义分类：编辑键走 `pane.send_keys`，文本/CSI
     /// 走 `pane.send_text`，两者都在同一个 API socket 上按顺序执行。
-    fn write_raw_plan(data: &[u8]) -> WriteRawPlan {
+    fn write_raw_plan(data: &[u8]) -> Option<ApiInput> {
         if let Some(keys) = Self::protocol_keys(data) {
-            return WriteRawPlan::Keys(keys);
+            return Some(ApiInput::Keys(keys));
         }
-        match std::str::from_utf8(data) {
-            Ok(text) if !text.is_empty() => WriteRawPlan::Text(text.to_string()),
-            _ => WriteRawPlan::Raw,
-        }
+        std::str::from_utf8(data)
+            .ok()
+            .filter(|text| !text.is_empty())
+            .map(|text| ApiInput::Text(text.to_owned()))
     }
 
     /// 编辑键交给 `pane.send_keys`，其余字节仍走 raw text。
@@ -4657,6 +4662,49 @@ impl Runtime for HerdrRuntime {
         Ok(())
     }
 
+    fn try_queue_input(
+        &mut self,
+        target: PaneId,
+        data: &[u8],
+        hover: bool,
+    ) -> crate::runtime::RuntimeResult<bool> {
+        let slot = self
+            .stream_slots
+            .get(&target)
+            .filter(|_| self.status == BackendStatus::Connected)
+            .ok_or_else(|| anyhow!("Herdr input target is not connected: {target}"))?;
+        // 指针离开旧 pane 时，最后一个 hover 可能排在 SwitchTab 后面。
+        // 它不是焦点意图，不能夺回刚刚离开的 tab 或远端 controller。
+        if hover
+            && (self.active_pane != Some(target) || slot.actual_mode != Some(StreamMode::Control))
+        {
+            return Ok(true);
+        }
+        let pane = self
+            .herdr_pane(target)
+            .ok_or_else(|| anyhow!("pane {target} 不存在"))?
+            .to_owned();
+        let Some(input) = Self::write_raw_plan(data) else {
+            // 非 UTF-8 仍经二进制 control stream。不能越过已提交的 API 输入。
+            if self.input_writer.as_ref().is_some_and(|w| !w.idle()) {
+                return Ok(false);
+            }
+            self.write_control_input_to(target, data)?;
+            return Ok(true);
+        };
+        if !hover && self.active_pane == Some(target) {
+            self.send_control_input(target, &[])?;
+        }
+        if self.input_writer.is_none() {
+            self.input_writer = Some(InputWriter::new(Arc::clone(&self.session))?);
+        }
+        Ok(self
+            .input_writer
+            .as_ref()
+            .expect("input writer")
+            .try_push(&pane, input, hover))
+    }
+
     fn execute(&mut self, task: &Task) -> crate::runtime::RuntimeResult<TaskOutcome> {
         if self.status != BackendStatus::Connected {
             return Ok(TaskOutcome::Rejected {
@@ -4774,24 +4822,11 @@ impl Runtime for HerdrRuntime {
                 };
                 // 焦点与 control 接管语义仍走 client stream（这里不注入字节）。
                 self.send_control_input(*target, &[])?;
-                match Self::write_raw_plan(data) {
-                    WriteRawPlan::Keys(keys) => {
-                        self.session
-                            .pane_send_keys(&herdr_pane, &keys)
-                            .map_err(|e| anyhow!("pane.send_keys 失败: {e}"))?;
-                    }
-                    WriteRawPlan::Text(text) => {
-                        for chunk in chunk_text(&text, TEXT_CHUNK_BYTES) {
-                            self.session
-                                .pane_send_text(&herdr_pane, chunk)
-                                .map_err(|e| anyhow!("pane.send_text 失败: {e}"))?;
-                        }
-                    }
-                    WriteRawPlan::Raw => {
-                        // 非 UTF-8（理论上只来自损坏的粘贴）退回控制流，保持逐字节。
-                        self.send_control_input(*target, data)
-                            .map_err(|e| anyhow!("terminal control input 失败: {e}"))?;
-                    }
+                if let Some(input) = Self::write_raw_plan(data) {
+                    input.send(&self.session, &herdr_pane)?;
+                } else {
+                    self.send_control_input(*target, data)
+                        .context("terminal control input 失败")?;
                 }
                 Ok(TaskOutcome::Done)
             }
@@ -4931,11 +4966,12 @@ impl Runtime for HerdrRuntime {
                 // 恢复目标必须以权威快照为准（snapshot_active），不能信任
                 // layout.updated 事件流记录：事件与快照两条通道无序，晚到旧
                 // 事件会把 focused_pane_id 回退到 split 之前（agent e2e）。
-                if let Some(pane) = self.restore_active_for(*target) {
-                    for candidate in self.panes.iter_mut() {
-                        candidate.active = candidate.id == pane;
-                    }
-                    self.active_pane = Some(pane);
+                self.active_pane = self.restore_active_for(*target);
+                self.clear_focus_pin();
+                for candidate in &mut self.panes {
+                    candidate.active = Some(candidate.id) == self.active_pane;
+                }
+                if let Some(pane) = self.active_pane {
                     Self::push_control(
                         &mut self.events,
                         ControlEvent::ActivePaneChanged { tab: *target, pane },
@@ -4944,6 +4980,12 @@ impl Runtime for HerdrRuntime {
                 Self::push_control(
                     &mut self.events,
                     ControlEvent::ActiveTabChanged { tab: *target },
+                );
+                tracing::info!(
+                    target: "muxterm::navigation",
+                    tab = %target,
+                    pane = ?self.active_pane,
+                    "tab switch applied"
                 );
                 // tab 切换也是本地 focus edge：新 active pane 获得 control intent。
                 if let Some(pane) = self.active_pane {
@@ -5411,6 +5453,71 @@ impl HerdrRuntime {
     }
 }
 
+#[cfg(test)]
+mod tab_input_regression {
+    use super::*;
+
+    // 两个回包都由内存通道控制。不需要 Unix socket、sshd 或真实窗口。
+    #[test]
+    fn switch_does_not_wait_for_input_or_restore_the_old_pane_without_a_layout() {
+        let mut rt = HerdrRuntime::new(
+            Arc::new(HerdrSession::new("muxterm-test-tab-input", "unused")),
+            "w1",
+        );
+        let (focus, focused) = mpsc::channel();
+        rt.focus_tx = Some(focus);
+        let (entered, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        rt.input_writer = Some(
+            InputWriter::start(move |_, _| {
+                entered.send(()).unwrap();
+                held.recv_timeout(Duration::from_secs(3))
+                    .expect("input should still be in flight when the tab switches");
+                Ok(())
+            })
+            .unwrap(),
+        );
+        rt.status = BackendStatus::Connected;
+        for n in 1..=2 {
+            let (tab, pane) = (TabId(n), PaneId(n));
+            let wire = format!("w1:p{n}");
+            rt.tabs.push(TabInfo {
+                id: tab,
+                name: n.to_string(),
+                active: n == 1,
+            });
+            rt.tab_to_herdr_tab.insert(tab, format!("w1:t{n}"));
+            rt.panes.push(PaneInfo {
+                id: pane,
+                tab,
+                active: n == 1,
+                title: String::new(),
+                cols: 80,
+                rows: 24,
+            });
+            rt.pane_to_herdr_pane.insert(pane, wire.clone());
+            let mut slot = PaneStreamSlot::new(pane, wire, StreamMode::Control);
+            slot.state = SlotState::Starting;
+            rt.stream_slots.insert(pane, slot);
+        }
+        rt.active_pane = Some(PaneId(1));
+        rt.active_tab = Some(TabId(1));
+        assert!(rt.try_queue_input(PaneId(1), b"x", false).unwrap());
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            rt.execute(&Task::SwitchTab { target: TabId(2) }).unwrap(),
+            TaskOutcome::Done
+        );
+        assert_eq!(focused.try_recv().unwrap().id, "w1:t2");
+        assert_eq!(rt.active_pane, Some(PaneId(2)));
+        assert!(rt.try_queue_input(PaneId(1), b"stale hover", true).unwrap());
+        rt.enforce_focus_pin();
+        assert_eq!(rt.active_tab, Some(TabId(2)));
+        assert!(focused.try_recv().is_err());
+        release.send(()).unwrap();
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -5482,25 +5589,22 @@ mod tests {
     fn write_raw_plan_routes_keys_and_text_through_the_api_socket() {
         assert_eq!(
             HerdrRuntime::write_raw_plan(&[0x01]),
-            WriteRawPlan::Keys(vec!["ctrl+a".into()])
+            Some(ApiInput::Keys(vec!["ctrl+a".into()]))
         );
         assert_eq!(
             HerdrRuntime::write_raw_plan(b"\x1bf"),
-            WriteRawPlan::Keys(vec!["alt+f".into()])
+            Some(ApiInput::Keys(vec!["alt+f".into()]))
         );
         assert_eq!(
             HerdrRuntime::write_raw_plan(b"echo hi"),
-            WriteRawPlan::Text("echo hi".into())
+            Some(ApiInput::Text("echo hi".into()))
         );
         assert_eq!(
             HerdrRuntime::write_raw_plan(b"\x1b[A"),
-            WriteRawPlan::Text("\x1b[A".into())
+            Some(ApiInput::Text("\x1b[A".into()))
         );
-        assert_eq!(
-            HerdrRuntime::write_raw_plan(&[0xff, 0xfe]),
-            WriteRawPlan::Raw
-        );
-        assert_eq!(HerdrRuntime::write_raw_plan(&[]), WriteRawPlan::Raw);
+        assert_eq!(HerdrRuntime::write_raw_plan(&[0xff, 0xfe]), None);
+        assert_eq!(HerdrRuntime::write_raw_plan(&[]), None);
     }
 
     /// 大粘贴分片不能拆坏 UTF-8。

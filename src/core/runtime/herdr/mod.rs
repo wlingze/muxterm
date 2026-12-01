@@ -11,6 +11,7 @@
 mod channel;
 pub mod events;
 pub mod forward;
+mod input;
 mod locale;
 pub mod mutation;
 pub mod observe;
