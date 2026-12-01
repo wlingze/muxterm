@@ -19,6 +19,7 @@ pub mod selection_menu_view;
 pub mod settings;
 mod settings_controls;
 mod settings_managers;
+mod settings_versions;
 pub mod settings_window;
 pub mod sidebar;
 pub mod sidebar_view;

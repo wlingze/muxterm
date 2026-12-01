@@ -526,6 +526,132 @@ impl ClientUpdateStatus {
     }
 }
 
+/// 设置页版本切换阶段。
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientVersionPhase {
+    Idle,
+    Loading,
+    Ready,
+    Downloading,
+    Verifying,
+    Extracting,
+    Installing,
+    Installed,
+    Restarting,
+    Failed,
+}
+
+impl ClientVersionPhase {
+    pub fn is_busy(self) -> bool {
+        matches!(
+            self,
+            Self::Loading
+                | Self::Downloading
+                | Self::Verifying
+                | Self::Extracting
+                | Self::Installing
+                | Self::Restarting
+        )
+    }
+}
+
+/// 下载进度（Core 边下载边更新）。
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientVersionProgress {
+    pub received: u64,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub percent: Option<u8>,
+}
+
+/// 版本列表里的一行。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientReleaseInfo {
+    pub version: String,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub prerelease: bool,
+    #[serde(default)]
+    pub is_current: bool,
+    #[serde(default)]
+    pub is_latest: bool,
+    #[serde(default)]
+    pub has_asset: bool,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_size: Option<u64>,
+}
+
+/// Core 汇报的版本切换状态。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientVersionStatus {
+    #[serde(default)]
+    pub supported: bool,
+    pub current_version: String,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    pub phase: ClientVersionPhase,
+    #[serde(default)]
+    pub active_version: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub progress: ClientVersionProgress,
+    #[serde(default)]
+    pub install_dir: String,
+    #[serde(default)]
+    pub restart_command: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub releases: Vec<ClientReleaseInfo>,
+}
+
+impl Default for ClientVersionStatus {
+    fn default() -> Self {
+        Self {
+            supported: cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            current_version: crate::update::BUILD_VERSION.to_string(),
+            installed_version: None,
+            latest_version: None,
+            phase: ClientVersionPhase::Idle,
+            active_version: None,
+            message: None,
+            progress: ClientVersionProgress::default(),
+            install_dir: String::new(),
+            restart_command: None,
+            busy: false,
+            releases: Vec::new(),
+        }
+    }
+}
+
+impl ClientVersionStatus {
+    /// 安装目录里的版本与正在运行的版本不同：重启后才会用上新版本。
+    ///
+    /// 不只看 phase：列表刷新会把 phase 推回 `Ready`，但 VERSION 文件仍然
+    /// 指向刚装好的版本，重启提示不能因此消失。
+    pub fn needs_restart(&self) -> bool {
+        self.phase == ClientVersionPhase::Installed
+            || self.installed_version.as_deref().is_some_and(|installed| {
+                !crate::update::releases::same_version(installed, &self.current_version)
+            })
+    }
+
+    pub fn selected_release(&self, version: Option<&str>) -> Option<&ClientReleaseInfo> {
+        let version = version?;
+        self.releases
+            .iter()
+            .find(|release| release.version == version)
+    }
+}
+
 impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -1635,6 +1761,57 @@ impl CoreBridge {
         let value = Self::discovery_json(|| unsafe {
             ffi::muxterm_update_install_json(self.handle.as_ptr())
         })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 设置页版本列表与安装状态。同时驱动 Core 的版本状态机 poll。
+    pub fn version_status(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_status_json(self.handle.as_ptr())
+        })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 刷新 GitHub releases 列表（异步）。
+    pub fn version_refresh(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_refresh_json(self.handle.as_ptr())
+        })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 安装指定版本（异步）。
+    pub fn version_install(&self, version: &str) -> anyhow::Result<ClientVersionStatus> {
+        let version = cstring(version);
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_install_json(self.handle.as_ptr(), version.as_ptr())
+        })?;
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            let message = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("version install failed")
+                .to_string();
+            anyhow::bail!(message);
+        }
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 重启到刚安装的版本；Core 在 spawn 失败时回滚。
+    pub fn version_restart(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_restart_json(self.handle.as_ptr())
+        })?;
+        if value.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            let message = value
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("version restart failed")
+                .to_string();
+            anyhow::bail!(message);
+        }
         Ok(serde_json::from_value(value["status"].clone())?)
     }
 

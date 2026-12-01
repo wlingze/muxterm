@@ -235,6 +235,12 @@ pub struct GpuiApp {
     ime_deferred: bool,
     /// Core manifest 解析出来的分类与字段。
     pub(crate) settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest,
+    /// 设置页「版本」区块：Core 汇报的列表 / 进度 / 错误。
+    pub(crate) version_status: Option<crate::frontend::utils::corebridge::ClientVersionStatus>,
+    pub(crate) version_selected: Option<String>,
+    pub(crate) version_error: Option<String>,
+    pub(crate) version_restart_deferred: bool,
+    version_polled_at: Option<std::time::Instant>,
     /// 设置草稿：值与 baseline 的差就是 Apply 要提交的 patch。
     pub(crate) settings_draft: crate::frontend::gpui::model::settings::SettingsDraft,
     /// 独立输入框：每个 pane 一份草稿，关窗不清。
@@ -399,6 +405,11 @@ impl GpuiApp {
                 crate::frontend::gpui::model::target_editor::TargetEditorFocus::Path,
             settings_open: false,
             settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest::default(),
+            version_status: None,
+            version_selected: None,
+            version_error: None,
+            version_restart_deferred: false,
+            version_polled_at: None,
             settings_draft: crate::frontend::gpui::model::settings::SettingsDraft::default(),
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
@@ -852,6 +863,9 @@ impl GpuiApp {
         dirty |= self.refresh_attention_if_due();
         dirty |= self.refresh_ports_if_due();
         dirty |= self.poll_image_paste();
+        if self.settings_open {
+            dirty |= self.poll_versions();
+        }
         // 焦点跟着 Core 的 active pane 走：切 tab、分屏、Cmd-[ / Cmd-] 之后
         // 键盘输入必须落在屏幕上真正活动的那个 pane 里，否则用户看到的是
         // 「切了 / 分了但光标不见了、打字没反应」。
@@ -1285,6 +1299,11 @@ impl GpuiApp {
                 crate::frontend::gpui::model::target_editor::TargetEditorFocus::Path,
             settings_open: false,
             settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest::default(),
+            version_status: None,
+            version_selected: None,
+            version_error: None,
+            version_restart_deferred: false,
+            version_polled_at: None,
             settings_draft: crate::frontend::gpui::model::settings::SettingsDraft::default(),
             settings_focus: SettingsFocus::default(),
             settings_edit: None,
@@ -3062,6 +3081,13 @@ impl GpuiApp {
         self.settings_select_all = false;
         self.settings_open = true;
         self.settings_detached = false;
+        // 每次打开设置页都拉一次版本列表；失败时旧列表仍然可读。
+        self.version_status = None;
+        self.version_selected = None;
+        self.version_error = None;
+        self.version_restart_deferred = false;
+        self.version_polled_at = None;
+        self.ensure_version_loaded(cx);
         cx.notify();
     }
 
@@ -3123,6 +3149,9 @@ impl GpuiApp {
 
     pub fn settings_select(&mut self, id: &str, cx: &mut Context<Self>) {
         self.settings_draft.set_selected(Some(id.to_string()));
+        if id == "update" {
+            self.ensure_version_loaded(cx);
+        }
         cx.notify();
     }
 
