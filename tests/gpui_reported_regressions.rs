@@ -52,6 +52,8 @@ fn local_muxterm() -> ExistingRuntime {
         attached: true,
         workspace_id: None,
         path: String::new(),
+        worktree_path: None,
+        branch: String::new(),
     }
 }
 
@@ -128,6 +130,8 @@ fn remote(machine: &str, session: &str) -> ExistingRuntime {
         attached: false,
         workspace_id: None,
         path: String::new(),
+        worktree_path: None,
+        branch: String::new(),
     }
 }
 

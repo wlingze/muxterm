@@ -76,6 +76,8 @@ fn existing(name: &str) -> ExistingRuntime {
         path: String::new(),
         windows: 1,
         attached: false,
+        worktree_path: None,
+        branch: String::new(),
     }
 }
 fn activate(view: &Entity<GpuiApp>, cx: &mut VisualTestContext, title: &str) {
@@ -445,6 +447,8 @@ fn action_menu_matches_the_swift_row_contexts(cx: &mut TestAppContext) {
         session: None,
         workspace_id: None,
         persisted_id: Some("saved".into()),
+        worktree_path: None,
+        branch: String::new(),
     };
     assert_eq!(
         menu(PanelRow::Target {
