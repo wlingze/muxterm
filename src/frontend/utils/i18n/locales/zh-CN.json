@@ -230,6 +230,8 @@
   "window_close_hint": "Ctrl-Q 由窗口管理器关闭窗口",
   "status_connected": "已连接",
   "status_connecting": "连接中",
+  "connect_opening": "正在打开工作区",
+  "connect_connecting": "正在连接…",
   "status_disconnected": "未连接",
   "status_reconnect": "重新连接",
   "status_error": "错误",

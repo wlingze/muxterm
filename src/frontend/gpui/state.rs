@@ -298,6 +298,11 @@ pub struct GpuiApp {
     open_pending: bool,
     /// 打开请求的起始时刻：Core 不回应时用它兜底解卡。
     open_started: Option<std::time::Instant>,
+    /// 连接页标题（正在打开的 workspace / target 名）。
+    open_title: Option<String>,
+    /// 连接页说明（runtime · transport，必要时带路径）：Core 不报阶段，
+    /// 这行就是用户判断「在连哪台机器」的唯一线索。
+    open_detail: Option<String>,
     projects_pending: bool,
     aggregate: Option<crate::frontend::gpui::chrome::panel_view::AggregateKind>,
     /// 侧栏四段的展开状态。
@@ -449,6 +454,8 @@ impl GpuiApp {
             ports_scroll: gpui::ScrollHandle::new(),
             open_pending: false,
             open_started: None,
+            open_title: None,
+            open_detail: None,
             projects_pending: false,
             aggregate: None,
             sidebar_expansion:
@@ -843,7 +850,7 @@ impl GpuiApp {
                         Some(reason) => format!("Open failed: {reason}"),
                         None => "Core rejected the operation; no changes were applied".to_string(),
                     });
-                    self.open_pending = false;
+                    self.clear_open_pending();
                     self.projects_pending = false;
                 } else if self.ports_open {
                     // 端口转发失败（端口被占、SSH workspace 不支持）必须看得见。
@@ -1356,6 +1363,8 @@ impl GpuiApp {
             ports_scroll: gpui::ScrollHandle::new(),
             open_pending: false,
             open_started: None,
+            open_title: None,
+            open_detail: None,
             projects_pending: false,
             aggregate: None,
             sidebar_expansion:
@@ -3168,6 +3177,9 @@ impl GpuiApp {
         }
         self.open_pending = true;
         self.open_started = Some(std::time::Instant::now());
+        self.open_title = Some(config.name.clone());
+        self.open_detail =
+            Some(crate::frontend::gpui::model::quick_connect::QuickConnect::subtitle(&config));
         self.commands.push(ClientCommand::OpenTarget {
             target: self.client_target_with_app_socket(&config),
             intent: crate::frontend::utils::corebridge::ClientOpenIntent::CreateIfMissing,

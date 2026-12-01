@@ -230,6 +230,8 @@
   "window_close_hint": "Ctrl-Q closes the window via the window manager",
   "status_connected": "connected",
   "status_connecting": "connecting",
+  "connect_opening": "Opening workspace",
+  "connect_connecting": "Connecting…",
   "status_disconnected": "disconnected",
   "status_reconnect": "Reconnect",
   "status_error": "error",

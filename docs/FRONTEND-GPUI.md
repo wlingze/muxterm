@@ -492,6 +492,17 @@ FFI：`muxterm_workspace_ports_json`（+`machine_ports` / `forwards`）、
 `split_resize_alone_commits_the_divider_drag`、
 `a_runtime_without_split_resize_stays_frontend_only`。
 
+### 5.12 打开 / 连接中的连接页
+
+对照 Swift 的 `WorkspaceOpeningView`：`open_pending` 期间正文整页换成连接页
+（`chrome/connecting.rs`），画三点脉冲 + 标题（要打开的 workspace 名）+
+说明（`runtime @ transport`；本机 shell 是路径）。面板、终端都被这层盖住，
+Core 返回（成功 / 失败 / 30s 超时）后立刻消失——失败原因仍在面板里显示。
+
+Core 的异步 open 没有阶段回调，所以这里只报「正在连接」，不伪造
+Swift 的 `resolving / ssh / list-sessions / attach / capture` 阶段。
+回归：`opening_a_session_shows_a_connecting_page`。
+
 ## 6. 数据流与线程
 
 ```text
