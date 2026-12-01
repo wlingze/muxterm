@@ -43,6 +43,17 @@ pub enum ClientCommand {
         horizontal: bool,
         size: u16,
     },
+    /// 手动端口转发：本机 listener → `127.0.0.1:target_port`（会话级）。
+    ManualPortForward {
+        workspace_id: String,
+        target_port: u16,
+        allow_lan: bool,
+    },
+    /// 停掉一条手动端口转发。
+    ManualPortStop {
+        workspace_id: String,
+        target_port: u16,
+    },
     ActivateWorkspace(String),
     CloseWorkspace(String),
     /// 用户看到了某个 pane：让 Core 记已读（不改变 Runtime 状态）。
@@ -146,6 +157,39 @@ impl CommandQueue {
                         }
                     };
                 }
+                // 手动端口转发同理：「被拒绝」对用户没用，端口被占/SSH 不
+                // 支持这些原因必须显示出来。
+                if let ClientCommand::ManualPortForward {
+                    workspace_id,
+                    target_port,
+                    allow_lan,
+                } = &command
+                {
+                    return match client.forward_workspace_manual_port(
+                        workspace_id,
+                        *target_port,
+                        *allow_lan,
+                    ) {
+                        Ok(_) => 0,
+                        Err(error) => {
+                            self.last_error = Some(format!("{error:#}"));
+                            -1
+                        }
+                    };
+                }
+                if let ClientCommand::ManualPortStop {
+                    workspace_id,
+                    target_port,
+                } = &command
+                {
+                    return match client.stop_workspace_manual_port(workspace_id, *target_port) {
+                        Ok(_) => 0,
+                        Err(error) => {
+                            self.last_error = Some(format!("{error:#}"));
+                            -1
+                        }
+                    };
+                }
                 dispatch(client, command)
             })
             .collect()
@@ -228,6 +272,21 @@ fn dispatch(client: &FfiClient, command: ClientCommand) -> i32 {
             (Some(workspace_id), None) => client.resize_workspace_client(&workspace_id, cols, rows),
             (None, Some(pane_id)) => client.resize_pane(pane_id, cols, rows),
             (None, None) => client.resize_client(cols, rows),
+        },
+        ClientCommand::ManualPortForward {
+            workspace_id,
+            target_port,
+            allow_lan,
+        } => match client.forward_workspace_manual_port(&workspace_id, target_port, allow_lan) {
+            Ok(_) => 0,
+            Err(_) => -1,
+        },
+        ClientCommand::ManualPortStop {
+            workspace_id,
+            target_port,
+        } => match client.stop_workspace_manual_port(&workspace_id, target_port) {
+            Ok(_) => 0,
+            Err(_) => -1,
         },
         ClientCommand::AttentionViewed {
             workspace_id,
