@@ -157,6 +157,10 @@ int muxterm_workspace_activate(struct MuxtermHandle* h, const char* id);
 int muxterm_workspace_close(struct MuxtermHandle* h, const char* id);
 char* muxterm_workspace_ssh_ports_json(struct MuxtermHandle* h, const char* workspace_id);
 char* muxterm_workspace_ports_json(struct MuxtermHandle* h, const char* workspace_id);
+char* muxterm_workspace_manual_port_forward_json(
+    struct MuxtermHandle* h, const char* workspace_id, uint32_t target_port, bool allow_lan);
+char* muxterm_workspace_manual_port_stop_json(
+    struct MuxtermHandle* h, const char* workspace_id, uint32_t target_port);
 char* muxterm_workspace_ssh_port_forward(
     struct MuxtermHandle* h, const char* workspace_id, uint32_t remote_port);
 char* muxterm_workspace_ssh_port_forward_with_access(
