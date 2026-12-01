@@ -357,6 +357,10 @@ impl Drop for SshTcpPortForward {
 /// 注册表锁等：同一个连接上几十个 pane 同时在开流时，一个慢 forward 会把
 /// 所有 channel open（包括打开 workspace 的 `session.snapshot`）串行堵住，
 /// 用户看到的就是「打开一直转圈，30s 后报 Core rejected」。
+///
+/// UnixSocket（`~/.config/herdr/herdr.sock`、tmux 之类）只在 Unix 上有；
+/// Windows 走 TCP/命名管道，没有这个注册表。
+#[cfg(unix)]
 fn forward_for_path(
     forwards: &std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<SshUnixSocketForward>>>,
     remote_path: &Path,
