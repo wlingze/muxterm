@@ -287,6 +287,7 @@ fn boxed_handle(
             update_config.manifest_url,
         )
         .apply_env_overrides(),
+        version_switcher: crate::update::VersionService::http(),
     }))
 }
 

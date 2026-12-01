@@ -13,7 +13,9 @@
 pub mod install;
 pub mod manifest;
 pub mod platform;
+pub mod releases;
 pub mod service;
+pub mod versions;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,7 +23,9 @@ use std::time::Duration;
 pub use install::{InstallOutcome, InstallTarget, UpdateError};
 pub use manifest::{Asset, Manifest, ManifestError};
 pub use platform::{asset_key, current_asset_key};
+pub use releases::{ReleaseAsset, ReleaseError, ReleaseInfo};
 pub use service::{UpdatePhase, UpdateService, UpdateTransport};
+pub use versions::{RestartCommand, RestartLauncher, VersionPhase, VersionService};
 
 /// 发布清单的稳定下载地址（GitHub 的 `latest` 别名总是指向最新正式版）。
 pub const DEFAULT_MANIFEST_URL: &str =

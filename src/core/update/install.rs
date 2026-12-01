@@ -111,26 +111,58 @@ pub fn download_asset_from(
     url: &str,
     destination: &Path,
 ) -> Result<(), UpdateError> {
+    let actual = download_with_progress(url, destination, &mut |_, _| {})?;
+    let expected = normalize_checksum(&asset.sha256);
+    if expected != actual {
+        let _ = fs::remove_file(destination);
+        return Err(UpdateError::ChecksumMismatch { expected, actual });
+    }
+    Ok(())
+}
+
+/// 流式下载并报告进度，返回下载内容的 SHA-256。
+///
+/// `progress(已接收, 总大小)`：总大小来自 `Content-Length`，服务端没给时
+/// 是 `None`。进度回调只在下载线程里执行，调用方可以做节流。
+pub fn download_with_progress(
+    url: &str,
+    destination: &Path,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<String, UpdateError> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(NETWORK_TIMEOUT))
+        // 4xx/5xx 自己读状态码和响应体，才能把限流/404 变成可读错误。
+        .http_status_as_error(false)
+        .user_agent(concat!("muxterm/", env!("CARGO_PKG_VERSION")))
         .build()
         .into();
     let mut response = agent
         .get(url)
         .call()
         .map_err(|error| UpdateError::Network(error.to_string()))?;
-    if let Some(length) = response.body().content_length() {
+    let status = response.status().as_u16();
+    if status >= 400 {
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        return Err(UpdateError::Network(format!(
+            "HTTP {status}: {}",
+            body.trim().chars().take(240).collect::<String>()
+        )));
+    }
+
+    let total = response.body().content_length();
+    if let Some(length) = total {
         if length > MAX_DOWNLOAD_BYTES {
             return Err(UpdateError::TooLarge(length));
         }
     }
+    progress(0, total);
 
     let mut file = fs::File::create(destination)?;
     let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
+    let mut received: u64 = 0;
     let mut reader = response.body_mut().as_reader();
     let mut buffer = [0u8; 64 * 1024];
     loop {
@@ -138,25 +170,19 @@ pub fn download_asset_from(
         if read == 0 {
             break;
         }
-        total += read as u64;
-        if total > MAX_DOWNLOAD_BYTES {
+        received += read as u64;
+        if received > MAX_DOWNLOAD_BYTES {
             drop(file);
             let _ = fs::remove_file(destination);
-            return Err(UpdateError::TooLarge(total));
+            return Err(UpdateError::TooLarge(received));
         }
         hasher.update(&buffer[..read]);
         file.write_all(&buffer[..read])?;
+        progress(received, total);
     }
     file.flush()?;
     drop(file);
-
-    let actual = hex::encode(hasher.finalize());
-    let expected = normalize_checksum(&asset.sha256);
-    if expected != actual {
-        let _ = fs::remove_file(destination);
-        return Err(UpdateError::ChecksumMismatch { expected, actual });
-    }
-    Ok(())
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// 安装产物在磁盘上的形态。
@@ -217,6 +243,234 @@ pub fn extract_linux_binary(archive: &Path, destination: &Path) -> Result<(), Up
         return Ok(());
     }
     Err(UpdateError::MissingBinary("muxterm".into()))
+}
+
+/// 把整个发布包安全解压到 `destination`。
+///
+/// 只接受普通文件与目录：符号链接、硬链接、设备文件一律跳过。解压路径必须
+/// 落在 `destination` 内；`tar` crate 的 `unpack_in` 会做越界检查，这里再显式
+/// 拒绝绝对路径与 `..`。
+pub fn extract_archive(archive: &Path, destination: &Path) -> Result<(), UpdateError> {
+    use std::path::Component;
+
+    fs::create_dir_all(destination)?;
+    let file = fs::File::open(archive)?;
+    let decoder = flate2::read::GzDecoder::new(file);
+    let mut tar = tar::Archive::new(decoder);
+    let entries = tar
+        .entries()
+        .map_err(|error| UpdateError::Archive(error.to_string()))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|error| UpdateError::Archive(error.to_string()))?;
+        let entry_type = entry.header().entry_type();
+        if !entry_type.is_file() && !entry_type.is_dir() {
+            tracing::warn!(
+                target = "muxterm::update",
+                "跳过安装包里的非普通文件条目（防路径逃逸）"
+            );
+            continue;
+        }
+        let path = entry
+            .path()
+            .map_err(|error| UpdateError::Archive(error.to_string()))?
+            .to_path_buf();
+        if path.is_absolute()
+            || path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(UpdateError::Archive(format!(
+                "安装包包含越界路径: {}",
+                path.display()
+            )));
+        }
+        let unpacked = entry
+            .unpack_in(destination)
+            .map_err(|error| UpdateError::Archive(error.to_string()))?;
+        if !unpacked {
+            return Err(UpdateError::Archive(format!(
+                "安装包条目越界: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// 版本切换的默认安装目录：`~/Applications/Muxterm`。
+///
+/// 测试或自定义安装布局用 `MUXTERM_APP_DIR` 覆盖。
+pub const APP_DIR_ENV: &str = "MUXTERM_APP_DIR";
+
+pub fn default_install_root() -> Result<PathBuf, UpdateError> {
+    if let Some(root) = std::env::var_os(APP_DIR_ENV) {
+        let root = PathBuf::from(root);
+        if root.as_os_str().is_empty() {
+            return Err(UpdateError::UnknownInstallLocation);
+        }
+        return Ok(root);
+    }
+    crate::os::home_dir()
+        .map(|home| home.join("Applications").join("Muxterm"))
+        .ok_or(UpdateError::UnknownInstallLocation)
+}
+
+/// 读取安装目录里记录的版本（`VERSION` 文件）。
+pub fn installed_version(install_root: &Path) -> Option<String> {
+    let raw = fs::read_to_string(install_root.join("VERSION")).ok()?;
+    let version = raw.trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// 备份路径标记。跨进程保留「旧版本在哪」，重启失败时还能回滚。
+pub const BACKUP_FILE: &str = "BACKUP";
+
+/// 读取上次安装留下的备份路径。
+pub fn recorded_backup(install_root: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(install_root.join(BACKUP_FILE)).ok()?;
+    let path = raw.trim();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+fn write_backup_marker(install_root: &Path, backup: Option<&Path>) {
+    let marker = install_root.join(BACKUP_FILE);
+    match backup {
+        Some(backup) => {
+            let _ = fs::write(marker, backup.display().to_string());
+        }
+        None => {
+            let _ = fs::remove_file(marker);
+        }
+    }
+}
+
+/// 把整个发布包安装到目录，旧目录先改名备份；任何一步失败都回滚。
+///
+/// 返回的 `InstallOutcome.path` 是新二进制路径（`<root>/muxterm`）。
+/// 创建与安装目录同级的临时目录，保证后续 rename 不跨文件系统。
+pub fn install_staging_path(install_root: &Path) -> Result<PathBuf, UpdateError> {
+    let parent = install_root
+        .parent()
+        .ok_or(UpdateError::UnknownInstallLocation)?;
+    fs::create_dir_all(parent)?;
+    let staging = parent.join(format!(".Muxterm.staging-{}", install_stamp()));
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_file(&staging);
+    Ok(staging)
+}
+
+pub fn install_linux_directory(
+    archive: &Path,
+    install_root: &Path,
+    version: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    let staging = install_staging_path(install_root)?;
+    if let Err(error) = extract_archive(archive, &staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+    install_extracted_directory(&staging, install_root, version)
+}
+
+/// 把已经解压好的目录装到 `install_root`，旧目录先备份；失败回滚。
+pub fn install_extracted_directory(
+    extracted: &Path,
+    install_root: &Path,
+    version: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    let parent = install_root
+        .parent()
+        .ok_or(UpdateError::UnknownInstallLocation)?;
+    fs::create_dir_all(parent)?;
+    let backup = parent.join(format!("Muxterm.backup-{}", install_stamp()));
+    let binary = extracted.join("muxterm");
+    if !binary.is_file() {
+        let _ = fs::remove_dir_all(extracted);
+        return Err(UpdateError::MissingBinary("muxterm".into()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = fs::metadata(&binary)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&binary, permissions)?;
+    }
+    if let Err(error) = fs::write(extracted.join("VERSION"), format!("{version}\n")) {
+        let _ = fs::remove_dir_all(extracted);
+        return Err(UpdateError::Io(error));
+    }
+
+    let had_old = install_root.exists();
+    if had_old {
+        if let Err(error) = fs::rename(install_root, &backup) {
+            let _ = fs::remove_dir_all(extracted);
+            return Err(UpdateError::Io(error));
+        }
+    }
+    let rollback = |error: UpdateError| -> UpdateError {
+        let _ = fs::remove_dir_all(extracted);
+        if had_old {
+            let _ = fs::rename(&backup, install_root);
+        }
+        error
+    };
+    if let Err(error) = fs::rename(extracted, install_root) {
+        return Err(rollback(UpdateError::Io(error)));
+    }
+    // 版本标记写入失败也视为安装失败：否则 UI 会显示新版本、磁盘上却没有标记。
+    if let Err(error) = fs::write(install_root.join("VERSION"), format!("{version}\n")) {
+        let _ = fs::remove_dir_all(install_root);
+        return Err(rollback(UpdateError::Io(error)));
+    }
+    write_backup_marker(install_root, had_old.then_some(backup.as_path()));
+
+    Ok(InstallOutcome {
+        version: version.to_string(),
+        path: install_root.join("muxterm"),
+        backup: had_old.then_some(backup),
+    })
+}
+
+/// 回滚一次版本切换：当前目录挪走，备份目录换回来。
+pub fn rollback_linux_install(install_root: &Path, backup: &Path) -> Result<(), UpdateError> {
+    if !backup.exists() {
+        return Err(UpdateError::Command(format!(
+            "备份目录不存在: {}",
+            backup.display()
+        )));
+    }
+    let failed = install_root.with_file_name(format!("Muxterm.failed-{}", install_stamp()));
+    let had_current = install_root.exists();
+    if had_current {
+        fs::rename(install_root, &failed)?;
+    }
+    match fs::rename(backup, install_root) {
+        Ok(()) => {
+            let _ = fs::remove_dir_all(&failed);
+            // 旧版本自己的标记里可能还有更早的备份；不让它指回刚清掉的目录。
+            let _ = fs::remove_file(install_root.join(BACKUP_FILE));
+            Ok(())
+        }
+        Err(error) => {
+            if had_current {
+                let _ = fs::rename(&failed, install_root);
+            }
+            Err(UpdateError::Io(error))
+        }
+    }
+}
+
+fn install_stamp() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // 并行安装（测试 / 未来多 profile）可能在同一毫秒取时间戳；
+    // 再加一个进程内序号，避免 staging / backup 目录重名。
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or_default();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{millis}-{sequence}", std::process::id())
 }
 
 /// 当前平台一键更新时要替换的目标。
@@ -711,6 +965,125 @@ mod tests {
             | Err(UpdateError::UnsupportedFormat(_)) => {}
             Err(other) => panic!("不该出现的失败: {other}"),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn release_archive(dir: &Path, name: &str, body: &[u8], include_binary: bool) -> PathBuf {
+        let archive_path = dir.join(name);
+        let file = fs::File::create(&archive_path).unwrap();
+        let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        if include_binary {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, "muxterm", body).unwrap();
+        }
+        let mut readme = tar::Header::new_gnu();
+        readme.set_size(5);
+        readme.set_mode(0o644);
+        readme.set_cksum();
+        builder
+            .append_data(&mut readme, "README.txt", &b"hello"[..])
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap();
+        archive_path
+    }
+
+    #[test]
+    fn installs_the_whole_directory_and_keeps_the_old_version() {
+        let dir = temp_dir("dir-install");
+        let root = dir.join("Applications").join("Muxterm");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("muxterm"), b"old-binary").unwrap();
+        fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        let archive = release_archive(&dir, "v2.tar.gz", b"new-binary", true);
+
+        let outcome = install_linux_directory(&archive, &root, "v2.0.0").unwrap();
+        assert_eq!(outcome.version, "v2.0.0");
+        assert_eq!(fs::read(root.join("muxterm")).unwrap(), b"new-binary");
+        assert_eq!(installed_version(&root).as_deref(), Some("v2.0.0"));
+        let backup = outcome.backup.expect("旧版本必须备份");
+        assert_eq!(fs::read(backup.join("muxterm")).unwrap(), b"old-binary");
+        assert_eq!(installed_version(&backup).as_deref(), Some("v1.0.0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_binary_keeps_the_previous_install_untouched() {
+        let dir = temp_dir("dir-install-missing");
+        let root = dir.join("Applications").join("Muxterm");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("muxterm"), b"old-binary").unwrap();
+        let archive = release_archive(&dir, "v2.tar.gz", b"x", false);
+
+        let error = install_linux_directory(&archive, &root, "v2.0.0").unwrap_err();
+        assert!(matches!(error, UpdateError::MissingBinary(_)));
+        assert_eq!(fs::read(root.join("muxterm")).unwrap(), b"old-binary");
+        assert!(
+            !dir.join("Applications")
+                .read_dir()
+                .unwrap()
+                .any(|entry| entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("Muxterm.backup-")),
+            "失败前不能留下备份目录"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_restores_the_previous_directory() {
+        let dir = temp_dir("dir-rollback");
+        let root = dir.join("Applications").join("Muxterm");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("muxterm"), b"old-binary").unwrap();
+        fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        let archive = release_archive(&dir, "v2.tar.gz", b"new-binary", true);
+        let outcome = install_linux_directory(&archive, &root, "v2.0.0").unwrap();
+        let backup = outcome.backup.unwrap();
+
+        rollback_linux_install(&root, &backup).unwrap();
+        assert_eq!(fs::read(root.join("muxterm")).unwrap(), b"old-binary");
+        assert_eq!(installed_version(&root).as_deref(), Some("v1.0.0"));
+        assert!(!backup.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_extraction_skips_links_and_keeps_regular_files() {
+        let dir = temp_dir("dir-extract");
+        let archive = dir.join("bundle.tar.gz");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            let payload = b"binary";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "sub/muxterm", &payload[..])
+                .unwrap();
+
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            link.set_mode(0o777);
+            link.set_cksum();
+            builder
+                .append_link(&mut link, "escape", "../../etc/passwd")
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let out = dir.join("out");
+        extract_archive(&archive, &out).unwrap();
+        assert_eq!(fs::read(out.join("sub/muxterm")).unwrap(), b"binary");
+        assert!(!out.join("escape").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
