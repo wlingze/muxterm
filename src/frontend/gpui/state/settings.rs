@@ -334,4 +334,227 @@ impl GpuiApp {
         cx.notify();
         Ok(())
     }
+
+    /// 预览渲染入口（截图 / 无头验收）：不连 Core，直接注入版本状态。
+    #[cfg(feature = "test-harness")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_version_settings(
+        &mut self,
+        manifest: &serde_json::Value,
+        values: &serde_json::Value,
+        status: crate::frontend::utils::corebridge::ClientVersionStatus,
+        selected: Option<&str>,
+        error: Option<&str>,
+        dark: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme = if dark {
+            crate::frontend::gpui::theme::Theme::dark()
+        } else {
+            crate::frontend::gpui::theme::Theme::default()
+        };
+        self.open_settings(manifest, values, cx);
+        self.settings_select("update", cx);
+        self.version_status = Some(status);
+        self.version_selected = selected.map(str::to_string);
+        self.version_error = error.map(str::to_string);
+        self.version_restart_deferred = false;
+        self.version_polled_at = Some(std::time::Instant::now());
+        cx.notify();
+    }
+
+    /// 当前版本切换状态（设置页「版本」区块的数据源）。
+    pub fn version_status(
+        &self,
+    ) -> Option<&crate::frontend::utils::corebridge::ClientVersionStatus> {
+        self.version_status.as_ref()
+    }
+
+    /// 用户当前选中的版本 tag。
+    pub fn selected_version(&self) -> Option<&str> {
+        self.version_selected.as_deref()
+    }
+
+    /// 最近一次版本操作的错误（Core 后台错误也会同步到这里）。
+    pub fn version_error_message(&self) -> Option<&str> {
+        self.version_error.as_deref()
+    }
+
+    pub fn version_select(&mut self, version: &str, cx: &mut Context<Self>) {
+        self.version_selected = Some(version.to_string());
+        self.version_error = None;
+        cx.notify();
+    }
+
+    /// 首次打开设置页的「版本」区块时加载列表。
+    pub fn ensure_version_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.version_status.as_ref().is_some_and(|status| {
+            status.phase != crate::frontend::utils::corebridge::ClientVersionPhase::Idle
+        }) {
+            return;
+        }
+        self.refresh_versions(cx);
+    }
+
+    /// 用户点「刷新」：重新拉 GitHub releases。
+    pub fn refresh_versions(&mut self, cx: &mut Context<Self>) {
+        let Some(pump) = self.pump.as_ref() else {
+            self.version_error = Some("Core is not connected".into());
+            cx.notify();
+            return;
+        };
+        match pump.client().version_refresh() {
+            Ok(status) => {
+                self.apply_version_status(status);
+                self.version_error = None;
+            }
+            Err(error) => self.version_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// 安装当前选中的版本；下载与校验在 Core 后台线程执行。
+    pub fn install_selected_version(&mut self, cx: &mut Context<Self>) {
+        if self
+            .version_status
+            .as_ref()
+            .is_some_and(|status| status.busy)
+        {
+            self.version_error = Some(crate::frontend::utils::i18n::tr(
+                crate::frontend::utils::i18n::TextKey::VersionBusy,
+            ));
+            cx.notify();
+            return;
+        }
+        self.version_restart_deferred = false;
+        let Some(version) = self.version_selected.clone() else {
+            self.version_error = Some(crate::frontend::utils::i18n::tr(
+                crate::frontend::utils::i18n::TextKey::VersionNoAsset,
+            ));
+            cx.notify();
+            return;
+        };
+        let Some(pump) = self.pump.as_ref() else {
+            self.version_error = Some("Core is not connected".into());
+            cx.notify();
+            return;
+        };
+        match pump.client().version_install(&version) {
+            Ok(status) => {
+                self.apply_version_status(status);
+                self.version_error = None;
+            }
+            Err(error) => self.version_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// 用户选择「稍后」：收起重启提示，但保留已安装状态。
+    pub fn defer_version_restart(&mut self, cx: &mut Context<Self>) {
+        self.version_restart_deferred = true;
+        cx.notify();
+    }
+
+    /// 重启到已安装版本；spawn 失败由 Core 回滚并返回错误。
+    pub fn restart_version(&mut self, cx: &mut Context<Self>) {
+        let Some(pump) = self.pump.as_ref() else {
+            self.version_error = Some("Core is not connected".into());
+            cx.notify();
+            return;
+        };
+        match pump.client().version_restart() {
+            Ok(status) => {
+                self.apply_version_status(status);
+                // 新进程已经起来了；当前进程退出，由新版本接手。
+                self.quit_requested = true;
+            }
+            Err(error) => self.version_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// 设置页打开期间轮询 Core 版本状态。返回是否有可见变化。
+    pub fn poll_versions(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let busy = self
+            .version_status
+            .as_ref()
+            .is_some_and(|status| status.busy || status.phase.is_busy());
+        let interval = if busy {
+            std::time::Duration::from_millis(100)
+        } else {
+            std::time::Duration::from_secs(1)
+        };
+        if self
+            .version_polled_at
+            .is_some_and(|last| now.duration_since(last) < interval)
+        {
+            return false;
+        }
+        let Some(pump) = self.pump.as_ref() else {
+            return false;
+        };
+        self.version_polled_at = Some(now);
+        let status = match pump.client().version_status() {
+            Ok(status) => status,
+            Err(error) => {
+                self.version_error = Some(error.to_string());
+                return true;
+            }
+        };
+        let changed = self.version_status.as_ref() != Some(&status);
+        self.apply_version_status(status);
+        changed
+    }
+
+    fn apply_version_status(
+        &mut self,
+        status: crate::frontend::utils::corebridge::ClientVersionStatus,
+    ) {
+        use crate::frontend::utils::corebridge::ClientVersionPhase;
+        if status.phase == ClientVersionPhase::Failed {
+            self.version_error = status.message.clone();
+        } else if !status.busy {
+            self.version_error = None;
+        }
+        let selection_valid = self.version_selected.as_deref().is_some_and(|selected| {
+            status
+                .releases
+                .iter()
+                .any(|release| release.version == selected)
+        });
+        if !selection_valid {
+            self.version_selected = status
+                .latest_version
+                .clone()
+                .filter(|latest| {
+                    status
+                        .releases
+                        .iter()
+                        .any(|release| &release.version == latest && release.has_asset)
+                })
+                .or_else(|| {
+                    status
+                        .releases
+                        .iter()
+                        .find(|release| release.has_asset && !release.is_current)
+                        .map(|release| release.version.clone())
+                })
+                .or_else(|| {
+                    status
+                        .releases
+                        .iter()
+                        .find(|release| release.has_asset)
+                        .map(|release| release.version.clone())
+                })
+                .or_else(|| {
+                    status
+                        .releases
+                        .first()
+                        .map(|release| release.version.clone())
+                });
+        }
+        self.version_status = Some(status);
+    }
 }

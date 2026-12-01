@@ -77,7 +77,8 @@ impl GpuiApp {
         )
     }
 
-    pub(crate) fn render_settings_content(
+    #[doc(hidden)]
+    pub fn render_settings_content(
         &self,
         _window: &mut gpui::Window,
         cx: &mut gpui::Context<Self>,
@@ -399,6 +400,10 @@ fn category_page(
     for (group, rows) in groups {
         sections.push(section_heading(group.title(), theme));
         sections.push(controls::card(theme, rows));
+    }
+    if category.id == "update" {
+        sections.push(section_heading(&tr(TextKey::SettingsVersion), theme));
+        sections.push(super::settings_versions::version_section(app, theme, cx));
     }
     sections.extend(managers);
     page_shell(
