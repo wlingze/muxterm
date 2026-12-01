@@ -458,6 +458,24 @@ OSC 8 的 URI 存在 `Grid` 的链接表里，格子只存 `u16` 下标（滚回
 - 轮询：面板打开 1.5s，关着 5s（只为徽标和 toast）；Core 侧另有 2s 扫描节流。
 - Info 仍在菜单栏 `About Muxterm` 与命令面板，不再由状态点打开。
 
+面板分三段，解决「归属不到就整页空白」：
+
+1. **转发**（`forwards`）：面板底部填端口 + 选 `127.0.0.1` / `0.0.0.0`（默认
+   loopback，`0.0.0.0` = 局域网可见），Enter 或「转发」提交。Core 用
+   `forward::ManualForward` 在本机起 listener，把 TCP 代理到
+   `127.0.0.1:<port>`；目标端口被服务自己占着时换临时端口，行里显示
+   `目标 → 绑定:真实端口`，Open/Copy 都走真实端口。**会话级**：关掉 app 就没了
+   （不写 `config.toml`）。SSH workspace 明确拒绝 —— 本机 listener 转发不到远端，
+   那是 `forward_ssh_port` 的职责，静默成功只会让用户以为「已经绑出来了」。
+2. **按 tab 分组**（`ports`）：进程树归属出来的本工作区端口。
+3. **本机端口**（`machine_ports`）：归属不到任何 pane 的监听（daemonize、
+   父进程已退出）。归属为空但有本机端口时，先显示一行说明
+   （`PortsUnattributed`），再列本机端口。转发自己的 listener 不在这里重复出现。
+
+徽标只数归属到本 workspace 的端口；本机端口与转发不参与 toast。
+FFI：`muxterm_workspace_ports_json`（+`machine_ports` / `forwards`）、
+`muxterm_workspace_manual_port_forward_json`、`muxterm_workspace_manual_port_stop_json`。
+
 ### 5.11 分隔条拖动只在前端预览，松手写回后端
 
 拖动过程中只改 `pane_ratio_overrides`（不碰 Core、不发 PTY resize），松手才提交

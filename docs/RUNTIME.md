@@ -205,7 +205,17 @@ fn pane_process_roots(&self) -> Vec<(PaneId, TabId, u32)>;
 `core::os::local_port_snapshot()` 采集本机事实（unix：`lsof -nP -iTCP -sTCP:LISTEN`，
 缺 `lsof` 时退 `ss -ltnpH` + `ps -eo pid=,ppid=`；Windows：`netstat -ano` + `tasklist`
 + `Win32_Process`）。`Muxterm::refresh_workspace_ports()` 2s 节流、后台线程扫描，
-SSH 工作区跳过（远端端口走已有的 `ssh_ports` 转发通道）。
+SSH 工作区的 `pane_process_roots` 是空（远端 pid 在本机没有意义）。
+
+`ports::scan_ports()` 一次扫描出两份数据：`attributed`（撞到 pane 根的端口）和
+`machine`（其余本机监听）。**pane 根为空也照扫**：归属断链（服务被 daemonize、
+父进程退出）时前端仍然要列得出端口，否则面板就是一句「没有服务」而机器上跑着一堆。
+
+`core::forward::ManualForward` 是手动转发：在 `127.0.0.1` / `0.0.0.0` 上起 listener，
+TCP 代理到 `127.0.0.1:<port>`。目标端口被服务自己占着时换临时端口——`SO_REUSEADDR`
+允许 `0.0.0.0:p` 与 `127.0.0.1:p` 同时绑上，那样会形成一个转发到自己的环，所以启动
+前先 `port_is_free(p)` 探测，占着就直接换端口。转发是会话级（`Muxterm::manual_port_forwards`），
+`close_workspace` 一并丢弃。
 
 ### 3.3 Runtime 权威 agent 状态
 
