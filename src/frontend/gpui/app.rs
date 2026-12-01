@@ -248,6 +248,7 @@ impl Render for GpuiApp {
                                     .child(self.render_pane_interaction_overlay(&theme, cx))
                                     .children(self.render_pane_menu(area, cx))
                                     .children(self.render_panel(window, cx))
+                                    .children(self.render_connecting(&theme))
                                     .children(self.render_composer(cx))
                                     .children(self.render_settings(window, cx))
                                     .when(!self.settings_project_editor, |element| {

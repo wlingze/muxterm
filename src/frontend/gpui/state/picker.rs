@@ -370,6 +370,9 @@ impl GpuiApp {
         if self.open_pending {
             return;
         }
+        // 连接页要显示「在打开什么」：先取标题/说明，match 会把 row 拆开。
+        let title = row.title();
+        let detail = row.detail();
         match row {
             PanelRow::Aggregate(kind) => {
                 self.select_aggregate(kind, cx);
@@ -401,6 +404,8 @@ impl GpuiApp {
                 self.queue_panel_candidate(
                     ClientCandidateRef::Project { project_id },
                     ClientOpenIntent::CreateIfMissing,
+                    title,
+                    detail,
                     cx,
                 );
             }
@@ -425,7 +430,13 @@ impl GpuiApp {
                     workspace_id: config.workspace_id,
                     worktree_path: config.worktree_path,
                 };
-                self.queue_panel_candidate(ClientCandidateRef::Existing { identity }, intent, cx);
+                self.queue_panel_candidate(
+                    ClientCandidateRef::Existing { identity },
+                    intent,
+                    title,
+                    detail,
+                    cx,
+                );
             }
             PanelRow::Action(action) => self.navigate_picker(action, cx),
             // 分组标题 / 状态说明不是动作行。
@@ -436,6 +447,8 @@ impl GpuiApp {
         &mut self,
         candidate: ClientCandidateRef,
         intent: ClientOpenIntent,
+        title: String,
+        detail: Option<String>,
         cx: &mut Context<Self>,
     ) {
         self.commands.push(ClientCommand::OpenCandidate {
@@ -448,6 +461,8 @@ impl GpuiApp {
         });
         self.open_pending = true;
         self.open_started = Some(std::time::Instant::now());
+        self.open_title = Some(title);
+        self.open_detail = detail;
         self.panel.picker.error = None;
         cx.notify();
     }
@@ -897,16 +912,19 @@ impl GpuiApp {
             .open_started
             .is_some_and(|started| started.elapsed() > OPEN_TIMEOUT)
         {
-            self.open_pending = false;
-            self.open_started = None;
+            self.clear_open_pending();
             self.panel.picker.error = Some("Open timed out; Core did not answer".into());
             return true;
         }
         match pump.client().poll_open(true) {
             Ok(None) => {}
             Ok(Some(workspace)) => {
+                // 这里 `pump` 还借着 `self.pump`：不调 `&mut self` 的方法，
+                // 只清字段。
                 self.open_pending = false;
                 self.open_started = None;
+                self.open_title = None;
+                self.open_detail = None;
                 // 用户主动重新打开同一个 target：撤销关闭墓碑。
                 self.closed_workspaces.remove(&workspace.id);
                 if let Err(error) = pump.sync_view_store(&mut self.store) {
@@ -921,8 +939,7 @@ impl GpuiApp {
                 dirty = true;
             }
             Err(error) => {
-                self.open_pending = false;
-                self.open_started = None;
+                self.clear_open_pending();
                 self.panel.picker.error = Some(format!("Open failed: {error}"));
                 dirty = true;
             }
@@ -931,6 +948,42 @@ impl GpuiApp {
     }
     pub fn panel_operation_pending(&self) -> bool {
         self.open_pending || self.projects_pending
+    }
+
+    /// 连接页用：打开请求是否在跑。
+    pub(crate) fn open_in_progress(&self) -> bool {
+        self.open_pending
+    }
+
+    /// 连接页用：标题 + 说明。
+    pub(crate) fn open_progress(&self) -> Option<(&str, &str)> {
+        Some((
+            self.open_title.as_deref()?,
+            self.open_detail.as_deref().unwrap_or(""),
+        ))
+    }
+
+    /// 打开结束（成功 / 失败 / 超时）：连接页与超时计时一起清掉。
+    pub(crate) fn clear_open_pending(&mut self) {
+        self.open_pending = false;
+        self.open_started = None;
+        self.open_title = None;
+        self.open_detail = None;
+    }
+
+    /// 验收测试用：模拟 Core 已返回，连接页应当消失。
+    #[doc(hidden)]
+    pub fn finish_open_for_tests(&mut self) {
+        self.clear_open_pending();
+    }
+
+    /// 验收测试用：连接页标题与说明（没在打开时为 None）。
+    #[doc(hidden)]
+    pub fn open_progress_for_tests(&self) -> Option<(String, String)> {
+        Some((
+            self.open_title.clone()?,
+            self.open_detail.clone().unwrap_or_default(),
+        ))
     }
 
     pub(super) fn workspace_target(&self, id: &str) -> Option<TargetConfig> {
@@ -1155,6 +1208,11 @@ impl GpuiApp {
         let config = TargetConfig::new("local", TargetRuntime::Shell, TargetTransport::Local, path);
         self.open_pending = true;
         self.open_started = Some(std::time::Instant::now());
+        self.open_title = Some(
+            crate::frontend::utils::i18n::tr(crate::frontend::utils::i18n::TextKey::PlainShell)
+                .to_string(),
+        );
+        self.open_detail = Some(config.path.clone());
         self.commands.push(ClientCommand::OpenTarget {
             target: self.client_target_with_app_socket(&config),
             intent: ClientOpenIntent::CreateIfMissing,

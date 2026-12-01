@@ -458,6 +458,8 @@ define_text_keys! {
     SplitPaneVerticalDetail => "split_pane_vertical_detail",
     Ssh => "ssh",
     SshHosts => "ssh_hosts",
+    ConnectOpening => "connect_opening",
+    ConnectConnecting => "connect_connecting",
     StatusConnected => "status_connected",
     StatusConnecting => "status_connecting",
     StatusDisconnected => "status_disconnected",

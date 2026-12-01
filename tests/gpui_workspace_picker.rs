@@ -511,3 +511,46 @@ fn confirm_step_renders_runtime_toggle_and_takes_clicks(cx: &mut TestAppContext)
         })
     });
 }
+
+/// 对照 Swift 的 `WorkspaceOpeningView`：打开期间正文换成连接页。
+/// SSH 握手慢的时候，停在原页面会让人以为「点回车没反应」。
+#[gpui::test]
+fn opening_a_session_shows_a_connecting_page(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    open(&view, cx);
+    activate(&view, cx, "Open");
+    activate(&view, cx, "ryzen");
+    cx.update(|_, cx| {
+        view.update(cx, |app, _| {
+            app.set_host_sessions_for_tests(vec![existing("found")])
+        })
+    });
+    assert!(
+        cx.debug_bounds("connect-progress").is_none(),
+        "还没开始打开时不能有连接页"
+    );
+
+    activate(&view, cx, "found");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connect-progress").is_some(),
+        "打开中必须画出整页提示"
+    );
+    assert!(cx.debug_bounds("connect-progress-title").is_some());
+    assert!(cx.debug_bounds("connect-progress-detail").is_some());
+    let (title, detail) = cx
+        .update(|_, cx| view.update(cx, |app, _| app.open_progress_for_tests()))
+        .expect("连接页要有标题");
+    assert_eq!(title, "found");
+    assert!(detail.contains("ryzen"), "说明要带上目标机器：{detail}");
+
+    // Core 返回（这里直接模拟结束）：连接页必须消失，不能停在连接中。
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.finish_open_for_tests();
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connect-progress").is_none());
+}
