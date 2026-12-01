@@ -207,6 +207,46 @@ pub unsafe extern "C" fn muxterm_execute_workspace(
     .unwrap_or(-1)
 }
 
+/// Submit interactive input to an explicit pane. Unlike `send_input`, success
+/// means accepted for delivery. `1` means backpressure: no bytes were accepted.
+/// `hover` is only for replaceable, unpressed pointer motion.
+///
+/// # Safety
+/// `h` is exclusively owned; `workspace_id` and `data[..len]` are valid.
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_workspace_try_queue_input(
+    h: *mut MuxtermHandle,
+    workspace_id: *const c_char,
+    pane_id: u32,
+    data: *const u8,
+    len: usize,
+    quiet: bool,
+    hover: bool,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() || data.is_null() { return -1; }
+        let Some(id) = cstr_opt(workspace_id) else { return -1 };
+        let id = parse_workspace_id(&id);
+        let handle = &mut *h;
+        let Some(ws) = handle.pool_mut().get_mut(&id) else { return -1 };
+        let Some(pane) = resolve_c_io_pane(pane_id, ws) else { return -1 };
+        let bytes = std::slice::from_raw_parts(data, len);
+        match ws.runtime_mut().try_queue_input(pane, bytes, hover) {
+            Ok(true) => {
+                if !quiet && !hover {
+                    handle.activity.attention.on_user_input_bytes(&id.replica_id(), pane.0, bytes);
+                }
+                0
+            }
+            Ok(false) => 1,
+            Err(_) => {
+                tracing::warn!(target: "muxterm::input", pane = %pane, "interactive input rejected");
+                -1
+            }
+        }
+    })).unwrap_or(-1)
+}
+
 /// Write raw bytes to a pane in a specific Core-owned workspace without
 /// changing the pool's active workspace.
 ///

@@ -67,6 +67,7 @@ pub use super::functions::task::{
     muxterm_workspace_report_pane_colours, muxterm_workspace_resize_client,
     muxterm_workspace_resize_pane, muxterm_workspace_resize_pane_axis,
     muxterm_workspace_send_input, muxterm_workspace_send_input_quiet,
+    muxterm_workspace_try_queue_input,
 };
 pub use super::functions::transport::{
     muxterm_discover_sessions_json, muxterm_discover_ssh_hosts_json,

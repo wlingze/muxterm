@@ -194,6 +194,8 @@ int muxterm_send_input(struct MuxtermHandle* h, uint32_t pane_id, const uint8_t*
 int muxterm_send_input_quiet(struct MuxtermHandle* h, uint32_t pane_id, const uint8_t* data, size_t len);
 int muxterm_workspace_send_input(struct MuxtermHandle* h, const char* workspace_id, uint32_t pane_id, const uint8_t* data, size_t len);
 int muxterm_workspace_send_input_quiet(struct MuxtermHandle* h, const char* workspace_id, uint32_t pane_id, const uint8_t* data, size_t len);
+// Interactive: 0 accepted, 1 retry later (not accepted), -1 rejected.
+int muxterm_workspace_try_queue_input(struct MuxtermHandle* h, const char* workspace_id, uint32_t pane_id, const uint8_t* data, size_t len, bool quiet, bool hover);
 int muxterm_report_pane_colours(struct MuxtermHandle* h, uint32_t pane_id, const char* fg_hex, const char* bg_hex);
 int muxterm_report_all_pane_colours(struct MuxtermHandle* h, const char* fg_hex, const char* bg_hex);
 int muxterm_workspace_report_pane_colours(

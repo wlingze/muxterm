@@ -60,6 +60,18 @@ pub trait Runtime: State + Send {
     /// Execute one product task synchronously.
     fn execute(&mut self, task: &Task) -> RuntimeResult<TaskOutcome>;
 
+    /// 提交交互输入。`false` 表示队列已满：调用方保留输入稍后重试。
+    /// hover 只表示无按键的鼠标移动，不能当作键盘或点击合并。
+    fn try_queue_input(&mut self, pane: PaneId, data: &[u8], _hover: bool) -> RuntimeResult<bool> {
+        match self.execute(&Task::WriteRaw {
+            target: pane,
+            data: data.to_vec(),
+        })? {
+            TaskOutcome::Rejected { reason } => Err(RuntimeError::message(reason)),
+            _ => Ok(true),
+        }
+    }
+
     /// Non-blocking drain into the three product lanes.
     ///
     /// Runtime implementations own wire parsing and must deliver a

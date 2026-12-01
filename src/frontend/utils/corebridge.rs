@@ -2011,6 +2011,32 @@ impl CoreBridge {
         unsafe { ffi::muxterm_execute_workspace(self.handle.as_ptr(), workspace_id.as_ptr(), &raw) }
     }
 
+    /// GUI 热路径：0 表示已接收，1 表示尚未接收、稍后重试。
+    pub fn try_queue_workspace_input(
+        &self,
+        workspace: &str,
+        pane: u32,
+        data: &[u8],
+        quiet: bool,
+        hover: bool,
+    ) -> i32 {
+        if data.is_empty() {
+            return 0;
+        }
+        let workspace = cstring(workspace);
+        unsafe {
+            ffi::muxterm_workspace_try_queue_input(
+                self.handle.as_ptr(),
+                workspace.as_ptr(),
+                pane,
+                data.as_ptr(),
+                data.len(),
+                quiet,
+                hover,
+            )
+        }
+    }
+
     /// Write input to a pane in a specific workspace without activating it.
     pub fn send_workspace_input(&self, workspace_id: &str, pane_id: u32, data: &[u8]) -> i32 {
         if data.is_empty() {
