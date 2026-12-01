@@ -122,7 +122,7 @@ pub fn resolve_asset_url(manifest_url: &str, asset_url: &str) -> String {
 }
 
 /// 把 `v1.2.3` / `1.2.3-dev.abcdef` 解析为 semver。
-fn parse_version(raw: &str) -> Option<semver::Version> {
+pub fn parse_version(raw: &str) -> Option<semver::Version> {
     let trimmed = raw.trim().trim_start_matches('v');
     semver::Version::parse(trimmed).ok()
 }

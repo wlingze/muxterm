@@ -129,6 +129,8 @@ pub struct Muxterm {
     pub(crate) pending_image_paste: Option<crate::clipboard::PendingImagePaste>,
     /// 客户端自更新：检查发布、下载校验、一键安装。
     pub(crate) updater: crate::update::UpdateService,
+    /// 设置页版本切换：列表、指定版本安装、重启。
+    pub(crate) version_switcher: crate::update::VersionService,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
