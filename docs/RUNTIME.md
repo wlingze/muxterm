@@ -444,6 +444,13 @@ Shell 的 PTY 与 tmux 控制客户端同时设置终端能力；Herdr 的新 wo
 
 attach 不能修改已经运行的 shell 的环境。恢复旧 shell 需要用户在 shell 提示符内调整
 locale 或新建 pane；客户端不以发送 `export` 文本的方式假装设置进程环境。
+
+Herdr 还有一层：server 重启时恢复的 pane 继承 **server 启动时的环境**，不是创建 pane
+时传入的 `env`。server 若由不带 UTF-8 locale 的 shell 拉起，它恢复的旧 pane 会一直是
+C locale（zsh 把中文输入显示成 `<00ad>`，提示符里的 `⇣` 变成 `\M-b\M-^G\M-#`）；
+muxterm 新开的 workspace/tab/split 仍带 locale。修法：让 muxterm 重新拉起 server
+（它会探测目标 locale 并写进 server 环境），或在那个 pane 里
+`export LANG=C.utf8 LC_CTYPE=C.utf8; exec zsh -l`。已在运行的 shell 不会被改写。
 `tests/tmux_locale_contract.rs` 验证本地/隔离 SSH attach、后续 pane、新 session 首个 pane，
 以及其他 session 和全局环境不变；Herdr 的六条创建路径见 `herdr_locale_contract.rs`。
 
