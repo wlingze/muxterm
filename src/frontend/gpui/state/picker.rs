@@ -12,7 +12,8 @@ use crate::frontend::gpui::model::workspace_picker::{
     same_target, CreateDraft, PickerStage, ProjectList,
 };
 use crate::frontend::utils::corebridge::{
-    ClientCandidateRef, ClientExistingCandidateRef, ClientOpenIntent, ClientOpenRequest, CoreBridge,
+    ClientCandidateRef, ClientExistingCandidateRef, ClientOpenIntent, ClientOpenRequest,
+    ClientOpenedWorkspace, CoreBridge,
 };
 use futures::StreamExt;
 
@@ -897,30 +898,31 @@ impl GpuiApp {
             return false;
         };
         let mut dirty = false;
-        if self.projects_pending {
+        if self.projects_pending && !self.commands.has_project_write() {
             self.projects_pending = false;
             if let Ok(snapshot) = pump.client().config_describe() {
                 self.panel.picker.projects = ProjectList::new(&snapshot.values["projects"]);
                 dirty = true;
             }
         }
-        if !self.open_pending {
+        if !self.open_pending || self.commands.has_queued_open() {
             return dirty;
         }
-        // Core 不回应时不能把面板永久锁在「正在打开」：超时就报错解卡。
-        if self
-            .open_started
-            .is_some_and(|started| started.elapsed() > OPEN_TIMEOUT)
-        {
-            self.clear_open_pending();
-            self.panel.picker.error = Some("Open timed out; Core did not answer".into());
-            return true;
-        }
-        match pump.client().poll_open(true) {
-            Ok(None) => {}
-            Ok(Some(workspace)) => {
-                // 这里 `pump` 还借着 `self.pump`：不调 `&mut self` 的方法，
-                // 只清字段。
+        let outcome = classify_open_poll(
+            self.open_started,
+            std::time::Instant::now(),
+            pump.client().poll_open(true),
+        );
+        match outcome {
+            OpenPollOutcome::Pending => {}
+            OpenPollOutcome::TimedOut => {
+                // Core 自己 30s 就会回错；这里只是最后的安全网。
+                self.open_pending = false;
+                self.open_started = None;
+                self.panel.picker.error = Some("Open timed out; Core did not answer".into());
+                dirty = true;
+            }
+            OpenPollOutcome::Adopted(workspace) => {
                 self.open_pending = false;
                 self.open_started = None;
                 self.open_title = None;
@@ -938,8 +940,9 @@ impl GpuiApp {
                 self.close_panel(cx);
                 dirty = true;
             }
-            Err(error) => {
-                self.clear_open_pending();
+            OpenPollOutcome::Failed(error) => {
+                self.open_pending = false;
+                self.open_started = None;
                 self.panel.picker.error = Some(format!("Open failed: {error}"));
                 dirty = true;
             }
@@ -1295,7 +1298,46 @@ fn project_config(row: &PanelRow) -> Option<TargetConfig> {
 }
 
 /// 打开请求的最长等待时间（Core 侧本身有超时，这里只防面板卡死）。
-const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 前端自己等待打开结果的上限。
+///
+/// 必须比 Core 的 pending 超时（30s，`open_async.rs`）长：Core 到时会
+/// 报错并清掉 pending，前端先放弃就永远取不到那个回答，成功的结果也
+/// 会被一起丢掉（archmini 真机就是这样）。
+const OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// 一次 `poll_open` 的判定结果。
+///
+/// 拆成纯函数：Linux / Windows / macOS 跑同一份判定，平台 gate 里也能测。
+#[derive(Debug)]
+pub(super) enum OpenPollOutcome {
+    Pending,
+    TimedOut,
+    Adopted(ClientOpenedWorkspace),
+    Failed(String),
+}
+
+/// Core 的回答优先于前端自己的截止时间。
+///
+/// 只要 `poll_open` 给出了结果（成功或失败）就必须采纳；前端超时只在
+/// Core 仍在 pending 时生效。否则 SSH 打开慢一点，Core 已经完成的结果
+/// 会被当成「超时」丢掉（archmini：打开永远不落地）。
+pub(super) fn classify_open_poll(
+    started: Option<std::time::Instant>,
+    now: std::time::Instant,
+    result: anyhow::Result<Option<ClientOpenedWorkspace>>,
+) -> OpenPollOutcome {
+    match result {
+        Ok(Some(workspace)) => OpenPollOutcome::Adopted(workspace),
+        Err(error) => OpenPollOutcome::Failed(format!("{error:#}")),
+        Ok(None) => {
+            if started.is_some_and(|started| now.duration_since(started) > OPEN_TIMEOUT) {
+                OpenPollOutcome::TimedOut
+            } else {
+                OpenPollOutcome::Pending
+            }
+        }
+    }
+}
 
 /// 目录列表实际要查的路径。
 ///
@@ -1343,5 +1385,69 @@ mod tests {
             directory_listing_path(&request("~/dev", true, Some("ryzen"))),
             "~/dev"
         );
+    }
+
+    /// Core 已经给出打开结果时，前端自己的截止时间不能再把结果丢掉。
+    ///
+    /// archmini 真机：SSH 打开慢到 30s 边界，Core 完成/报错后前端先放弃，
+    /// 结果永远没人取，workspace 不出现。
+    #[test]
+    fn a_late_core_answer_is_still_adopted() {
+        let started = std::time::Instant::now()
+            .checked_sub(OPEN_TIMEOUT + std::time::Duration::from_secs(1))
+            .expect("instant");
+        let workspace = ClientOpenedWorkspace {
+            id: "w1".into(),
+            name: "one".into(),
+            resolved_target: None,
+        };
+        match classify_open_poll(
+            Some(started),
+            std::time::Instant::now(),
+            Ok(Some(workspace)),
+        ) {
+            OpenPollOutcome::Adopted(workspace) => assert_eq!(workspace.id, "w1"),
+            other => panic!("Core 已完成的打开必须采纳：{other:?}"),
+        }
+    }
+
+    /// Core 还在 pending 且超过前端截止时间：报可读的超时，解除面板锁定。
+    #[test]
+    fn silence_past_the_deadline_times_out() {
+        let started = std::time::Instant::now()
+            .checked_sub(OPEN_TIMEOUT + std::time::Duration::from_secs(1))
+            .expect("instant");
+        match classify_open_poll(Some(started), std::time::Instant::now(), Ok(None)) {
+            OpenPollOutcome::TimedOut => {}
+            other => panic!("超过截止时间必须解卡：{other:?}"),
+        }
+    }
+
+    #[test]
+    fn waiting_inside_the_deadline_stays_pending() {
+        match classify_open_poll(
+            Some(std::time::Instant::now()),
+            std::time::Instant::now(),
+            Ok(None),
+        ) {
+            OpenPollOutcome::Pending => {}
+            other => panic!("Core 还在 opening 时不能结束等待：{other:?}"),
+        }
+    }
+
+    /// Core 拒绝打开时要把真实原因带到面板上。
+    #[test]
+    fn core_refusal_keeps_its_reason() {
+        let error = anyhow::anyhow!("a workspace open is already pending");
+        match classify_open_poll(
+            Some(std::time::Instant::now()),
+            std::time::Instant::now(),
+            Err(error),
+        ) {
+            OpenPollOutcome::Failed(reason) => {
+                assert!(reason.contains("already pending"), "{reason}")
+            }
+            other => panic!("Core 的拒绝要落成可显示的失败：{other:?}"),
+        }
     }
 }
