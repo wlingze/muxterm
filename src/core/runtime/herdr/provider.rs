@@ -220,6 +220,16 @@ fn ensure_ssh_herdr_session(
 
 fn start_ssh_herdr_server(connection: &dyn TargetConnection, session: &str) -> RuntimeResult<()> {
     const START_SCRIPT: &str = "unset HERDR_ENV HERDR_SESSION; PATH=\"$HOME/.local/bin:$PATH\"; export PATH; command -v herdr >/dev/null 2>&1 || { printf '%s\\n' 'herdr executable not found in PATH' >&2; exit 127; }; herdr --session \"$1\" server >/dev/null 2>&1 </dev/null &";
+    // server 的环境会被它恢复的 pane 继承：探测不到 UTF-8 时 pane 会跑在 C
+    // locale，中文输入和提示符符号都会变成 `\M-...` 之类的转义。
+    let locale = super::super::terminal_env::installed_utf8_locale(connection);
+    if locale.is_none() {
+        tracing::warn!(
+            target = "muxterm::herdr",
+            session,
+            "启动 Herdr server 时未探测到 UTF-8 locale：新 pane 会继承 server 的 C locale"
+        );
+    }
     let output = connection
         .exec_command(ChannelRequest::Exec {
             argv: vec![
@@ -230,7 +240,7 @@ fn start_ssh_herdr_server(connection: &dyn TargetConnection, session: &str) -> R
                 session.into(),
             ],
             cwd: None,
-            env: super::super::terminal_env::installed_utf8_locale(connection)
+            env: locale
                 .as_deref()
                 .map(super::locale::locale_env)
                 .unwrap_or_default(),
