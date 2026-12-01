@@ -7,7 +7,10 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use crate::frontend::utils::corebridge::ClientWorkspacePort;
+use crate::frontend::gpui::model::text_input::TextInput;
+use crate::frontend::utils::corebridge::{
+    ClientMachinePort, ClientManualForward, ClientWorkspacePort,
+};
 
 /// 新端口提示的停留时间：够看清端口号和进程名，又不至于挡视线。
 pub const PORT_TOAST_HOLD: Duration = Duration::from_secs(4);
@@ -35,6 +38,16 @@ impl PortToast {
 pub struct PortsState {
     /// 当前端口快照（Core 返回的完整列表）。
     pub ports: Vec<ClientWorkspacePort>,
+    /// 归属不到本 workspace 的本机监听端口（面板的「本机」区）。
+    pub machine: Vec<ClientMachinePort>,
+    /// 用户手动添加的转发（会话级，Core 持有 listener）。
+    pub forwards: Vec<ClientManualForward>,
+    /// 手动转发输入框：端口号。
+    pub add_port: TextInput,
+    /// 绑定范围：`true` = `0.0.0.0`（局域网可见），默认 `false` = `127.0.0.1`。
+    pub add_lan: bool,
+    /// 上一次转发动作的失败原因（端口非法、SSH workspace 等）。
+    pub action_error: Option<String>,
     /// 上一次快照的身份集合，用来判断「新」端口。
     seen: HashSet<(u16, u32)>,
     /// 是否已经有过第一份成功快照：首帧不弹 toast，否则打开窗口就刷一屏。
@@ -54,6 +67,8 @@ impl PortsState {
     pub fn apply(
         &mut self,
         ports: Vec<ClientWorkspacePort>,
+        machine: Vec<ClientMachinePort>,
+        forwards: Vec<ClientManualForward>,
         pending: bool,
         error: Option<String>,
         now: Instant,
@@ -73,6 +88,8 @@ impl PortsState {
         };
         self.seen = current;
         self.ports = ports;
+        self.machine = machine;
+        self.forwards = forwards;
         self.pending = pending;
         self.error = error;
         self.polled_at = Some(now);
@@ -80,6 +97,31 @@ impl PortsState {
             self.push_toast(port, now);
         }
         added
+    }
+
+    /// 输入框里的端口号（1–65535）。
+    pub fn pending_target_port(&self) -> Option<u16> {
+        let text = self.add_port.text();
+        let text = text.trim();
+        if text.is_empty() {
+            return None;
+        }
+        text.parse::<u16>().ok().filter(|port| *port != 0)
+    }
+
+    /// 切换绑定范围（`127.0.0.1` ⇄ `0.0.0.0`）。
+    pub fn toggle_bind(&mut self) {
+        self.add_lan = !self.add_lan;
+    }
+
+    /// 提交后清空输入框（成败都清：失败原因显示在 `action_error`）。
+    pub fn clear_input(&mut self) {
+        self.add_port.clear();
+    }
+
+    /// 面板是不是完全空的（转发 / 归属 / 本机都没有）。
+    pub fn is_blank(&self) -> bool {
+        self.ports.is_empty() && self.machine.is_empty() && self.forwards.is_empty()
     }
 
     fn push_toast(&mut self, port: &ClientWorkspacePort, now: Instant) {
@@ -164,7 +206,14 @@ mod tests {
     #[test]
     fn first_snapshot_primes_without_toasts() {
         let mut state = PortsState::default();
-        let added = state.apply(vec![port(3000, 1)], false, None, Instant::now());
+        let added = state.apply(
+            vec![port(3000, 1)],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            Instant::now(),
+        );
         assert!(added.is_empty(), "打开窗口时就已在跑的服务不算新启动");
         assert_eq!(state.badge().as_deref(), Some("1"));
     }
@@ -173,9 +222,18 @@ mod tests {
     fn new_port_creates_a_toast_and_closing_removes_it() {
         let now = Instant::now();
         let mut state = PortsState::default();
-        state.apply(vec![port(3000, 1)], false, None, now);
+        state.apply(
+            vec![port(3000, 1)],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            now,
+        );
         let added = state.apply(
             vec![port(3000, 1), port(5173, 1)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(2),
@@ -188,6 +246,8 @@ mod tests {
         // 服务关掉：列表里消失，徽标回到 1。
         let added = state.apply(
             vec![port(3000, 1)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(4),
@@ -200,9 +260,18 @@ mod tests {
     fn toasts_expire_and_can_be_dismissed() {
         let now = Instant::now();
         let mut state = PortsState::default();
-        state.apply(vec![port(3000, 1)], false, None, now);
+        state.apply(
+            vec![port(3000, 1)],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            now,
+        );
         state.apply(
             vec![port(3000, 1), port(5173, 1)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(1),
@@ -213,6 +282,8 @@ mod tests {
 
         state.apply(
             vec![port(3000, 1), port(5173, 1), port(8080, 2)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(11),
@@ -226,9 +297,18 @@ mod tests {
     fn repeated_port_is_not_toasted_twice() {
         let now = Instant::now();
         let mut state = PortsState::default();
-        state.apply(vec![port(3000, 1)], false, None, now);
+        state.apply(
+            vec![port(3000, 1)],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            now,
+        );
         state.apply(
             vec![port(3000, 1), port(5173, 1)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(1),
@@ -237,6 +317,8 @@ mod tests {
         // 但提示复用同一行——用户关心的是「5173 开了」，不是它开在哪个 pane。
         state.apply(
             vec![port(3000, 1), port(5173, 1), port(5173, 2)],
+            Vec::new(),
+            Vec::new(),
             false,
             None,
             now + Duration::from_secs(2),
@@ -253,7 +335,14 @@ mod tests {
         let mut second = port(9000, 3);
         second.tab_id = 2;
         second.tab_name = "api".into();
-        state.apply(vec![port(8080, 1), port(3000, 2), second], false, None, now);
+        state.apply(
+            vec![port(8080, 1), port(3000, 2), second],
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            now,
+        );
         let groups = state.grouped();
         assert_eq!(groups.len(), 2);
         let dev = groups.iter().find(|(tab, _, _)| *tab == 1).unwrap();
@@ -264,8 +353,73 @@ mod tests {
     #[test]
     fn empty_ports_hide_the_badge() {
         let mut state = PortsState::default();
-        state.apply(Vec::new(), false, None, Instant::now());
+        state.apply(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            Instant::now(),
+        );
         assert_eq!(state.badge(), None);
+    }
+
+    /// 手动转发输入框：只接受 1–65535，Tab 切绑定范围，提交后清空。
+    #[test]
+    fn manual_forward_input_parses_and_resets() {
+        let mut state = PortsState::default();
+        assert_eq!(state.pending_target_port(), None, "空输入没有端口");
+        state.add_port.insert("5173");
+        assert_eq!(state.pending_target_port(), Some(5173));
+        state.add_port.clear();
+        state.add_port.insert("0");
+        assert_eq!(state.pending_target_port(), None, "0 不是合法端口");
+        state.add_port.clear();
+        state.add_port.insert("abc");
+        assert_eq!(state.pending_target_port(), None, "非数字不解析");
+
+        assert!(!state.add_lan, "默认只绑 127.0.0.1");
+        state.toggle_bind();
+        assert!(state.add_lan);
+        state.toggle_bind();
+        assert!(!state.add_lan);
+
+        state.add_port.clear();
+        state.add_port.insert("8080");
+        // 提交：清楚输入，失败原因由 action_error 单独显示。
+        state.action_error = Some("busy".into());
+        state.clear_input();
+        assert_eq!(state.pending_target_port(), None);
+    }
+
+    /// 面板空态要区分「真的什么都没有」和「只是归属不到」。
+    #[test]
+    fn blank_panel_knows_about_machine_ports_and_forwards() {
+        let mut state = PortsState::default();
+        state.apply(
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            false,
+            None,
+            Instant::now(),
+        );
+        assert!(state.is_blank());
+        state.apply(
+            Vec::new(),
+            vec![ClientMachinePort {
+                port: 7000,
+                pid: 445,
+                process: "ControlCenter".into(),
+                url: "http://localhost:7000".into(),
+            }],
+            Vec::new(),
+            false,
+            None,
+            Instant::now(),
+        );
+        assert!(!state.is_blank(), "有本机端口就不是空面板");
+        assert_eq!(state.badge(), None, "徽标只数归属到本 workspace 的端口");
     }
 
     #[test]
@@ -273,7 +427,7 @@ mod tests {
         let now = Instant::now();
         let mut state = PortsState::default();
         assert!(state.is_due(now, Duration::from_secs(2)));
-        state.apply(Vec::new(), false, None, now);
+        state.apply(Vec::new(), Vec::new(), Vec::new(), false, None, now);
         assert!(!state.is_due(now + Duration::from_millis(500), Duration::from_secs(2)));
         assert!(state.is_due(now + Duration::from_secs(2), Duration::from_secs(2)));
     }

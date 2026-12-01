@@ -6014,6 +6014,120 @@ fn ports_panel_lists_ports_and_badges_the_status_dot(cx: &mut TestAppContext) {
     assert_eq!(badge.as_deref(), Some("2"), "状态点徽标 = 端口数");
 }
 
+/// 用户报的 bug：面板只列「归属到本工作区的端口」，归属断链时整页空白，
+/// 而机器上其实跑着一堆。本机端口段必须列出来，而且点得开。
+#[gpui::test]
+fn ports_panel_lists_machine_ports_when_nothing_is_attributed(cx: &mut TestAppContext) {
+    use muxterm::frontend::utils::corebridge::ClientMachinePort;
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ports_panel_for_tests(
+                Vec::new(),
+                vec![ClientMachinePort {
+                    port: 7000,
+                    pid: 445,
+                    process: "ControlCenter".into(),
+                    url: "http://localhost:7000".into(),
+                }],
+                Vec::new(),
+            );
+            app.open_ports(cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ports-unattributed").is_some(),
+        "归属为空时要说明原因，而不是只显示「没有服务」"
+    );
+    assert!(
+        cx.debug_bounds("machine-port-7000").is_some(),
+        "本机端口必须列出来"
+    );
+    assert!(
+        cx.debug_bounds("ports-empty").is_none(),
+        "有本机端口时不该显示空态"
+    );
+    assert!(
+        cx.debug_bounds("machine-port-7000-open").is_some(),
+        "本机端口也要能点开"
+    );
+}
+
+/// 手动转发：填端口 + 选绑定地址 → 列表里出现「目标 → 绑定:真实端口」的行，
+/// 可以停止。输入框只吃数字，Tab 切绑定范围。
+#[gpui::test]
+fn manual_port_forward_row_and_form(cx: &mut TestAppContext) {
+    use muxterm::frontend::utils::corebridge::ClientManualForward;
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    cx.update(|_, cx| view.update(cx, |app, cx| app.open_ports(cx)));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("ports-port-input").is_some(),
+        "面板底部要有手动转发输入框"
+    );
+
+    // 打字只收数字。
+    cx.simulate_keystrokes("5 1 7 3");
+    let typed = cx.update(|_, cx| view.update(cx, |app, _| app.manual_port_input().0));
+    assert_eq!(typed, "5173");
+
+    // Tab 切到 0.0.0.0。
+    cx.simulate_keystrokes("tab");
+    assert!(
+        cx.update(|_, cx| view.update(cx, |app, _| app.manual_port_input().1)),
+        "Tab 应该把绑定范围切到 0.0.0.0"
+    );
+
+    // Core 报回来的转发（真实端口被换过）渲染成「目标 → 绑定:端口」。
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ports_panel_for_tests(
+                Vec::new(),
+                Vec::new(),
+                vec![ClientManualForward {
+                    target_port: 5173,
+                    local_port: 52188,
+                    bind: "0.0.0.0".into(),
+                    url: "http://127.0.0.1:52188".into(),
+                }],
+            );
+            cx.notify();
+        })
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("port-forward-5173").is_some(),
+        "手动转发行必须出现"
+    );
+    assert!(
+        cx.debug_bounds("port-stop-5173").is_some(),
+        "手动转发行要有停止按钮"
+    );
+    assert!(
+        cx.debug_bounds("port-forward-5173-open").is_some(),
+        "转发行也要能点开（走本地 listener）"
+    );
+}
+
+/// 非法端口（0）提交后必须给出错误提示，而不是静默失败。
+#[gpui::test]
+fn manual_port_form_reports_invalid_ports(cx: &mut TestAppContext) {
+    let (view, cx) = mount(two_tab_store_with_pane_20(), cx);
+    cx.update(|_, cx| view.update(cx, |app, cx| app.open_ports(cx)));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ports-port-input").is_some());
+
+    cx.simulate_keystrokes("0");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+
+    assert!(
+        cx.debug_bounds("ports-action-error").is_some(),
+        "端口 0 不合法，面板要显示原因"
+    );
+}
+
 /// 新端口出现 → 右下角 toast；可关闭；端口消失后列表更新。
 #[gpui::test]
 fn new_port_raises_a_toast_and_disappears_when_closed(cx: &mut TestAppContext) {

@@ -84,10 +84,38 @@ pub struct ClientWorkspacePort {
     pub url: String,
 }
 
+/// 归属不到本 workspace 的本机监听端口（端口面板的「本机」区）。
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientMachinePort {
+    pub port: u16,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub process: String,
+    #[serde(default)]
+    pub url: String,
+}
+
+/// 用户手动添加的端口转发（会话级）。
+#[derive(Debug, Clone, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientManualForward {
+    /// 目标端口：本机 `127.0.0.1:<target_port>`。
+    pub target_port: u16,
+    /// 真实监听端口（目标端口被占用时是临时端口）。
+    pub local_port: u16,
+    /// `127.0.0.1` 或 `0.0.0.0`。
+    #[serde(default)]
+    pub bind: String,
+    #[serde(default)]
+    pub url: String,
+}
+
 /// One workspace port snapshot with scan status.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientWorkspacePorts {
     pub ports: Vec<ClientWorkspacePort>,
+    pub machine: Vec<ClientMachinePort>,
+    pub forwards: Vec<ClientManualForward>,
     pub pending: bool,
     pub error: Option<String>,
 }
@@ -2788,9 +2816,49 @@ impl CoreBridge {
         })?;
         Ok(ClientWorkspacePorts {
             ports: serde_json::from_value(value["ports"].clone()).unwrap_or_default(),
+            machine: serde_json::from_value(value["machine_ports"].clone()).unwrap_or_default(),
+            forwards: serde_json::from_value(value["forwards"].clone()).unwrap_or_default(),
             pending: value["pending"].as_bool().unwrap_or(false),
             error: value["error"].as_str().map(str::to_string),
         })
+    }
+
+    /// 手动端口转发：本机 listener → `127.0.0.1:port`，返回真实监听端口。
+    pub fn forward_workspace_manual_port(
+        &self,
+        workspace_id: &str,
+        target_port: u16,
+        allow_lan: bool,
+    ) -> anyhow::Result<u16> {
+        let workspace_id = cstring(workspace_id);
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_workspace_manual_port_forward_json(
+                self.handle.as_ptr(),
+                workspace_id.as_ptr(),
+                u32::from(target_port),
+                allow_lan,
+            )
+        })?;
+        value["local_port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .ok_or_else(|| anyhow::anyhow!("Core did not report the forwarded port"))
+    }
+
+    pub fn stop_workspace_manual_port(
+        &self,
+        workspace_id: &str,
+        target_port: u16,
+    ) -> anyhow::Result<bool> {
+        let workspace_id = cstring(workspace_id);
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_workspace_manual_port_stop_json(
+                self.handle.as_ptr(),
+                workspace_id.as_ptr(),
+                u32::from(target_port),
+            )
+        })?;
+        Ok(value["stopped"].as_bool().unwrap_or(false))
     }
 
     pub fn forward_workspace_ssh_port(

@@ -293,6 +293,8 @@ pub struct GpuiApp {
     /// 连接时用的 tmux socket（`-L`）；隔离 server 的 session 只在它上面可见。
     socket: Option<String>,
     panel_scroll: gpui::ScrollHandle,
+    /// 端口面板列表的滚动位置（本机端口可能几十条）。
+    ports_scroll: gpui::ScrollHandle,
     open_pending: bool,
     /// 打开请求的起始时刻：Core 不回应时用它兜底解卡。
     open_started: Option<std::time::Instant>,
@@ -444,6 +446,7 @@ impl GpuiApp {
             runtime_info: None,
             socket: socket.clone(),
             panel_scroll: gpui::ScrollHandle::new(),
+            ports_scroll: gpui::ScrollHandle::new(),
             open_pending: false,
             open_started: None,
             projects_pending: false,
@@ -832,16 +835,25 @@ impl GpuiApp {
             if self.settings_pending && !outcomes.is_empty() {
                 settings_result = Some(outcomes.iter().all(|code| *code == 0));
             }
-            if outcomes.iter().any(|code| *code != 0)
-                && (self.open_pending || self.projects_pending)
-            {
+            if outcomes.iter().any(|code| *code != 0) {
                 // 把 Core 的真实原因带到面板上：只说「被拒绝」没法排查。
-                self.panel.picker.error = Some(match self.commands.take_error() {
-                    Some(reason) => format!("Open failed: {reason}"),
-                    None => "Core rejected the operation; no changes were applied".to_string(),
-                });
-                self.open_pending = false;
-                self.projects_pending = false;
+                let reason = self.commands.take_error();
+                if self.open_pending || self.projects_pending {
+                    self.panel.picker.error = Some(match reason {
+                        Some(reason) => format!("Open failed: {reason}"),
+                        None => "Core rejected the operation; no changes were applied".to_string(),
+                    });
+                    self.open_pending = false;
+                    self.projects_pending = false;
+                } else if self.ports_open {
+                    // 端口转发失败（端口被占、SSH workspace 不支持）必须看得见。
+                    self.ports.action_error = Some(reason.unwrap_or_else(|| {
+                        crate::frontend::utils::i18n::tr(
+                            crate::frontend::utils::i18n::TextKey::PortsActionRejected,
+                        )
+                        .to_string()
+                    }));
+                }
             }
         }
         if let Some(accepted) = settings_result {
@@ -1341,6 +1353,7 @@ impl GpuiApp {
             runtime_info: None,
             socket: None,
             panel_scroll: gpui::ScrollHandle::new(),
+            ports_scroll: gpui::ScrollHandle::new(),
             open_pending: false,
             open_started: None,
             projects_pending: false,
@@ -1497,9 +1510,14 @@ impl GpuiApp {
                     self.ports.polled_at = Some(now);
                     return false;
                 }
-                let added = self
-                    .ports
-                    .apply(snapshot.ports, snapshot.pending, snapshot.error, now);
+                let added = self.ports.apply(
+                    snapshot.ports,
+                    snapshot.machine,
+                    snapshot.forwards,
+                    snapshot.pending,
+                    snapshot.error,
+                    now,
+                );
                 !added.is_empty()
             }
             Err(error) => {
@@ -1547,8 +1565,112 @@ impl GpuiApp {
         &mut self,
         ports: Vec<crate::frontend::utils::corebridge::ClientWorkspacePort>,
     ) {
-        self.ports
-            .apply(ports, false, None, std::time::Instant::now());
+        self.set_ports_panel_for_tests(ports, Vec::new(), Vec::new());
+    }
+
+    /// 验收测试用：注入归属端口 + 本机端口 + 手动转发三份列表。
+    #[doc(hidden)]
+    pub fn set_ports_panel_for_tests(
+        &mut self,
+        ports: Vec<crate::frontend::utils::corebridge::ClientWorkspacePort>,
+        machine: Vec<crate::frontend::utils::corebridge::ClientMachinePort>,
+        forwards: Vec<crate::frontend::utils::corebridge::ClientManualForward>,
+    ) {
+        self.ports.apply(
+            ports,
+            machine,
+            forwards,
+            false,
+            None,
+            std::time::Instant::now(),
+        );
+    }
+
+    /// 手动转发：在输入框里打字。
+    pub fn insert_port_digits(&mut self, text: &str) -> bool {
+        if !self.ports_open {
+            return false;
+        }
+        let digits: String = text
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .take(5)
+            .collect();
+        if digits.is_empty() {
+            return false;
+        }
+        self.ports.action_error = None;
+        self.ports.add_port.insert(&digits);
+        true
+    }
+
+    /// 手动转发：退格。
+    pub fn port_input_backspace(&mut self) -> bool {
+        if !self.ports_open || self.ports.add_port.is_empty() {
+            return false;
+        }
+        self.ports.action_error = None;
+        self.ports.add_port.backspace();
+        true
+    }
+
+    /// 验收测试用：输入框当前内容与绑定范围。
+    #[doc(hidden)]
+    pub fn manual_port_input(&self) -> (String, bool) {
+        (self.ports.add_port.text(), self.ports.add_lan)
+    }
+
+    /// 手动转发：切换 `127.0.0.1` / `0.0.0.0`。
+    pub fn toggle_port_bind(&mut self, cx: &mut Context<Self>) {
+        self.ports.toggle_bind();
+        cx.notify();
+    }
+
+    /// 提交手动转发（会话级）：Core 起 listener，目标 `127.0.0.1:port`。
+    pub fn submit_manual_port(&mut self, cx: &mut Context<Self>) {
+        let Some(port) = self.ports.pending_target_port() else {
+            self.ports.action_error = Some(
+                crate::frontend::utils::i18n::tr(
+                    crate::frontend::utils::i18n::TextKey::PortsInvalidPort,
+                )
+                .to_string(),
+            );
+            cx.notify();
+            return;
+        };
+        let Some(workspace) = self.visible.clone() else {
+            return;
+        };
+        self.ports.action_error = None;
+        self.commands.push(
+            crate::frontend::command_queue::ClientCommand::ManualPortForward {
+                workspace_id: workspace,
+                target_port: port,
+                allow_lan: self.ports.add_lan,
+            },
+        );
+        self.ports.clear_input();
+        cx.notify();
+    }
+
+    /// 停掉一条手动转发。
+    pub fn stop_manual_port(&mut self, target_port: u16, cx: &mut Context<Self>) {
+        let Some(workspace) = self.visible.clone() else {
+            return;
+        };
+        self.ports.action_error = None;
+        self.commands.push(
+            crate::frontend::command_queue::ClientCommand::ManualPortStop {
+                workspace_id: workspace,
+                target_port,
+            },
+        );
+        cx.notify();
+    }
+
+    /// 端口面板列表的滚动句柄（渲染时 `track_scroll`）。
+    pub fn ports_scroll_handle(&self) -> &gpui::ScrollHandle {
+        &self.ports_scroll
     }
 
     pub fn ports_panel_open(&self) -> bool {
@@ -5030,10 +5152,31 @@ impl GpuiApp {
             }
         }
 
-        // 端口面板：Esc 关闭，其余无修饰键不落到终端。
+        // 端口面板：Esc 关闭、Enter 提交手动转发、Tab 切绑定范围，
+        // 数字进输入框、退格删字。其余无修饰键一律不落到终端。
         if self.ports_open && !keystroke.modifiers.platform {
-            if keystroke.key == "escape" {
-                self.close_ports(cx);
+            match keystroke.key.as_str() {
+                "escape" => self.close_ports(cx),
+                "enter" => self.submit_manual_port(cx),
+                "tab" => self.toggle_port_bind(cx),
+                "backspace" => {
+                    if self.port_input_backspace() {
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    let digit = keystroke
+                        .key_char
+                        .as_deref()
+                        .is_some_and(|text| text.chars().all(|ch| ch.is_ascii_digit()));
+                    if digit {
+                        if let Some(text) = keystroke.key_char.as_deref() {
+                            if self.insert_port_digits(text) {
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
             }
             cx.stop_propagation();
             return;
