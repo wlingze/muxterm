@@ -220,10 +220,18 @@ run_gpui_cross() {
     cargo clippy --no-default-features --features gpui --lib -- -D warnings
 
     cargo test --no-default-features --features gpui --lib frontend:: -- --test-threads="$THREADS"
+    cargo test --no-default-features --features gpui --lib tab_input_regression -- --test-threads="$THREADS"
+    cargo test --no-default-features --features gpui --lib runtime::herdr::input::tests -- --test-threads="$THREADS"
+    # 打开 / 选择器 / 报障回归不依赖 tmux / herdr / macOS：Linux 与 Windows
+    # 的 gate 必须跑同一份。以前它们只在 `run gpui`（macOS）里，Linux 侧
+    # 基础功能坏了 CI 也看不见。
     cargo test --no-default-features --features gpui \
         --test gpui_harness_smoke \
         --test gpui_platform \
         --test gpui_chrome \
+        --test gpui_workspace_picker \
+        --test gpui_reported_regressions \
+        --test gpui_surface_events \
         -- --test-threads="$THREADS"
     cargo test --no-default-features --features gpui,test-harness \
         --test gpui_version_settings \
