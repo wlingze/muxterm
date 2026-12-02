@@ -103,7 +103,6 @@ pub unsafe extern "C" fn muxterm_version_status_json(h: *mut MuxtermHandle) -> *
             return json_error("handle 为空");
         }
         let handle = &mut *h;
-        handle.version_switcher.touch_usage_if_due();
         handle.version_switcher.poll();
         json_string(serde_json::json!({
             "ok": true,

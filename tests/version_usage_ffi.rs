@@ -32,13 +32,13 @@ fn ffi_starts_and_finishes_a_version_usage_session() {
         muxterm::ffi::muxterm_free(handle);
     }
 
-    let path = root.join("muxterm/version-usage.json");
+    let path = root.join("muxterm/version-usage.jsonl");
     let history = VersionUsageHistory::load(&path);
     assert_eq!(history.sessions().len(), 1);
     assert_eq!(history.sessions()[0].version, BUILD_VERSION);
     assert!(
-        history.sessions()[0].ended_at.is_some(),
-        "释放 handle 必须关闭当前版本会话"
+        history.sessions()[0].ended_at >= history.sessions()[0].started_at,
+        "释放 handle 必须追加一条已完成会话"
     );
 
     let _ = std::fs::remove_dir_all(&root);
