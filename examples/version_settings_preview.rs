@@ -65,7 +65,7 @@ fn main() {
             );
         });
         // 固定左上角，截图脚本按同一坐标裁切，避免整屏截图。
-        let bounds = Bounds::new(point(px(40.0), px(40.0)), size(px(1024.0), px(820.0)));
+        let bounds = Bounds::new(point(px(40.0), px(40.0)), size(px(1024.0), px(1040.0)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(860.0), px(620.0))),
@@ -93,7 +93,7 @@ fn main() {
 #[cfg(feature = "gpui")]
 fn fixture_status(state: &str) -> muxterm::frontend::utils::corebridge::ClientVersionStatus {
     use muxterm::frontend::utils::corebridge::{
-        ClientVersionPhase, ClientVersionProgress, ClientVersionStatus,
+        ClientVersionPhase, ClientVersionProgress, ClientVersionStatus, ClientVersionUsage,
     };
     let releases = vec![
         release("v1.4.0", "2026-11-28", true, false, true, false),
@@ -159,6 +159,41 @@ fn fixture_status(state: &str) -> muxterm::frontend::utils::corebridge::ClientVe
                 | ClientVersionPhase::Installing
         ),
         releases,
+        usage: vec![
+            ClientVersionUsage {
+                version: "v1.3.0".into(),
+                first_used_at: 1_764_594_000,
+                last_used_at: 1_764_609_300,
+                total_seconds: 15_300,
+                session_count: 2,
+                current: true,
+                first_used_label: Some("2026-12-01 21:00 UTC".into()),
+                last_used_label: Some("2026-12-02 01:15 UTC".into()),
+                current_since_label: Some("2026-12-02 01:00 UTC".into()),
+            },
+            ClientVersionUsage {
+                version: "v1.2.0".into(),
+                first_used_at: 1_763_618_400,
+                last_used_at: 1_763_820_120,
+                total_seconds: 201_720,
+                session_count: 7,
+                current: false,
+                first_used_label: Some("2026-11-20 10:00 UTC".into()),
+                last_used_label: Some("2026-11-30 18:20 UTC".into()),
+                current_since_label: None,
+            },
+            ClientVersionUsage {
+                version: "v1.1.0".into(),
+                first_used_at: 1_762_016_400,
+                last_used_at: 1_762_920_600,
+                total_seconds: 904_200,
+                session_count: 12,
+                current: false,
+                first_used_label: Some("2026-11-01 09:00 UTC".into()),
+                last_used_label: Some("2026-11-12 22:10 UTC".into()),
+                current_since_label: None,
+            },
+        ],
     }
 }
 

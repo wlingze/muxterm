@@ -586,6 +586,25 @@ pub struct ClientReleaseInfo {
     pub asset_size: Option<u64>,
 }
 
+/// 一个版本的使用汇总（设置页展示时间区间与时长）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ClientVersionUsage {
+    pub version: String,
+    pub first_used_at: i64,
+    pub last_used_at: i64,
+    pub total_seconds: u64,
+    #[serde(default)]
+    pub session_count: u32,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub first_used_label: Option<String>,
+    #[serde(default)]
+    pub last_used_label: Option<String>,
+    #[serde(default)]
+    pub current_since_label: Option<String>,
+}
+
 /// Core 汇报的版本切换状态。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 pub struct ClientVersionStatus {
@@ -611,6 +630,8 @@ pub struct ClientVersionStatus {
     pub busy: bool,
     #[serde(default)]
     pub releases: Vec<ClientReleaseInfo>,
+    #[serde(default)]
+    pub usage: Vec<ClientVersionUsage>,
 }
 
 impl Default for ClientVersionStatus {
@@ -628,6 +649,7 @@ impl Default for ClientVersionStatus {
             restart_command: None,
             busy: false,
             releases: Vec::new(),
+            usage: Vec::new(),
         }
     }
 }
@@ -649,6 +671,12 @@ impl ClientVersionStatus {
         self.releases
             .iter()
             .find(|release| release.version == version)
+    }
+
+    pub fn usage_for(&self, version: &str) -> Option<&ClientVersionUsage> {
+        self.usage
+            .iter()
+            .find(|usage| crate::update::releases::same_version(&usage.version, version))
     }
 }
 
@@ -1768,6 +1796,15 @@ impl CoreBridge {
     pub fn version_status(&self) -> anyhow::Result<ClientVersionStatus> {
         let value = Self::discovery_json(|| unsafe {
             ffi::muxterm_version_status_json(self.handle.as_ptr())
+        })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 刷新 GitHub releases 列表（异步）。
+    /// 开始记录当前版本的使用会话（应用启动时调用一次）。
+    pub fn version_usage_start(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_usage_start_json(self.handle.as_ptr())
         })?;
         Ok(serde_json::from_value(value["status"].clone())?)
     }
