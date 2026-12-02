@@ -937,8 +937,14 @@ mod tests {
             size: 0,
         };
 
-        // 目标可执行文件：在测试机上直接复用当前二进制路径会破坏环境，
-        // 因此只在非 Linux 平台跳过真实替换，仅验证解析 + 校验 + 解包。
+        // 目标可执行文件：Linux 上 `current_install_target` 会解析到当前进程的
+        // 二进制，直接替换会把正在跑的测试程序写成上面这个 stub。跑全量
+        // lib 套件时表现为「进程只打印 v2 就退出、没有 test result」。
+        // 用覆盖变量指到临时文件：保留真实替换路径的覆盖，又不碰 build 产物。
+        let installed = dir.join("installed-muxterm");
+        fs::write(&installed, b"old").unwrap();
+        let previous_target = std::env::var_os(INSTALL_TARGET_ENV);
+        std::env::set_var(INSTALL_TARGET_ENV, &installed);
         let manifest_url = "http://127.0.0.1:9/alpha/latest.json";
         let resolved = super::super::manifest::resolve_asset_url(manifest_url, &asset.url);
 
@@ -953,6 +959,7 @@ mod tests {
         match result {
             Ok(outcome) => {
                 assert_eq!(outcome.version, "v2.0.0");
+                assert_eq!(outcome.path, installed, "只能替换覆盖指向的文件");
                 assert!(
                     fs::read(&outcome.path)
                         .map(|bytes| String::from_utf8_lossy(&bytes).contains("echo v2"))
@@ -964,6 +971,10 @@ mod tests {
             | Err(UpdateError::UnknownInstallLocation)
             | Err(UpdateError::UnsupportedFormat(_)) => {}
             Err(other) => panic!("不该出现的失败: {other}"),
+        }
+        match previous_target {
+            Some(value) => std::env::set_var(INSTALL_TARGET_ENV, value),
+            None => std::env::remove_var(INSTALL_TARGET_ENV),
         }
         let _ = fs::remove_dir_all(&dir);
     }
