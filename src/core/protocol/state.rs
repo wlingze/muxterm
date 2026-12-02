@@ -187,6 +187,12 @@ pub enum StateChange {
     /// `data` 是 UTF-8 文本，行以 `\n` 分隔，不是 VT dump。前端不得
     /// `reset`，也不得把整段 capture 当 `PaneOutput` 重放。
     PaneHistory { pane: PaneId, data: Vec<u8> },
+    /// pane 里的应用要求写本机剪贴板（转义序列 OSC 52）。
+    ///
+    /// Herdr 把 OSC 52 从流里剥出来单独上报；shell / tmux 的原始字节里由
+    /// 前端 Surface 自己解析。两种来源最后都由 frontend 写系统剪贴板：
+    /// Core 不碰桌面剪贴板。
+    ClipboardWrite { pane: PaneId, text: String },
     /// tab 被加入。
     TabAdded { tab: TabId },
     /// tab 被关闭。

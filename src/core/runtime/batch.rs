@@ -94,6 +94,10 @@ impl RuntimeBatch {
             StateChange::PaneHistory { pane, data } => {
                 self.render.push(RenderEvent::PaneHistory { pane, data });
             }
+            StateChange::ClipboardWrite { pane, text } => {
+                self.control
+                    .push(ControlEvent::ClipboardWrite { pane, text });
+            }
             StateChange::PaneAgentChanged {
                 pane,
                 agent,
@@ -262,6 +266,11 @@ pub enum ControlEvent {
         result: MutationResult,
     },
     BackendStatusChanged(BackendStatus),
+    /// pane 里的应用要求写本机剪贴板（OSC 52）。
+    ClipboardWrite {
+        pane: PaneId,
+        text: String,
+    },
 }
 
 impl ControlEvent {
@@ -290,6 +299,7 @@ impl ControlEvent {
                 result,
             },
             Self::BackendStatusChanged(status) => StateChange::BackendStatusChanged(status),
+            Self::ClipboardWrite { pane, text } => StateChange::ClipboardWrite { pane, text },
         }
     }
 }

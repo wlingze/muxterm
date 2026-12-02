@@ -16,15 +16,15 @@ use super::{SurfaceInput, UiState};
 /// Flush commands only from the GTK event-loop owner.
 pub(super) fn flush_command_queue(s: &UiState) -> Vec<i32> {
     let client = s.event_pump.client();
-    let results = s.command_queue.borrow_mut().flush(client);
-    for code in results.iter().copied().filter(|code| *code != 0) {
+    let report = s.command_queue.borrow_mut().flush(client);
+    for code in report.codes.iter().copied().filter(|code| *code != 0) {
         tracing::warn!(
             target = "muxterm::linux",
             code,
             "Core command queue dispatch failed"
         );
     }
-    results
+    report.codes
 }
 
 pub(super) fn enqueue_workspace_input(

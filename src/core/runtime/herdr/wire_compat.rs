@@ -55,6 +55,14 @@ pub enum StreamMessage {
         enabled: bool,
         sgr_pixels: bool,
     },
+    /// Herdr 把 pane 里应用写的 OSC 52 转成了独立消息：base64 文本。
+    Clipboard(String),
+    /// 前台 pane 协商到的键盘协议。`(0, 0)` 表示普通终端字节；
+    /// 其它值要求客户端按 kitty / modifyOtherKeys 编码。
+    KeyboardMode {
+        flags: u16,
+        modify_other_keys_level: u8,
+    },
     Ignored,
 }
 
@@ -240,6 +248,7 @@ pub fn read_stream_message<R: Read>(
                 enabled,
                 sgr_pixels: false,
             },
+            ServerMessage::Clipboard { data } => StreamMessage::Clipboard(data),
             _ => StreamMessage::Ignored,
         });
     }
@@ -291,6 +300,20 @@ pub fn read_stream_message<R: Read>(
         4 if !is_v22 => {
             let (_, reason): (u32, Option<String>) = decode_payload(&payload)?;
             Ok(StreamMessage::Shutdown(reason))
+        }
+        // v22 的 Clipboard（5）与 DirectTerminalKeyboardProtocol（16）。
+        // 只认 v22：v20 的同一 tag 没有核对过，宁可忽略也不能把别的消息
+        // 当成剪贴板内容写出去。
+        5 if is_v22 => {
+            let (_, data): (u32, String) = decode_payload(&payload)?;
+            Ok(StreamMessage::Clipboard(data))
+        }
+        16 if is_v22 => {
+            let (_, flags, modify_other_keys_level): (u32, u16, u8) = decode_payload(&payload)?;
+            Ok(StreamMessage::KeyboardMode {
+                flags,
+                modify_other_keys_level,
+            })
         }
         8 if is_v22 => {
             let (_, enabled, sgr_pixels): (u32, bool, bool) = decode_payload(&payload)?;

@@ -7,11 +7,11 @@ use super::super::types::{
     CStateChange, CWorkspaceStateChange, BACKEND_STATUS_CONNECTED, BACKEND_STATUS_CONNECTING,
     BACKEND_STATUS_DISCONNECTED, BACKEND_STATUS_ERROR, BACKEND_STATUS_EXITED,
     STATE_ACTIVE_PANE_CHANGED, STATE_ACTIVE_TAB_CHANGED, STATE_BACKEND_STATUS,
-    STATE_LAYOUT_CHANGED, STATE_MUTATION_SETTLED, STATE_OTHER, STATE_PANE_ADDED,
-    STATE_PANE_AGENT_CHANGED, STATE_PANE_CLOSED, STATE_PANE_FRAME, STATE_PANE_HISTORY,
-    STATE_PANE_OUTPUT, STATE_PANE_RESIZED, STATE_PANE_SNAPSHOT, STATE_PANE_TITLE_CHANGED,
-    STATE_POOL_CHANGED, STATE_STATUS_SUBSCRIPTION, STATE_TAB_ADDED, STATE_TAB_CLOSED,
-    STATE_TAB_ORDER_CHANGED, STATE_TAB_RENAMED, STATE_WORKSPACE_RENAMED,
+    STATE_CLIPBOARD_WRITE, STATE_LAYOUT_CHANGED, STATE_MUTATION_SETTLED, STATE_OTHER,
+    STATE_PANE_ADDED, STATE_PANE_AGENT_CHANGED, STATE_PANE_CLOSED, STATE_PANE_FRAME,
+    STATE_PANE_HISTORY, STATE_PANE_OUTPUT, STATE_PANE_RESIZED, STATE_PANE_SNAPSHOT,
+    STATE_PANE_TITLE_CHANGED, STATE_POOL_CHANGED, STATE_STATUS_SUBSCRIPTION, STATE_TAB_ADDED,
+    STATE_TAB_CLOSED, STATE_TAB_ORDER_CHANGED, STATE_TAB_RENAMED, STATE_WORKSPACE_RENAMED,
 };
 use super::support::MuxtermHandle;
 
@@ -142,6 +142,14 @@ pub(crate) fn state_change_to_c(handle: &mut MuxtermHandle, ev: &StateChange) ->
             out.type_ = STATE_PANE_TITLE_CHANGED;
             out.pane_id = pane.0;
             out.name = handle.push_name(title);
+        }
+        // 剪贴板文本长度不可控（整段复制），走 data 缓冲区而不是 CString。
+        StateChange::ClipboardWrite { pane, text } => {
+            out.type_ = STATE_CLIPBOARD_WRITE;
+            out.pane_id = pane.0;
+            let (ptr, len) = handle.push_data(text.as_bytes());
+            out.data = ptr;
+            out.data_len = len;
         }
         StateChange::PaneIndexSnapshot { .. } => {
             out.type_ = STATE_OTHER;

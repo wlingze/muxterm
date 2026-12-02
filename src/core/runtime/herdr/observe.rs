@@ -86,6 +86,21 @@ pub enum PaneStreamEvent {
         enabled: bool,
         sgr_pixels: bool,
     },
+    /// 应用写的 OSC 52：Herdr 已 base64 编码好，原样交给剪贴板。
+    Clipboard {
+        pane: PaneId,
+        generation: u64,
+        event_ordinal: u64,
+        data: String,
+    },
+    /// pane 协商到的键盘协议；`(0, 0)` = 普通终端字节。
+    KeyboardMode {
+        pane: PaneId,
+        generation: u64,
+        event_ordinal: u64,
+        flags: u16,
+        modify_other_keys_level: u8,
+    },
 }
 
 /// 把 Herdr `MouseCapture` 转成 DECSET/DECRST，喂进 Surface 的 VT。
@@ -301,6 +316,38 @@ impl ObserveStream {
                                 event_ordinal,
                                 enabled,
                                 sgr_pixels,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(StreamMessage::Clipboard(data)) => {
+                        event_ordinal = event_ordinal.saturating_add(1);
+                        if tx
+                            .send(PaneStreamEvent::Clipboard {
+                                pane,
+                                generation,
+                                event_ordinal,
+                                data,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Ok(StreamMessage::KeyboardMode {
+                        flags,
+                        modify_other_keys_level,
+                    }) => {
+                        event_ordinal = event_ordinal.saturating_add(1);
+                        if tx
+                            .send(PaneStreamEvent::KeyboardMode {
+                                pane,
+                                generation,
+                                event_ordinal,
+                                flags,
+                                modify_other_keys_level,
                             })
                             .is_err()
                         {

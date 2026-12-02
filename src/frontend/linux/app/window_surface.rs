@@ -95,6 +95,9 @@ pub(super) fn drain_view_store_render_events(
                 view.feed_full(&event.data)
             }
             ClientEventKind::PaneOutput => view.feed_output(&event.data),
+            // GTK 前端自己解析 `feed_output` 里的 OSC 52（`pane_input_state`），
+            // Core 单独上报的剪贴板事件在这里不重复写，免得两路抢写。
+            ClientEventKind::ClipboardWrite => {}
             ClientEventKind::PaneClosed
             | ClientEventKind::PaneResized
             | ClientEventKind::Other(_) => {}
