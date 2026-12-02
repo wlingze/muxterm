@@ -21,7 +21,7 @@ use super::releases::{
     same_version, ReleaseError, ReleaseInfo, RELEASES_API_URL,
 };
 use super::service::VERSION_ENV;
-use super::usage::{now_unix, VersionUsageHistory, HEARTBEAT_SECONDS};
+use super::usage::{now_unix, VersionUsageHistory, VersionUseSession};
 use super::NETWORK_TIMEOUT;
 
 /// 覆盖 releases API 地址（本地 mock / 企业镜像）。
@@ -273,7 +273,7 @@ pub struct VersionService {
     installed: Option<String>,
     usage: VersionUsageHistory,
     usage_path: Option<PathBuf>,
-    last_usage_touch: i64,
+    usage_started_at: Option<i64>,
 }
 
 impl Default for VersionService {
@@ -330,11 +330,11 @@ impl VersionService {
             installed: None,
             usage: VersionUsageHistory::new(),
             usage_path: None,
-            last_usage_touch: 0,
+            usage_started_at: None,
         }
     }
 
-    /// 开始记录当前版本的使用会话。由前端在应用启动时调用一次。
+    /// 开始记录当前版本的使用会话。只在内存里记开始时间，不写盘。
     pub fn start_usage_tracking(&mut self) {
         if self.usage_path.is_some() {
             return;
@@ -345,39 +345,11 @@ impl VersionService {
         self.track_usage_at(path);
     }
 
-    /// 测试与自定义布局：把使用记录写到指定文件。
+    /// 测试与自定义布局：从指定文件读历史，当前会话只放内存。
     pub fn track_usage_at(&mut self, path: PathBuf) {
-        let now = now_unix();
-        let mut usage = VersionUsageHistory::load(&path);
-        usage.start_session(&self.current_version, now);
-        if let Err(error) = usage.save(&path) {
-            tracing::warn!(target = "muxterm::update", "版本使用记录写入失败: {error}");
-        }
-        self.usage = usage;
+        self.usage = VersionUsageHistory::load(&path);
         self.usage_path = Some(path);
-        self.last_usage_touch = now;
-    }
-
-    /// 心跳：运行期间每 `HEARTBEAT_SECONDS` 更新一次最后使用时间。
-    pub fn touch_usage_if_due(&mut self) {
-        if self.usage_path.is_none() {
-            return;
-        }
-        let now = now_unix();
-        if now.saturating_sub(self.last_usage_touch) < HEARTBEAT_SECONDS {
-            return;
-        }
-        let Some(path) = self.usage_path.clone() else {
-            return;
-        };
-        self.last_usage_touch = now;
-        self.usage.touch(now);
-        if let Err(error) = self.usage.save(&path) {
-            tracing::warn!(
-                target = "muxterm::update",
-                "版本使用记录心跳写入失败: {error}"
-            );
-        }
+        self.usage_started_at = Some(now_unix());
     }
 
     pub fn current_version(&self) -> &str {
@@ -646,7 +618,11 @@ impl VersionService {
         let restart_command = self.restart_command().ok().map(|command| command.display());
         let usage: Vec<_> = self
             .usage
-            .summarize(now_unix())
+            .summarize(
+                self.usage_started_at
+                    .map(|started_at| (self.current_version.as_str(), started_at)),
+                now_unix(),
+            )
             .into_iter()
             .map(|summary| {
                 serde_json::json!({
@@ -705,12 +681,17 @@ impl VersionService {
 
 impl Drop for VersionService {
     fn drop(&mut self) {
-        let Some(path) = &self.usage_path else {
+        let (Some(path), Some(started_at)) = (&self.usage_path, self.usage_started_at) else {
             return;
         };
-        self.usage.finish(now_unix());
-        if let Err(error) = self.usage.save(path) {
-            tracing::warn!(target = "muxterm::update", "版本使用记录收尾失败: {error}");
+        let ended_at = now_unix().max(started_at);
+        let session = VersionUseSession {
+            version: self.current_version.clone(),
+            started_at,
+            ended_at,
+        };
+        if let Err(error) = VersionUsageHistory::append(path, &session) {
+            tracing::warn!(target = "muxterm::update", "版本使用记录追加失败: {error}");
         }
     }
 }
@@ -1166,9 +1147,9 @@ mod tests {
     }
 
     #[test]
-    fn records_current_version_usage_and_finishes_on_drop() {
+    fn usage_is_not_written_until_clean_exit() {
         let root = temp_root("usage");
-        let usage_path = root.join("version-usage.json");
+        let usage_path = root.join("version-usage.jsonl");
         let started;
         {
             let mut service = service(
@@ -1180,6 +1161,8 @@ mod tests {
                 &root,
             );
             service.track_usage_at(usage_path.clone());
+            assert!(!usage_path.exists(), "启动时不能写使用记录");
+
             let status = service.status_json();
             assert_eq!(status["usage"][0]["version"], "v1.0.0");
             assert_eq!(status["usage"][0]["current"], true);
@@ -1193,19 +1176,25 @@ mod tests {
 
         let history = VersionUsageHistory::load(&usage_path);
         assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0].version, "v1.0.0");
         assert_eq!(history.sessions()[0].started_at, started);
-        assert!(history.sessions()[0].ended_at.is_some());
+        assert!(history.sessions()[0].ended_at >= started);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn stale_usage_session_is_closed_at_its_last_heartbeat() {
-        let root = temp_root("usage-stale");
-        let usage_path = root.join("version-usage.json");
-        let mut old = VersionUsageHistory::new();
-        old.start_session("v1.0.0", 1_000);
-        old.touch(1_060);
-        old.save(&usage_path).unwrap();
+    fn existing_usage_is_merged_with_the_current_session() {
+        let root = temp_root("usage-merge");
+        let usage_path = root.join("version-usage.jsonl");
+        VersionUsageHistory::append(
+            &usage_path,
+            &VersionUseSession {
+                version: "v1.0.0".into(),
+                started_at: 1_000,
+                ended_at: 1_600,
+            },
+        )
+        .unwrap();
 
         {
             let mut service = service(
@@ -1217,12 +1206,15 @@ mod tests {
                 &root,
             );
             service.track_usage_at(usage_path.clone());
+            let status = service.status_json();
+            assert_eq!(status["usage"][0]["version"], "v1.0.0");
+            assert_eq!(status["usage"][0]["session_count"], 2);
+            assert_eq!(status["usage"][0]["current"], true);
         }
 
         let history = VersionUsageHistory::load(&usage_path);
         assert_eq!(history.sessions().len(), 2);
-        assert_eq!(history.sessions()[0].ended_at, Some(1_060));
-        assert!(history.sessions()[1].started_at > 1_060);
+        assert_eq!(history.sessions()[0].started_at, 1_000);
         let _ = std::fs::remove_dir_all(&root);
     }
 
