@@ -469,16 +469,31 @@ OSC 8 的 URI 存在 `Grid` 的链接表里，格子只存 `u16` 下标（滚回
 面板分三段，解决「归属不到就整页空白」：
 
 1. **转发**（`forwards`）：面板底部填端口 + 选 `127.0.0.1` / `0.0.0.0`（默认
-   loopback，`0.0.0.0` = 局域网可见），Enter 或「转发」提交。Core 用
-   `forward::ManualForward` 在本机起 listener，把 TCP 代理到
-   `127.0.0.1:<port>`；目标端口被服务自己占着时换临时端口，行里显示
-   `目标 → 绑定:真实端口`，Open/Copy 都走真实端口。**会话级**：关掉 app 就没了
-   （不写 `config.toml`）。SSH workspace 明确拒绝 —— 本机 listener 转发不到远端，
-   那是 `forward_ssh_port` 的职责，静默成功只会让用户以为「已经绑出来了」。
+   loopback，`0.0.0.0` = 局域网可见），Enter 或「转发」提交。
+   - 本机 workspace：Core 用 `forward::ManualForward` 起本地 listener，把 TCP
+     代理到 `127.0.0.1:<port>`；目标端口被服务自己占着时换临时端口。
+   - SSH workspace：Core 起独立 `ssh -L 绑定:<临时端口>:127.0.0.1:<port>` 隧道
+     （`forward_ssh_manual_port`，不要求端口先被发现），本地端口由 OpenSSH
+     决定，异步回填。两个分支最终都是 `目标 → 绑定:真实端口` 的转发行，
+     Open/Copy 走真实本地端口。**会话级**：关掉 app 就没了（不写 `config.toml`）。
 2. **按 tab 分组**（`ports`）：进程树归属出来的本工作区端口。
 3. **本机端口**（`machine_ports`）：归属不到任何 pane 的监听（daemonize、
    父进程已退出）。归属为空但有本机端口时，先显示一行说明
    （`PortsUnattributed`），再列本机端口。转发自己的 listener 不在这里重复出现。
+
+SSH workspace 换一套数据源（本地进程树扫不到远端 pid）：
+
+- 轮询 `muxterm_workspace_ssh_ports_json`（Core 用现有 SSH 连接跑远端
+  `ss`/`lsof`，2s 缓存；`ssh -G` 解析远端浏览器地址）。面板按
+  `remote_host` 打开 `http://<host>:<port>`，不经过本地端口。
+- **远端端口**段（`ssh_ports`）：每行 `:PORT · 远端地址 · 转发 · 打开`。
+  - 转发中（`pending`）显示「转发中…」，按钮置灰；
+  - 失败显示 Core 给的真实错误（红字），可直接重试；
+  - 有 `local_port` 的行提升成上面的转发行（Open/Copy/Stop 全走本地 listener）。
+- 提交转发时前端先乐观标成 pending，不等 1.5s 轮询才出现；隧道建好后行自动
+  换成转发行。关闭 workspace 时 Core 一并收掉 `ssh -L` 子进程。
+- 本机面板与 SSH 面板共用一个 `PortsState`：本地快照回来会清掉 SSH 字段，
+  反过来也一样，切 workspace 不会串台。
 
 徽标只数归属到本 workspace 的端口；本机端口与转发不参与 toast。
 FFI：`muxterm_workspace_ports_json`（+`machine_ports` / `forwards`）、
@@ -816,7 +831,7 @@ GPUI 的 CI 分两段：先跑一次**统一测试**，通过后**并行**跑三
     `Cmd-[` / `Cmd-]` 按当前 tab 布局选目标（含 zoom）、面板三条身份去重
     （provenance / canonical target / 名字）、活动快照填充 Agents/Commands、Info 复制按钮、
     空闲 pump 不重绘、侧栏可拖宽度与三段分区、tab 等宽铺满与活动状态色、
-    tab 溢出时横向滚动且活动 tab 自动滚入视野、
+    tab 溢出时横向滚动且活动 tab 自动滚入视野、SSH 端口面板的远端行/转发中/失败/转发行、
     Cmd-V 图片优先粘贴、空输入框光标在占位文案之前）：侧栏 / tab / 状态栏 / Cmd-P 面板（含 discovery 到的现有 runtime）/
     Cmd-Shift-P 命令面板 / 输入框 / 设置 / Open 入口 / 历史回填 / 菜单动作，并断言真实布局
     （侧栏 240pt、24pt 单条栏、命令面板 600×360），全部走真实 `GpuiApp`。

@@ -64,6 +64,22 @@ pub struct ClientSshPort {
     pub pending: bool,
     #[serde(default)]
     pub error: Option<String>,
+    /// 端口来自 pane 输出（`discovered`）还是远端监听扫描。
+    #[serde(default)]
+    pub discovered: bool,
+    /// 转发 listener 是否绑在 `0.0.0.0`。
+    #[serde(default)]
+    pub lan_access_enabled: bool,
+}
+
+/// One SSH port listing with the remote browse address and scan status.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientSshPortListing {
+    pub ports: Vec<ClientSshPort>,
+    pub scan_pending: bool,
+    pub scan_error: Option<String>,
+    pub remote_host: Option<String>,
+    pub remote_host_error: Option<String>,
 }
 
 /// A local TCP listener attributed to a pane/tab by process tree.
@@ -2799,12 +2815,18 @@ impl CoreBridge {
         ))
     }
 
-    pub fn workspace_ssh_ports(&self, workspace_id: &str) -> anyhow::Result<Vec<ClientSshPort>> {
+    pub fn workspace_ssh_ports(&self, workspace_id: &str) -> anyhow::Result<ClientSshPortListing> {
         let workspace_id = cstring(workspace_id);
         let value = Self::discovery_json(|| unsafe {
             ffi::muxterm_workspace_ssh_ports_json(self.handle.as_ptr(), workspace_id.as_ptr())
         })?;
-        Ok(serde_json::from_value(value["ports"].clone())?)
+        Ok(ClientSshPortListing {
+            ports: serde_json::from_value(value["ports"].clone()).unwrap_or_default(),
+            scan_pending: value["scan_pending"].as_bool().unwrap_or(false),
+            scan_error: value["scan_error"].as_str().map(str::to_string),
+            remote_host: value["remote_host"].as_str().map(str::to_string),
+            remote_host_error: value["remote_host_error"].as_str().map(str::to_string),
+        })
     }
 
     /// 本机 web 服务端口（进程树归属到 pane/tab）。每次调用触发一次
@@ -2823,13 +2845,14 @@ impl CoreBridge {
         })
     }
 
-    /// 手动端口转发：本机 listener → `127.0.0.1:port`，返回真实监听端口。
+    /// 手动端口转发。本机：起 listener，返回真实监听端口；SSH：异步起
+    /// `ssh -L`，本地端口稍后由 `workspace_ssh_ports` 公布（返回 `None`）。
     pub fn forward_workspace_manual_port(
         &self,
         workspace_id: &str,
         target_port: u16,
         allow_lan: bool,
-    ) -> anyhow::Result<u16> {
+    ) -> anyhow::Result<Option<u16>> {
         let workspace_id = cstring(workspace_id);
         let value = Self::discovery_json(|| unsafe {
             ffi::muxterm_workspace_manual_port_forward_json(
@@ -2839,10 +2862,9 @@ impl CoreBridge {
                 allow_lan,
             )
         })?;
-        value["local_port"]
+        Ok(value["local_port"]
             .as_u64()
-            .and_then(|port| u16::try_from(port).ok())
-            .ok_or_else(|| anyhow::anyhow!("Core did not report the forwarded port"))
+            .and_then(|port| u16::try_from(port).ok()))
     }
 
     pub fn stop_workspace_manual_port(
@@ -2859,6 +2881,24 @@ impl CoreBridge {
             )
         })?;
         Ok(value["stopped"].as_bool().unwrap_or(false))
+    }
+
+    pub fn forward_workspace_ssh_port_with_access(
+        &self,
+        workspace_id: &str,
+        remote_port: u16,
+        allow_lan: bool,
+    ) -> anyhow::Result<()> {
+        let workspace_id = cstring(workspace_id);
+        Self::discovery_json(|| unsafe {
+            ffi::muxterm_workspace_ssh_port_forward_with_access(
+                self.handle.as_ptr(),
+                workspace_id.as_ptr(),
+                u32::from(remote_port),
+                allow_lan,
+            )
+        })?;
+        Ok(())
     }
 
     pub fn forward_workspace_ssh_port(

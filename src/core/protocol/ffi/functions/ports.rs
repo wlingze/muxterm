@@ -126,6 +126,17 @@ pub unsafe extern "C" fn muxterm_workspace_manual_port_forward_json(
             return json_error("port is outside the valid range");
         };
         let workspace_id = parse_workspace_id(&workspace_id);
+        // SSH 工作区：远端端口转发走 `ssh -L`，由 Core 起独立隧道进程；
+        // 本地端口要等 OpenSSH 起来才知道，所以这里只回 pending。
+        if workspace_id.transport == "ssh" {
+            return match (*handle).forward_ssh_manual_port(&workspace_id, target_port, allow_lan) {
+                Ok(()) => json_string(serde_json::json!({
+                    "ok": true,
+                    "pending": true,
+                })),
+                Err(error) => json_error(format!("{error:#}")),
+            };
+        }
         match (*handle).start_manual_port_forward(&workspace_id, target_port, allow_lan) {
             Ok(local_port) => json_string(serde_json::json!({
                 "ok": true,
@@ -159,7 +170,11 @@ pub unsafe extern "C" fn muxterm_workspace_manual_port_stop_json(
             return json_error("port is outside the valid range");
         };
         let workspace_id = parse_workspace_id(&workspace_id);
-        let stopped = (*handle).stop_manual_port_forward(&workspace_id, target_port);
+        let stopped = if workspace_id.transport == "ssh" {
+            (*handle).stop_ssh_port_forward(&workspace_id, target_port)
+        } else {
+            (*handle).stop_manual_port_forward(&workspace_id, target_port)
+        };
         json_string(serde_json::json!({
             "ok": true,
             "stopped": stopped,

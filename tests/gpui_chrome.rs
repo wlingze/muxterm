@@ -6179,6 +6179,89 @@ fn manual_port_forward_row_and_form(cx: &mut TestAppContext) {
     );
 }
 
+/// SSH 工作区：面板列远端端口，能直接转发；转发中/失败/已完成各有状态。
+#[gpui::test]
+fn ssh_workspace_ports_show_remote_rows_and_forward_actions(cx: &mut TestAppContext) {
+    use muxterm::frontend::utils::corebridge::{ClientSshPort, ClientSshPortListing};
+    fn ssh_port(
+        remote_port: u16,
+        local_port: Option<u16>,
+        pending: bool,
+        error: Option<&str>,
+    ) -> ClientSshPort {
+        ClientSshPort {
+            remote_port,
+            local_port,
+            pending,
+            error: error.map(str::to_string),
+            discovered: true,
+            lan_access_enabled: false,
+        }
+    }
+
+    let mut store = ViewStore::default();
+    store.replace_topology(
+        workspace("ssh/devbox@dev@herdr@/srv/app", "devbox", true),
+        vec![ClientTab {
+            id: 1,
+            name: "main".to_string(),
+            is_active: true,
+        }],
+        vec![(
+            1,
+            vec![ClientPane {
+                id: 10,
+                cols: 80,
+                rows: 24,
+                is_active: true,
+                title: "zsh".to_string(),
+            }],
+        )],
+    );
+    let (view, cx) = mount(store, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.set_ssh_ports_for_tests(ClientSshPortListing {
+                ports: vec![
+                    ssh_port(3000, None, false, None),
+                    ssh_port(5173, None, true, None),
+                    ssh_port(8080, None, false, Some("remote port is not listening")),
+                    ssh_port(9000, Some(49000), false, None),
+                ],
+                scan_pending: false,
+                scan_error: None,
+                remote_host: Some("devbox.example".to_string()),
+                remote_host_error: None,
+            });
+            app.open_ports(cx);
+        })
+    });
+    cx.run_until_parked();
+
+    for selector in [
+        "ssh-port-3000",
+        "ssh-port-3000-forward",
+        "ssh-port-3000-open",
+        "ssh-port-5173",
+        "ssh-port-8080-error",
+        // 有本地端口的走转发行：Open / Copy / Stop 都是本机 listener。
+        "port-forward-9000",
+        "port-forward-9000-open",
+        "port-stop-9000",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "SSH 端口面板缺少 {selector}"
+        );
+    }
+    assert!(
+        cx.debug_bounds("ports-empty").is_none(),
+        "有远端端口时不该显示空态"
+    );
+    let badge = cx.update(|_, cx| view.update(cx, |app, _| app.port_badge()));
+    assert_eq!(badge.as_deref(), Some("4"), "徽标数远端端口");
+}
+
 /// 非法端口（0）提交后必须给出错误提示，而不是静默失败。
 #[gpui::test]
 fn manual_port_form_reports_invalid_ports(cx: &mut TestAppContext) {

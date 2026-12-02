@@ -1519,7 +1519,10 @@ impl GpuiApp {
         self.refresh_attention()
     }
 
-    /// 拉一次本机 web 服务端口快照，返回是否出现新端口（弹 toast 用）。
+    /// 拉一次端口快照，返回是否出现新端口（弹 toast 用）。
+    ///
+    /// SSH 工作区走远端发现（`ssh_ports_json`）：本地进程树扫不到远端 pid，
+    /// 而且远端端口要由 Core 起 `ssh -L` 才能在本机点开。
     pub fn refresh_ports(&mut self) -> bool {
         let Some(pump) = self.pump.as_ref() else {
             return false;
@@ -1527,7 +1530,22 @@ impl GpuiApp {
         let Some(workspace) = self.visible.clone() else {
             return false;
         };
+        let ssh = self.workspace_is_ssh(&workspace);
+        self.ports.is_ssh = ssh;
         let now = std::time::Instant::now();
+        if ssh {
+            return match pump.client().workspace_ssh_ports(&workspace) {
+                Ok(listing) => {
+                    self.ports.apply_ssh(listing, now);
+                    false
+                }
+                Err(error) => {
+                    self.ports.error = Some(error.to_string());
+                    self.ports.polled_at = Some(now);
+                    false
+                }
+            };
+        }
         match pump.client().workspace_ports(&workspace) {
             Ok(snapshot) => {
                 // 扫描失败时保留上一份列表：lsof 一次超时不该让面板闪空。
@@ -1553,6 +1571,23 @@ impl GpuiApp {
                 false
             }
         }
+    }
+
+    /// 这个 workspace 是不是 SSH transport。真实 Core id 是
+    /// `transport/alias/session/runtime/path`；`resolved_target` 是同一事实的
+    /// 结构化版本（测试/兼容 id 也能认出来）。
+    fn workspace_is_ssh(&self, workspace_id: &str) -> bool {
+        if workspace_id.starts_with("ssh/") {
+            return true;
+        }
+        self.store
+            .workspace(workspace_id)
+            .and_then(|view| view.workspace.as_ref())
+            .and_then(|workspace| workspace.resolved_target.as_ref())
+            .and_then(|target| target.get("canonical"))
+            .and_then(|canonical| canonical.get("transport"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|transport| transport == "ssh")
     }
 
     /// 按 `PORTS_INTERVAL` 节流拉端口快照；同时清理过期 toast。
@@ -1611,6 +1646,15 @@ impl GpuiApp {
             None,
             std::time::Instant::now(),
         );
+    }
+
+    /// 验收测试用：注入一份 SSH 远端端口快照。
+    #[doc(hidden)]
+    pub fn set_ssh_ports_for_tests(
+        &mut self,
+        listing: crate::frontend::utils::corebridge::ClientSshPortListing,
+    ) {
+        self.ports.apply_ssh(listing, std::time::Instant::now());
     }
 
     /// 手动转发：在输入框里打字。
@@ -1676,7 +1720,27 @@ impl GpuiApp {
                 allow_lan: self.ports.add_lan,
             },
         );
+        if self.ports.is_ssh {
+            self.ports.mark_pending_ssh(port);
+        }
         self.ports.clear_input();
+        cx.notify();
+    }
+
+    /// 远端端口行上的「转发」：和手动表单同一条命令，Core 按 transport 分流。
+    pub fn submit_ssh_port_forward(&mut self, remote_port: u16, cx: &mut Context<Self>) {
+        let Some(workspace) = self.visible.clone() else {
+            return;
+        };
+        self.ports.action_error = None;
+        self.commands.push(
+            crate::frontend::command_queue::ClientCommand::ManualPortForward {
+                workspace_id: workspace,
+                target_port: remote_port,
+                allow_lan: self.ports.add_lan,
+            },
+        );
+        self.ports.mark_pending_ssh(remote_port);
         cx.notify();
     }
 
@@ -1692,6 +1756,9 @@ impl GpuiApp {
                 target_port,
             },
         );
+        if self.ports.is_ssh {
+            self.ports.mark_stopped_ssh(target_port);
+        }
         cx.notify();
     }
 
