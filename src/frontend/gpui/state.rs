@@ -295,6 +295,11 @@ pub struct GpuiApp {
     panel_scroll: gpui::ScrollHandle,
     /// 端口面板列表的滚动位置（本机端口可能几十条）。
     ports_scroll: gpui::ScrollHandle,
+    /// tab 带的横向滚动位置：tab 数超过宽度后仍要能滚到最后一个。
+    tab_strip_scroll: gpui::ScrollHandle,
+    /// active tab 的自动滚入状态：active 变了才重新要求滚动，滚到可见后
+    /// 就停手（用户再滚走不会被每帧拽回来）。
+    tab_strip_reveal: std::cell::Cell<crate::frontend::gpui::state::TabStripReveal>,
     open_pending: bool,
     /// 打开请求的起始时刻：Core 不回应时用它兜底解卡。
     open_started: Option<std::time::Instant>,
@@ -310,6 +315,15 @@ pub struct GpuiApp {
     /// 用户手动隐藏的命令行（只在前端生效）。
     pub(crate) hidden_commands:
         std::collections::HashSet<crate::frontend::gpui::chrome::sidebar_view::CommandKey>,
+}
+
+/// tab 带自动滚动的状态：哪个 tab 是 active、它是否已经滚到可见，
+/// 以及当时的可用宽度（窗口缩放后要重新滚一次）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TabStripReveal {
+    pub(crate) tab: Option<u32>,
+    pub(crate) revealed: bool,
+    pub(crate) width: f32,
 }
 
 impl GpuiApp {
@@ -452,6 +466,8 @@ impl GpuiApp {
             socket: socket.clone(),
             panel_scroll: gpui::ScrollHandle::new(),
             ports_scroll: gpui::ScrollHandle::new(),
+            tab_strip_scroll: gpui::ScrollHandle::new(),
+            tab_strip_reveal: std::cell::Cell::new(Default::default()),
             open_pending: false,
             open_started: None,
             open_title: None,
@@ -1361,6 +1377,8 @@ impl GpuiApp {
             socket: None,
             panel_scroll: gpui::ScrollHandle::new(),
             ports_scroll: gpui::ScrollHandle::new(),
+            tab_strip_scroll: gpui::ScrollHandle::new(),
+            tab_strip_reveal: std::cell::Cell::new(Default::default()),
             open_pending: false,
             open_started: None,
             open_title: None,
@@ -3081,6 +3099,16 @@ impl GpuiApp {
             0.0
         };
         (self.window_width - chrome - TAB_STRIP_CHROME_WIDTH).max(120.0)
+    }
+
+    /// tab 带横向滚动的句柄（渲染时 `track_scroll`）。
+    pub fn tab_strip_scroll_handle(&self) -> &gpui::ScrollHandle {
+        &self.tab_strip_scroll
+    }
+
+    /// active tab 的自动滚入状态（见 [`TabStripReveal`]）。
+    pub(crate) fn tab_strip_reveal(&self) -> &std::cell::Cell<TabStripReveal> {
+        &self.tab_strip_reveal
     }
 
     /// 打开目标配置窗口；`None` 表示新建。

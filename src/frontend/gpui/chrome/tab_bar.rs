@@ -37,11 +37,77 @@ impl GpuiApp {
         let count = items.len();
         let style = self.tab_bar_style();
         let viewport = self.tab_strip_width();
-        let width = style.tab_width(viewport, count);
-        let equal = style == TabBarStyle::EqualWidth && count > 0;
+        let gap = if style == TabBarStyle::EqualWidth {
+            2.0
+        } else {
+            3.0
+        };
+        // 尺寸策略：`fill` 用 `flex_1` 分摊（受最小/最大宽度约束），否则定宽。
+        // 最小宽度让 tab 多到放不下时不再无限压扁，而是撑出内容宽度、由整条
+        // 带子横向滚动。
+        let sizing = match style {
+            TabBarStyle::EqualWidth => TabSizing {
+                fill: true,
+                width: TabBarStyle::MINIMUM_EQUAL_TAB_WIDTH,
+                max_width: None,
+            },
+            TabBarStyle::Fixed => TabSizing {
+                fill: false,
+                width: TabBarStyle::FIXED_TAB_WIDTH,
+                max_width: None,
+            },
+            TabBarStyle::Compact => TabSizing {
+                fill: true,
+                width: TabBarStyle::MINIMUM_EQUAL_TAB_WIDTH,
+                max_width: Some(TabBarStyle::MAXIMUM_FITTED_TAB_WIDTH),
+            },
+        };
+        // active tab 变了、或可用宽度变了（窗口缩放）才重新定位横向滚动；
+        // 定位一次后就停手，用户自己滚走不会被下一帧拽回来。
+        use crate::frontend::gpui::state::TabStripReveal;
+        let active_id = items
+            .iter()
+            .find(|item| item.active)
+            .map(|item| item.tab_id);
+        let active_index = items.iter().position(|item| item.active);
+        let mut reveal = self.tab_strip_reveal().get();
+        if reveal.tab != active_id || (reveal.width - viewport).abs() > 0.5 {
+            reveal = TabStripReveal {
+                tab: active_id,
+                revealed: false,
+                width: viewport,
+            };
+        }
+        if let (Some(index), false) = (active_index, reveal.revealed) {
+            // tab 溢出时每个都被 `min_w` 钉在下限，位置可以直接算出来。
+            // 可用宽度用 `tab_strip_width()`（保守值，可能比真实带子窄）：
+            // 宁可多滚一点，也不把活动 tab 留在视野外；越界部分由滚动容器
+            // 自己 clamp 到真实上限。
+            let content = sizing.width * count as f32 + gap * count.saturating_sub(1) as f32;
+            let view = viewport.min(content).max(1.0);
+            let max_scroll = (content - view).max(0.0);
+            let item_left = index as f32 * (sizing.width + gap);
+            let item_right = item_left + sizing.width;
+            let handle = self.tab_strip_scroll_handle();
+            let current = f32::from(handle.offset().x);
+            let visible = item_left + current >= -0.5 && item_right + current <= view + 0.5;
+            let desired = if visible {
+                current
+            } else if item_left + current < 0.0 {
+                -item_left
+            } else {
+                view - item_right
+            }
+            .clamp(-max_scroll, 0.0);
+            if (desired - current).abs() > 0.5 {
+                handle.set_offset(gpui::point(px(desired), px(0.0)));
+            }
+            reveal.revealed = true;
+        }
+        self.tab_strip_reveal().set(reveal);
         let tabs: Vec<AnyElement> = items
             .into_iter()
-            .map(|item| render_tab(item, &theme, cx, width, equal))
+            .map(|item| render_tab(item, &theme, cx, sizing))
             .collect();
         div()
             .id("tab-strip")
@@ -49,10 +115,13 @@ impl GpuiApp {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(if equal { 2.0 } else { 3.0 }))
-            // 等宽样式必须把整条带子占满：`flex_1` 让它吃掉中间所有空间，
-            // 每个 tab 再 `flex_1` 平分；fixed/compact 用自然宽度。
-            .when(equal, |element| element.flex_1().min_w(px(0.0)))
+            .gap(px(gap))
+            // 占满状态栏中间；内容超宽时由 `overflow_x_scroll` 横向滚动，
+            // 滚轮 / 触控板都走 gpui 的 overflow 处理。
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_x_scroll()
+            .track_scroll(self.tab_strip_scroll_handle())
             .children(tabs)
             .into_any_element()
     }
@@ -71,12 +140,21 @@ pub fn tab_state_color(item: &TabBarItem, theme: &Theme) -> Rgba {
     }
 }
 
+/// 单个 tab 的尺寸策略。
+#[derive(Clone, Copy)]
+pub(crate) struct TabSizing {
+    /// `flex_1` 分摊剩余宽度；否则固定宽度。
+    fill: bool,
+    /// `fill` 时是最小宽度，否则是固定宽度。
+    width: f32,
+    max_width: Option<f32>,
+}
+
 pub(crate) fn render_tab(
     item: TabBarItem,
     theme: &Theme,
     cx: &mut gpui::Context<GpuiApp>,
-    width: Option<f32>,
-    equal: bool,
+    sizing: TabSizing,
 ) -> AnyElement {
     let tab_id = item.tab_id;
     let active = item.active;
@@ -173,10 +251,16 @@ pub(crate) fn render_tab(
         .rounded(px(4.0))
         .bg(background)
         .cursor_pointer()
-        // 等宽样式：每个 tab 平分整条带子；fixed/compact 用固定宽度。
-        .when(equal, |element| element.flex_1().min_w(px(0.0)))
-        .when_some(width.filter(|_| !equal), |element, width| {
-            element.w(px(width)).flex_none()
+        // 等宽 / compact 用 `flex_1` 铺满，`min_w` 保证字号看得清；tab 数
+        // 超过可用宽度时由整条带子横向滚动，而不是把标题压到只剩半个字。
+        .when(sizing.fill, |element| {
+            element
+                .flex_1()
+                .min_w(px(sizing.width))
+                .when_some(sizing.max_width, |element, max| element.max_w(px(max)))
+        })
+        .when(!sizing.fill, |element| {
+            element.w(px(sizing.width)).flex_none()
         })
         // 底部状态线：active 用强调色（或聚合身份色），有活动状态时用状态色，
         // 这样没被选中的 tab 也能看出「在跑 / 跑完了」。

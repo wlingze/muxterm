@@ -227,12 +227,16 @@ impl Render for GpuiApp {
                     .flex_row()
                     .flex_1()
                     .min_h(px(0.0))
+                    // 没有 `min_w(0)`，宽内容（tab 带、长输出）会把整行撑出
+                    // 窗口宽度，滚动容器就永远不认为自己在溢出。
+                    .min_w(px(0.0))
                     .child(sidebar)
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
+                            .min_w(px(0.0))
                             .h_full()
                             .child(bar_top)
                             .child(
