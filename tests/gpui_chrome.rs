@@ -4591,6 +4591,75 @@ fn tabs_fill_the_bar_equally_by_default(cx: &mut TestAppContext) {
     );
 }
 
+/// tab 数量超过可用宽度时不能被裁掉：整条带子横向滚动，活动 tab 自动滚入视野。
+#[gpui::test]
+fn overflowing_tabs_scroll_and_reveal_the_active_tab(cx: &mut TestAppContext) {
+    const COUNT: u32 = 16;
+    let mut store = ViewStore::default();
+    let tabs: Vec<ClientTab> = (1..=COUNT)
+        .map(|id| ClientTab {
+            id,
+            name: format!("tab-{id}"),
+            is_active: id == COUNT,
+        })
+        .collect();
+    let panes: Vec<(u32, Vec<ClientPane>)> = (1..=COUNT)
+        .map(|id| {
+            (
+                id,
+                vec![ClientPane {
+                    id: 100 + id,
+                    cols: 80,
+                    rows: 24,
+                    is_active: true,
+                    title: format!("tab-{id}"),
+                }],
+            )
+        })
+        .collect();
+    store.replace_topology(workspace("local@@dev@tmux@dev", "dev", true), tabs, panes);
+    let (view, cx) = mount(store, cx);
+    cx.simulate_resize(size(px(700.0), px(800.0)));
+    cx.run_until_parked();
+
+    let strip = cx.debug_bounds("tab-strip").expect("tab 带必须渲染");
+    let handle = cx.update(|_, cx| view.update(cx, |app, _| app.tab_strip_scroll_handle().clone()));
+    assert!(
+        f32::from(handle.max_offset().width) > 1.0,
+        "16 个 tab 必须超出可视宽度：max_offset={:?}",
+        handle.max_offset()
+    );
+    // 最后一个 tab 是活动 tab：首帧就要滚进视野，而不是停在左边看不见。
+    assert!(
+        f32::from(handle.offset().x) < -1.0,
+        "活动 tab 必须自动滚入视野：offset={:?}",
+        handle.offset()
+    );
+    let last = cx.debug_bounds("tab-16").expect("最后一个 tab 仍要渲染");
+    assert!(
+        f32::from(last.origin.x) >= f32::from(strip.origin.x) - 1.0
+            && f32::from(last.origin.x) + f32::from(last.size.width)
+                <= f32::from(strip.origin.x) + f32::from(strip.size.width) + 1.0,
+        "活动 tab 必须在可视区内：strip={strip:?} last={last:?}"
+    );
+
+    // 鼠标滚轮在 tab 带上要能横向滚（触控板横扫 / 纵向 delta 都映射到 x 轴）。
+    let before = f32::from(handle.offset().x);
+    cx.simulate_mouse_move(strip.center(), None, gpui::Modifiers::none());
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: strip.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(80.), px(0.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let after = f32::from(handle.offset().x);
+    assert!(
+        after > before + 1.0,
+        "滚轮必须能把 tab 带往回滚：before={before} after={after}"
+    );
+}
+
 /// 用户报障（截图 3）：tab 要用颜色区分运行中 / 完成。
 #[gpui::test]
 fn tab_colours_follow_the_activity_state(_cx: &mut TestAppContext) {

@@ -388,6 +388,14 @@ tab 栏宽度策略来自 Core 配置 `[ui] tab_bar_style`（`equal_width` 缺�
 `distribution = .fillEqually` + trailing constraint。tab 的颜色跟着活动状态走
 （working / blocked / done 用状态色，idle 用 muted），不只在活动 tab 上画。
 
+tab 数超过带子宽度时**不再无限压扁**：每个 tab 有最小宽度
+（等宽 / compact 96pt，fixed 128pt，compact 上限 280pt），flex 排不下就撑出
+内容宽度，由 `#tab-strip` 的 `overflow_x_scroll()` + `track_scroll` 横向滚动，
+滚轮和触控板都可用。活动 tab 变化（或窗口宽度变化）时自动滚进视野：
+`TabStripReveal` 记录 active tab 与当时的可用宽度，只滚一次，用户自己滚走后
+不会被下一帧拽回来。滚动容器要真能「溢出」，正文行与主列必须带 `min_w(0)`、
+状态栏必须 `w_full` —— 少一个，flex 子项就会按内容撑宽，滚动永远不触发。
+
 ### 5.7 绘制开销与后台输出
 
 2026-11-17 用户报障 CPU 持续约 100%。只读采样实际 app（PID 31493，
@@ -808,6 +816,7 @@ GPUI 的 CI 分两段：先跑一次**统一测试**，通过后**并行**跑三
     `Cmd-[` / `Cmd-]` 按当前 tab 布局选目标（含 zoom）、面板三条身份去重
     （provenance / canonical target / 名字）、活动快照填充 Agents/Commands、Info 复制按钮、
     空闲 pump 不重绘、侧栏可拖宽度与三段分区、tab 等宽铺满与活动状态色、
+    tab 溢出时横向滚动且活动 tab 自动滚入视野、
     Cmd-V 图片优先粘贴、空输入框光标在占位文案之前）：侧栏 / tab / 状态栏 / Cmd-P 面板（含 discovery 到的现有 runtime）/
     Cmd-Shift-P 命令面板 / 输入框 / 设置 / Open 入口 / 历史回填 / 菜单动作，并断言真实布局
     （侧栏 240pt、24pt 单条栏、命令面板 600×360），全部走真实 `GpuiApp`。

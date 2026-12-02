@@ -60,7 +60,8 @@ impl TabBarStyle {
     ///
     /// 对照 macOS `StatusBarView.swift` 的 `fillsViewport`：只有等宽样式把
     /// `tabStackTrailingConstraint` 激活并铺满视口；fixed / compact 保持自然
-    /// 宽度从左排。
+    /// 宽度从左排。返回 `None` 的样式由渲染层用 `flex_1` 平分，并受
+    /// `MINIMUM_EQUAL_TAB_WIDTH` 约束：放不下时撑出内容宽度、整条带子横向滚动。
     pub fn tab_width(self, viewport: f32, count: usize) -> Option<f32> {
         match self {
             // `None` = 交给 flex 平分（`flex_1`），不再写死像素。

@@ -166,6 +166,9 @@ impl GpuiApp {
             .items_center()
             .gap(px(8.0))
             .debug_selector(|| "status-bar".to_string())
+            // 必须有确定宽度：tab 带用 `flex_1 + overflow_x_scroll`，父级若按
+            // 内容撑宽，滚动容器就会长到内容宽度而永远不溢出。
+            .w_full()
             .h(px(STATUS_BAR_HEIGHT))
             .px(px(TAB_BAR_INSET))
             .overflow_hidden()
