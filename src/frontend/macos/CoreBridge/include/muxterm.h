@@ -74,6 +74,7 @@ struct CLayoutNode {
 #define STATE_TAB_ORDER_CHANGED   18u
 #define STATE_PANE_FRAME          19u
 #define STATE_PANE_TITLE_CHANGED  20u
+#define STATE_CLIPBOARD_WRITE     21u
 #define STATE_OTHER               99u
 
 #define TASK_SPLIT_PANE  0u

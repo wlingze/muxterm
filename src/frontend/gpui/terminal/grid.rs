@@ -144,6 +144,12 @@ pub struct Grid {
     links: Vec<String>,
     /// 当前生效的 OSC 8 链接（0 = 没有）。
     link: u16,
+    /// OSC 52 要求写进本机剪贴板的文本。
+    ///
+    /// 网格只负责解析，拿不到 UI 句柄；app 在下一拍用
+    /// [`Grid::take_clipboard_writes`] 取走。pi 这类 agent CLI 把「选中即复制」
+    /// 发成 OSC 52，开关（allow-passthrough）由前端决定。
+    clipboard: Vec<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -214,6 +220,7 @@ impl Grid {
             title: String::new(),
             links: Vec::new(),
             link: 0,
+            clipboard: Vec::new(),
         }
     }
 
@@ -670,6 +677,16 @@ impl Grid {
 
     pub(crate) fn set_title(&mut self, title: String) {
         self.title = title;
+    }
+
+    /// 应用写入的 OSC 52 文本；调用方负责真正写进系统剪贴板。
+    pub(crate) fn take_clipboard_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.clipboard)
+    }
+
+    /// 记一条 OSC 52 写入（由解析器调用）。
+    pub(crate) fn push_clipboard(&mut self, text: String) {
+        self.clipboard.push(text);
     }
 
     pub(crate) fn apply_sgr(&mut self, params: &[u16]) {

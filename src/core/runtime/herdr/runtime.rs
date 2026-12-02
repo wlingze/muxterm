@@ -2706,6 +2706,57 @@ impl HerdrRuntime {
                     slot.pending_mouse = Some((enabled, sgr_pixels));
                     slot.mouse_dirty = true;
                 }
+                PaneStreamEvent::Clipboard {
+                    pane,
+                    generation,
+                    event_ordinal,
+                    data,
+                } => {
+                    let Some(slot) = self.stream_slots.get_mut(&pane) else {
+                        continue;
+                    };
+                    // 旧 generation 的流不能往当前剪贴板里写。
+                    if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
+                        continue;
+                    }
+                    let Some(text) = crate::protocol::terminal::emulate::decode_clipboard_payload(
+                        data.as_bytes(),
+                    ) else {
+                        continue;
+                    };
+                    Self::push_control(
+                        &mut self.events,
+                        ControlEvent::ClipboardWrite { pane, text },
+                    );
+                }
+                PaneStreamEvent::KeyboardMode {
+                    pane,
+                    generation,
+                    event_ordinal,
+                    flags,
+                    modify_other_keys_level,
+                } => {
+                    let Some(slot) = self.stream_slots.get_mut(&pane) else {
+                        continue;
+                    };
+                    if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
+                        continue;
+                    }
+                    slot.keyboard_mode = Some((flags, modify_other_keys_level));
+                    if Self::enhanced_keyboard_mode(slot.keyboard_mode) {
+                        // 不进输入判断：只作诊断。应用要求 kitty /
+                        // modifyOtherKeys 时，修饰键交给 Herdr 编码；可打印
+                        // 字节与 Enter/Tab/退格仍与 legacy 一致。
+                        tracing::debug!(
+                            target = "muxterm::herdr",
+                            workspace = %self.workspace_id,
+                            pane = %pane,
+                            flags,
+                            modify_other_keys_level,
+                            "pane negotiated an enhanced keyboard protocol"
+                        );
+                    }
+                }
                 PaneStreamEvent::Closed {
                     pane,
                     generation,
@@ -3884,6 +3935,35 @@ impl HerdrRuntime {
 
     /// `Task::WriteRaw` 的字节按语义分类：编辑键走 `pane.send_keys`，文本/CSI
     /// 走 `pane.send_text`，两者都在同一个 API socket 上按顺序执行。
+    /// 能原样写进 PTY 的纯文本：不含控制字符、不是转义序列、不是整段粘贴。
+    ///
+    /// 换行必须排除：`\r` 会立刻执行命令，粘贴要走 bracketed paste；
+    /// 制表符排序交给 RPC 路径，保持 `send_keys` 的 tab 语义。
+    fn raw_text(data: &[u8]) -> bool {
+        !data.is_empty()
+            && data.len() <= 1024
+            && data
+                .iter()
+                .all(|byte| (0x20..=0x7e).contains(byte) || *byte >= 0x80)
+    }
+
+    /// 单次按键产生的、任何键盘协议下字节都相同的按键。
+    ///
+    /// 回车 `\r`、Tab `\t`、退格 `0x7f`：kitty / modifyOtherKeys 也不改它们。
+    /// 只接受长度 1：`"cmd\r"` 这种带换行的整段输入必须走 `send_text`，
+    /// 否则会在 bracketed paste 之外直接执行。
+    fn raw_single_key(data: &[u8]) -> bool {
+        matches!(data, [b'\r'] | [b'\t'] | [0x7f])
+    }
+
+    /// 应用是否协商了增强键盘协议（kitty / modifyOtherKeys）。
+    ///
+    /// 仅用于诊断：记录哪个 pane 要了 CSI 编码。输入快路不看它，因为这些
+    /// 协议只改修饰键，不改可打印字节。
+    fn enhanced_keyboard_mode(mode: Option<(u16, u8)>) -> bool {
+        mode.is_some_and(|(flags, level)| flags != 0 || level != 0)
+    }
+
     fn write_raw_plan(data: &[u8]) -> Option<ApiInput> {
         if let Some(keys) = Self::protocol_keys(data) {
             return Some(ApiInput::Keys(keys));
@@ -4680,6 +4760,8 @@ impl Runtime for HerdrRuntime {
         {
             return Ok(true);
         }
+        // 应用协商了 kitty / modifyOtherKeys 时，修饰键按键要变成 CSI 序列，
+        // 编码只能交给 Herdr；普通按键字节三套协议下都一样（见快路注释）。
         let pane = self
             .herdr_pane(target)
             .ok_or_else(|| anyhow!("pane {target} 不存在"))?
@@ -4694,6 +4776,27 @@ impl Runtime for HerdrRuntime {
         };
         if !hover && self.active_pane == Some(target) {
             self.send_control_input(target, &[])?;
+            // 纯文本直接写 control 流：写完即返回，不等 API 应答。
+            //
+            // 用户报障：打字卡顿。API socket 每条连接只回一条响应，SSH 转发
+            // 下一次连接要 ~240ms；键盘输入走那里就永远追不上手速。可打印
+            // 字符没有修饰键语义，原样进 PTY 与真实终端一致。
+            //
+            // 回车 / Tab / 退格同属这一类：传递按住它们时，队列每 240ms
+            // 才能排掉一个，松手后还继续执行（用户报障「一直有输入」）。
+            //
+            // 顺序：只有 writer 完全空闲时才走快路。否则留在后面的 RPC
+            // 输入可能被这条文本越过（例：Ctrl-E 之后紧接着打字符）。
+            //
+            // 键盘协议不参与判断：kitty / modifyOtherKeys 只改修饰键的编码，
+            // 可打印字符仍是 UTF-8 原文，回车 `\r`、Tab `\t`、退格 `0x7f`
+            // 也是 legacy 写法。带修饰键的字节里有 ESC，落不到这两条快路。
+            if (Self::raw_text(data) || Self::raw_single_key(data))
+                && self.input_writer.as_ref().is_none_or(InputWriter::idle)
+            {
+                self.write_control_input_to(target, data)?;
+                return Ok(true);
+            }
         }
         if self.input_writer.is_none() {
             self.input_writer = Some(InputWriter::new(Arc::clone(&self.session))?);
@@ -5502,7 +5605,9 @@ mod tab_input_regression {
         }
         rt.active_pane = Some(PaneId(1));
         rt.active_tab = Some(TabId(1));
-        assert!(rt.try_queue_input(PaneId(1), b"x", false).unwrap());
+        // 可打印单字符现在直写 control 流（不等 API）；这里要的是「一条 RPC
+        // 输入还在飞」的场景，所以用必须交给 Herdr 编码的 Ctrl-A。
+        assert!(rt.try_queue_input(PaneId(1), b"\x01", false).unwrap());
         started.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
             rt.execute(&Task::SwitchTab { target: TabId(2) }).unwrap(),
@@ -9324,6 +9429,343 @@ mod tests {
         let _control: ClientMessage =
             read_message(&mut reader, MAX_FRAME_SIZE).expect("读 ControlTerminal 失败");
         reader
+    }
+
+    /// 可打印文本必须直写 control 流：API 每连接只回一条响应，SSH 转发
+    /// 下一次要 ~240ms，走那里打字永远追不上手速。
+    #[test]
+    fn printable_text_goes_straight_to_the_control_stream() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let dir =
+            std::env::temp_dir().join(format!("muxterm-test-raw-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = Arc::new(HerdrSession::new("test", dir.join("herdr.sock")));
+        let listener = UnixListener::bind(session.client_socket_path()).unwrap();
+        let (input_tx, input_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut channel, _) = listener.accept().unwrap();
+            channel
+                .set_read_timeout(Some(Duration::from_millis(700)))
+                .unwrap();
+            let mut reader = mock_observe_handshake(&mut channel);
+            let message = read_message::<_, ClientMessage>(&mut reader, MAX_FRAME_SIZE).ok();
+            input_tx.send(message).unwrap();
+        });
+
+        let pane = PaneId(1);
+        let (stream_tx, _) = mpsc::channel();
+        let stream = ObserveStream::start_with_session(
+            Arc::clone(&session),
+            "w1:p1",
+            pane,
+            1,
+            StreamMode::Control,
+            false,
+            80,
+            24,
+            stream_tx,
+        )
+        .unwrap();
+        let mut runtime = HerdrRuntime::new(session, "w1");
+        runtime.status = BackendStatus::Connected;
+        runtime.foreground = true;
+        runtime.active_pane = Some(pane);
+        runtime.preferred_client_size = Some((80, 24));
+        runtime.panes.push(PaneInfo {
+            id: pane,
+            tab: TabId(1),
+            active: true,
+            title: "sh".into(),
+            cols: 80,
+            rows: 24,
+        });
+        runtime.pane_to_herdr_pane.insert(pane, "w1:p1".into());
+        runtime.herdr_pane_to_pane.insert("w1:p1".into(), pane);
+        let mut slot = PaneStreamSlot::new(pane, "w1:p1", StreamMode::Control);
+        slot.generation = 1;
+        slot.state = SlotState::Live;
+        slot.actual_mode = Some(StreamMode::Control);
+        slot.stream = Some(stream);
+        runtime.stream_slots.insert(pane, slot);
+
+        // 测试目录里没有 API socket：走 RPC 一定会失败，所以收到这条 Input
+        // 就证明文本走的是 control 流。
+        assert!(runtime.try_queue_input(pane, b"ls -la", false).unwrap());
+        assert_eq!(
+            input_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Some(ClientMessage::Input {
+                data: b"ls -la".to_vec()
+            })
+        );
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn raw_text_covers_printable_text_only() {
+        assert!(HerdrRuntime::raw_text(b"ls -la"));
+        assert!(HerdrRuntime::raw_text("中文".as_bytes()));
+        assert!(!HerdrRuntime::raw_text(b""));
+        assert!(!HerdrRuntime::raw_text(b"\r"), "回车不能直写：会立刻执行");
+        assert!(!HerdrRuntime::raw_text(b"a\tb"), "tab 保持 send_keys 语义");
+        assert!(!HerdrRuntime::raw_text(b"\x1b[A"), "转义序列保持原路径");
+        assert!(!HerdrRuntime::raw_text(b"\x7f"), "退格走按键路径");
+        assert!(!HerdrRuntime::raw_text(&vec![b'x'; 1025]), "整段粘贴不直写");
+    }
+
+    #[test]
+    fn raw_single_key_covers_repeatable_control_keys() {
+        for key in [b"\r", b"\t", b"\x7f"] {
+            assert!(HerdrRuntime::raw_single_key(key), "{key:?} 可直写");
+        }
+        assert!(
+            !HerdrRuntime::raw_single_key(b"cmd\r"),
+            "带换行的整段要走 paste"
+        );
+        assert!(
+            !HerdrRuntime::raw_single_key(b"\x1b[A"),
+            "方向键由 send_keys 编码"
+        );
+        assert!(!HerdrRuntime::raw_single_key(b""), "空输入不直写");
+        assert!(!HerdrRuntime::raw_single_key(b"a"), "普通字符走 raw_text");
+    }
+
+    /// 按住回车时，每一次按键都要立刻落到 control 流。
+    ///
+    /// 走 API RPC 的话每条要 ~240ms，排队的回车在松手后才执行完
+    /// （用户报障的「一直有输入」）。同时验证文本与回车同通道保序。
+    #[test]
+    fn repeated_enter_and_text_keep_order_on_the_control_stream() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("muxterm-test-repeat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = Arc::new(HerdrSession::new("test", dir.join("herdr.sock")));
+        let listener = UnixListener::bind(session.client_socket_path()).unwrap();
+        let (input_tx, input_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut channel, _) = listener.accept().unwrap();
+            channel
+                .set_read_timeout(Some(Duration::from_millis(700)))
+                .unwrap();
+            let mut reader = mock_observe_handshake(&mut channel);
+            for _ in 0..5 {
+                match read_message::<_, ClientMessage>(&mut reader, MAX_FRAME_SIZE) {
+                    Ok(message) => input_tx.send(message).unwrap(),
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let pane = PaneId(1);
+        let (stream_tx, _) = mpsc::channel();
+        let stream = ObserveStream::start_with_session(
+            Arc::clone(&session),
+            "w1:p1",
+            pane,
+            1,
+            StreamMode::Control,
+            false,
+            80,
+            24,
+            stream_tx,
+        )
+        .unwrap();
+        let mut runtime = HerdrRuntime::new(session, "w1");
+        runtime.status = BackendStatus::Connected;
+        runtime.foreground = true;
+        runtime.active_pane = Some(pane);
+        runtime.preferred_client_size = Some((80, 24));
+        runtime.panes.push(PaneInfo {
+            id: pane,
+            tab: TabId(1),
+            active: true,
+            title: "sh".into(),
+            cols: 80,
+            rows: 24,
+        });
+        runtime.pane_to_herdr_pane.insert(pane, "w1:p1".into());
+        runtime.herdr_pane_to_pane.insert("w1:p1".into(), pane);
+        let mut slot = PaneStreamSlot::new(pane, "w1:p1", StreamMode::Control);
+        slot.generation = 1;
+        slot.state = SlotState::Live;
+        slot.actual_mode = Some(StreamMode::Control);
+        slot.keyboard_mode = Some((0, 0));
+        slot.stream = Some(stream);
+        runtime.stream_slots.insert(pane, slot);
+
+        assert!(runtime.try_queue_input(pane, b"l", false).unwrap());
+        assert!(runtime.try_queue_input(pane, b"s", false).unwrap());
+        for _ in 0..3 {
+            assert!(runtime.try_queue_input(pane, b"\r", false).unwrap());
+        }
+        let expected: [&[u8]; 5] = [b"l", b"s", b"\r", b"\r", b"\r"];
+        for bytes in expected {
+            assert_eq!(
+                input_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                ClientMessage::Input {
+                    data: bytes.to_vec()
+                },
+                "每一次按键都必须按顺序到达 control 流"
+            );
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// kitty / modifyOtherKeys 只改修饰键编码：可打印字节与 Enter 仍是原样。
+    ///
+    /// 若把整条快路 gate 在键盘协议上，pi 这种开了 kitty 的 pane 里每次
+    /// 按键又要等一次 ~240ms 的 API 应答（用户报障的延迟就在这里）。
+    #[test]
+    fn kitty_keyboard_mode_still_sends_plain_bytes_directly() {
+        assert!(!HerdrRuntime::enhanced_keyboard_mode(None));
+        assert!(!HerdrRuntime::enhanced_keyboard_mode(Some((0, 0))));
+        assert!(HerdrRuntime::enhanced_keyboard_mode(Some((1, 0))));
+        assert!(HerdrRuntime::enhanced_keyboard_mode(Some((0, 2))));
+
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("muxterm-test-kitty-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("herdr.sock");
+        let _ = std::fs::remove_file(&socket_path);
+        let session = Arc::new(HerdrSession::new("test", socket_path));
+        let listener = UnixListener::bind(session.client_socket_path()).unwrap();
+        let (input_tx, input_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut channel, _) = listener.accept().unwrap();
+            channel
+                .set_read_timeout(Some(Duration::from_millis(700)))
+                .unwrap();
+            let mut reader = mock_observe_handshake(&mut channel);
+            for _ in 0..2 {
+                if let Ok(message) = read_message::<_, ClientMessage>(&mut reader, MAX_FRAME_SIZE) {
+                    let _ = input_tx.send(message);
+                }
+            }
+        });
+
+        let pane = PaneId(1);
+        let (stream_tx, _) = mpsc::channel();
+        let stream = ObserveStream::start_with_session(
+            Arc::clone(&session),
+            "w1:p1",
+            pane,
+            1,
+            StreamMode::Control,
+            false,
+            80,
+            24,
+            stream_tx,
+        )
+        .unwrap();
+        let mut runtime = HerdrRuntime::new(session, "w1");
+        runtime.status = BackendStatus::Connected;
+        runtime.foreground = true;
+        runtime.active_pane = Some(pane);
+        runtime.preferred_client_size = Some((80, 24));
+        runtime.panes.push(PaneInfo {
+            id: pane,
+            tab: TabId(1),
+            active: true,
+            title: "sh".into(),
+            cols: 80,
+            rows: 24,
+        });
+        runtime.pane_to_herdr_pane.insert(pane, "w1:p1".into());
+        runtime.herdr_pane_to_pane.insert("w1:p1".into(), pane);
+        let mut slot = PaneStreamSlot::new(pane, "w1:p1", StreamMode::Control);
+        slot.generation = 1;
+        slot.state = SlotState::Live;
+        slot.actual_mode = Some(StreamMode::Control);
+        slot.keyboard_mode = Some((1, 0));
+        slot.stream = Some(stream);
+        runtime.stream_slots.insert(pane, slot);
+
+        assert!(runtime.try_queue_input(pane, b"a", false).unwrap());
+        assert!(runtime.try_queue_input(pane, b"\r", false).unwrap());
+        for bytes in [b"a".as_slice(), b"\r".as_slice()] {
+            assert_eq!(
+                input_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                ClientMessage::Input {
+                    data: bytes.to_vec()
+                },
+                "kitty 协议下可打印字节与 Enter 仍是原样"
+            );
+        }
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Herdr 把 OSC 52 从流里剥出来单独上报：必须变成一条前端剪贴板事件。
+    #[test]
+    fn clipboard_event_becomes_a_frontend_write() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!("muxterm-test-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = Arc::new(HerdrSession::new("test", dir.join("herdr.sock")));
+        let mut runtime = HerdrRuntime::new(session, "w1");
+        runtime.status = BackendStatus::Connected;
+        runtime.ensure_stream_channels();
+        let pane = PaneId(1);
+        let mut slot = PaneStreamSlot::new(pane, "w1:p1", StreamMode::Control);
+        slot.generation = 1;
+        slot.state = SlotState::Live;
+        slot.actual_mode = Some(StreamMode::Control);
+        runtime.stream_slots.insert(pane, slot);
+        let tx = runtime.stream_tx.as_ref().unwrap().clone();
+
+        // aGVsbG8= 是 "hello"。
+        tx.send(PaneStreamEvent::Clipboard {
+            pane,
+            generation: 1,
+            event_ordinal: 1,
+            data: "aGVsbG8=".into(),
+        })
+        .unwrap();
+        runtime.drain_stream();
+        let batch = runtime
+            .events
+            .pop_front()
+            .expect("剪贴板事件必须进 control lane");
+        assert_eq!(
+            batch.control,
+            vec![ControlEvent::ClipboardWrite {
+                pane,
+                text: "hello".into()
+            }]
+        );
+
+        // 旧 generation 与重复 ordinal 都不能再写剪贴板。
+        for (generation, ordinal) in [(9, 2), (1, 1)] {
+            tx.send(PaneStreamEvent::Clipboard {
+                pane,
+                generation,
+                event_ordinal: ordinal,
+                data: "b2xk".into(),
+            })
+            .unwrap();
+            runtime.drain_stream();
+            assert!(runtime.events.is_empty(), "旧流不能写剪贴板");
+        }
+
+        // 非法 base64 也不能写。
+        tx.send(PaneStreamEvent::Clipboard {
+            pane,
+            generation: 1,
+            event_ordinal: 3,
+            data: "!!!".into(),
+        })
+        .unwrap();
+        runtime.drain_stream();
+        assert!(runtime.events.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

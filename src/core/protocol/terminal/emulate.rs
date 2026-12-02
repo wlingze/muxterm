@@ -1654,7 +1654,15 @@ fn is_wide(c: char) -> bool {
 
 /// OSC 52 设置剪贴板：`52 ; Pc ; Pd`，Pd 是 base64。`?` 是查询，忽略。
 fn parse_osc52_set(params: &[&[u8]]) -> Option<String> {
-    let payload = params.get(2).copied().unwrap_or(b"");
+    decode_clipboard_payload(params.get(2).copied().unwrap_or(b""))
+}
+
+/// 把 OSC 52 的 base64 负载解成本地文本。
+///
+/// Herdr 不把 OSC 52 留在终端字节里，而是单独上报同一份 base64；
+/// 两条来源共用这个解码器，避免两套容错规则。
+/// 空串、查询 `?`、非法 base64、非 UTF-8 一律返回 `None`。
+pub(crate) fn decode_clipboard_payload(payload: &[u8]) -> Option<String> {
     if payload.is_empty() || payload == b"?" {
         return None;
     }

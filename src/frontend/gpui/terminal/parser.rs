@@ -187,8 +187,18 @@ impl Surface {
     /// 权威 baseline：只有新 Surface 或明确的 full frame 才允许重置后整体 feed。
     pub fn feed_full(&mut self, bytes: &[u8]) {
         // 新基线不继承上一帧的半条转义序列，也没有旧 scrollback 可供定位。
+        // 已经解析出来的 OSC 52 不能因重建 Surface 而丢。
+        let clipboard = self.grid.take_clipboard_writes();
         *self = Self::new(self.grid.cols(), self.grid.rows());
+        for text in clipboard {
+            self.grid.push_clipboard(text);
+        }
         self.feed(bytes);
+    }
+
+    /// OSC 52：应用请求写进本机剪贴板的文本（已 base64 解码）。
+    pub fn take_clipboard_writes(&mut self) -> Vec<String> {
+        self.grid.take_clipboard_writes()
     }
 }
 
@@ -282,6 +292,18 @@ impl Perform for Grid {
         if params.len() < 2 {
             return;
         }
+        // `OSC 52 ; <targets> ; <base64> ST`：应用要求写本机剪贴板。
+        // pi 之类 agent CLI 的「选中即复制」走这一条；`?` 是查询，不回。
+        if params[0] == b"52" {
+            if let Some(payload) = params.get(2) {
+                if !payload.is_empty() {
+                    if let Some(bytes) = decode_base64(payload) {
+                        self.push_clipboard(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+            }
+            return;
+        }
         if params[0] == b"8" {
             // `OSC 8 ; params ; URI ST`：URI 为空表示结束当前链接。
             // Command+点击按格子去找这条 URI（`Surface::url_at`）。
@@ -295,6 +317,33 @@ impl Perform for Grid {
             self.set_title(title);
         }
     }
+}
+
+/// OSC 52 的 base64 payload。标准字母表，忽略空白，允许缺省 padding。
+fn decode_base64(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for &byte in data {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\t' | b'\r' | b'\n' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -529,6 +578,25 @@ mod tests {
         let mut surface = surface(10, 2);
         surface.feed(b"\x1b]0;build\x07");
         assert_eq!(surface.grid().title(), "build");
+    }
+
+    /// pi 之类 agent CLI 的「选中即复制」是 OSC 52：必须解出文本并交给
+    /// 系统剪贴板，非法 base64 或查询请求一律忽略。
+    #[test]
+    fn osc52_writes_the_clipboard_text() {
+        let mut surface = Surface::new(10, 3);
+        surface.feed(b"\x1b]52;c;aGVsbG8=\x07");
+        assert_eq!(surface.take_clipboard_writes(), vec!["hello".to_string()]);
+        assert!(surface.take_clipboard_writes().is_empty(), "取走一次就清空");
+
+        // 中文是多字节 UTF-8：base64 解码后不能丢字。
+        surface.feed(b"\x1b]52;c;5Lit5paH\x07");
+        assert_eq!(surface.take_clipboard_writes(), vec!["中文".to_string()]);
+
+        // `OSC 52 ; c ; ?` 是读取剪贴板，不回；非法 payload 也不写。
+        surface.feed(b"\x1b]52;c;?\x07");
+        surface.feed(b"\x1b]52;c;!!!\x07");
+        assert!(surface.take_clipboard_writes().is_empty());
     }
 
     /// OSC 8：链接跟着**格子**走，结束序列之后的字符不再属于它。

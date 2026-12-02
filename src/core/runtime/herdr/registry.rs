@@ -155,6 +155,10 @@ pub struct PaneStreamSlot {
     pub pending_mouse: Option<(bool, bool)>,
     /// pending_mouse 还没写进当前 Surface。
     pub mouse_dirty: bool,
+    /// Herdr 报告的键盘协议：`(0, 0)` = 普通终端字节，未知为 `None`。
+    /// 只在确认 legacy 时才敢直写原始按键；kitty / modifyOtherKeys 必须
+    /// 交给 `pane.send_keys` 编码。
+    pub keyboard_mode: Option<(u16, u8)>,
     /// 生命周期诊断（W0 字段；测试可读取确定性计数）。
     pub transitions: Vec<String>,
 }
@@ -194,6 +198,7 @@ impl PaneStreamSlot {
             stale_repaint_size: None,
             pending_mouse: None,
             mouse_dirty: false,
+            keyboard_mode: None,
             transitions: Vec::new(),
         }
     }

@@ -18,11 +18,11 @@ use crate::protocol::ffi::{
     BACKEND_STATUS_CONNECTED, BACKEND_STATUS_CONNECTING, BACKEND_STATUS_DISCONNECTED,
     BACKEND_STATUS_ERROR, BACKEND_STATUS_EXITED, LAYOUT_LEAF, LAYOUT_SPLIT_H, LAYOUT_SPLIT_V,
     STATE_ACTIVE_PANE_CHANGED, STATE_ACTIVE_TAB_CHANGED, STATE_BACKEND_STATUS,
-    STATE_LAYOUT_CHANGED, STATE_MUTATION_SETTLED, STATE_OTHER, STATE_PANE_ADDED,
-    STATE_PANE_AGENT_CHANGED, STATE_PANE_CLOSED, STATE_PANE_FRAME, STATE_PANE_HISTORY,
-    STATE_PANE_OUTPUT, STATE_PANE_RESIZED, STATE_PANE_SNAPSHOT, STATE_PANE_TITLE_CHANGED,
-    STATE_POOL_CHANGED, STATE_STATUS_SUBSCRIPTION, STATE_TAB_ADDED, STATE_TAB_CLOSED,
-    STATE_TAB_ORDER_CHANGED, STATE_TAB_RENAMED, STATE_WORKSPACE_RENAMED,
+    STATE_CLIPBOARD_WRITE, STATE_LAYOUT_CHANGED, STATE_MUTATION_SETTLED, STATE_OTHER,
+    STATE_PANE_ADDED, STATE_PANE_AGENT_CHANGED, STATE_PANE_CLOSED, STATE_PANE_FRAME,
+    STATE_PANE_HISTORY, STATE_PANE_OUTPUT, STATE_PANE_RESIZED, STATE_PANE_SNAPSHOT,
+    STATE_PANE_TITLE_CHANGED, STATE_POOL_CHANGED, STATE_STATUS_SUBSCRIPTION, STATE_TAB_ADDED,
+    STATE_TAB_CLOSED, STATE_TAB_ORDER_CHANGED, STATE_TAB_RENAMED, STATE_WORKSPACE_RENAMED,
 };
 
 const DISCOVERY_TIMEOUT_MS: u32 = 10_000;
@@ -942,6 +942,8 @@ pub enum ClientEventKind {
     PaneFrame,
     PaneSnapshot,
     PaneHistory,
+    /// pane 里的应用写入了本机剪贴板（OSC 52）。
+    ClipboardWrite,
     PaneClosed,
     PaneResized,
     Other(u32),
@@ -989,6 +991,12 @@ impl ClientEvent {
                     serde_json::Value::String(String::from_utf8_lossy(&self.data).into_owned()),
                 );
             }
+            STATE_CLIPBOARD_WRITE => {
+                object.insert(
+                    "text".into(),
+                    serde_json::Value::String(String::from_utf8_lossy(&self.data).into_owned()),
+                );
+            }
             STATE_PANE_AGENT_CHANGED | STATE_MUTATION_SETTLED => {
                 if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&self.data) {
                     object.insert("payload".into(), payload);
@@ -1006,6 +1014,7 @@ impl ClientEvent {
             STATE_PANE_FRAME => "pane_frame",
             STATE_PANE_SNAPSHOT => "pane_snapshot",
             STATE_PANE_HISTORY => "pane_history",
+            STATE_CLIPBOARD_WRITE => "clipboard_write",
             STATE_TAB_ADDED => "tab_added",
             STATE_TAB_CLOSED => "tab_closed",
             STATE_LAYOUT_CHANGED => "layout_changed",
@@ -1034,6 +1043,7 @@ impl ClientEvent {
             STATE_PANE_FRAME => ClientEventKind::PaneFrame,
             STATE_PANE_SNAPSHOT => ClientEventKind::PaneSnapshot,
             STATE_PANE_HISTORY => ClientEventKind::PaneHistory,
+            STATE_CLIPBOARD_WRITE => ClientEventKind::ClipboardWrite,
             STATE_PANE_CLOSED => ClientEventKind::PaneClosed,
             STATE_PANE_RESIZED => ClientEventKind::PaneResized,
             type_ => ClientEventKind::Other(type_),

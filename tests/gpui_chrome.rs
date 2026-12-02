@@ -2069,6 +2069,33 @@ fn pane_history_events_land_in_the_scrollback(cx: &mut TestAppContext) {
     assert_eq!(depth, 2);
 }
 
+/// pi 的「选中即复制」走 OSC 52：Core 把 Herdr 的 Clipboard 消息变成一条
+/// 前端事件，`GpuiApp` 必须在下一拍把它写进系统剪贴板。
+#[gpui::test]
+fn clipboard_write_events_reach_the_system_clipboard(cx: &mut TestAppContext) {
+    let mut store = store_with_two_workspaces();
+    store.push_render_event(
+        "local@@dev@tmux@dev",
+        muxterm::frontend::utils::corebridge::ClientEvent {
+            type_: muxterm::protocol::ffi::types::STATE_CLIPBOARD_WRITE,
+            pane_id: 10,
+            tab_id: 1,
+            window_id: 0,
+            data: b"copied from pi".to_vec(),
+            name: String::new(),
+        },
+    );
+    let (view, cx) = mount(store, cx);
+    // 剪贴板不是画面：不能把窗口标脏。
+    cx.update(|_, cx| {
+        view.update(cx, |app, _cx| {
+            assert!(!app.drain_render_events(), "剪贴板写入不需要重绘");
+        })
+    });
+    let writes = cx.update(|_, cx| view.update(cx, |app, _| app.take_clipboard_writes_for_tests()));
+    assert_eq!(writes, vec!["copied from pi".to_string()]);
+}
+
 /// 滚轮入口要往上翻历史，并且只在有历史时动。
 ///
 /// 命中测试由 `gpui_surface_events.rs` 的 PaneProbe 覆盖；这里验证

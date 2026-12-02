@@ -214,8 +214,12 @@ impl ViewStore {
             .unwrap_or_default()
     }
 
-    /// Retain only render-data events. Control events are represented by the
-    /// owned topology snapshot and do not belong in a pane byte mailbox.
+    /// Retain render-data events plus one-shot side effects.
+    ///
+    /// Control events are represented by the owned topology snapshot and do not
+    /// belong in a pane byte mailbox.  Clipboard writes are the exception: they
+    /// are neither topology nor bytes for the Surface, but they must travel the
+    /// same mailbox so a paused pane does not silently drop them.
     pub fn push_render_event(&mut self, workspace_id: &str, event: ClientEvent) {
         if !matches!(
             event.kind(),
@@ -223,6 +227,7 @@ impl ViewStore {
                 | ClientEventKind::PaneFrame
                 | ClientEventKind::PaneSnapshot
                 | ClientEventKind::PaneHistory
+                | ClientEventKind::ClipboardWrite
         ) {
             return;
         }
@@ -311,7 +316,10 @@ impl ViewStore {
                 let event = mailbox
                     .pop_front()
                     .expect("baseline index must describe a queued event");
-                if matches!(event.kind(), ClientEventKind::PaneHistory) {
+                if matches!(
+                    event.kind(),
+                    ClientEventKind::PaneHistory | ClientEventKind::ClipboardWrite
+                ) {
                     retained.push_back(event);
                 }
             }
@@ -384,6 +392,8 @@ fn push_paused(mailbox: &mut VecDeque<ClientEvent>, event: ClientEvent) {
             mailbox.push_back(event);
         }
         ClientEventKind::PaneHistory => push_bounded(mailbox, event),
+        // 剪贴板是一次性副作用，不能因为 Surface 还没就绪就丢。
+        ClientEventKind::ClipboardWrite => push_bounded(mailbox, event),
         ClientEventKind::PaneClosed | ClientEventKind::PaneResized | ClientEventKind::Other(_) => {}
     }
 }

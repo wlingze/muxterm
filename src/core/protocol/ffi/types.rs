@@ -35,6 +35,8 @@ pub const STATE_TAB_ORDER_CHANGED: u32 = 18;
 pub const STATE_PANE_FRAME: u32 = 19;
 /// Pane title changed; `name` contains the owned title for this poll batch.
 pub const STATE_PANE_TITLE_CHANGED: u32 = 20;
+/// Pane app asked to write the local clipboard (OSC 52); `data` is UTF-8 text.
+pub const STATE_CLIPBOARD_WRITE: u32 = 21;
 pub const STATE_OTHER: u32 = 99;
 
 // ── BackendStatus 编码到 CStateChange.pane_id ──────────────

@@ -203,6 +203,9 @@ pub struct GpuiApp {
     input_urgent_until: Option<std::time::Instant>,
     /// 图片粘贴的阶段与横幅（编码 → Core 上传 → 路径写回 pane）。
     image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline,
+    /// pane 里应用发出的 OSC 52（pi 的选中即复制）。
+    /// 解析在终端网格里完成，下一拍在 UI 线程写进系统剪贴板。
+    clipboard_writes: Vec<String>,
     /// 本机 web 服务端口：当前快照 + 新端口提示（状态点徽标 / toast 数据源）。
     pub(crate) ports: crate::frontend::gpui::model::ports::PortsState,
     /// 端口面板是否打开（点状态点）。
@@ -506,6 +509,7 @@ impl GpuiApp {
             config_reload_pending: false,
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
+            clipboard_writes: Vec::new(),
             ports: crate::frontend::gpui::model::ports::PortsState::default(),
             ports_open: false,
             show_title_bar,
@@ -708,6 +712,11 @@ impl GpuiApp {
             .get(&(workspace.to_string(), pane_id))
             .map(|surface| surface.max_scroll_offset() as usize)
             .unwrap_or(0)
+    }
+
+    /// 取出已收集但还没写进系统剪贴板的文本（无头测试用）。
+    pub fn take_clipboard_writes_for_tests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.clipboard_writes)
     }
 
     /// 某个 pane 当前的视口偏移（0 = 贴着 live 屏幕）。
@@ -952,6 +961,16 @@ impl GpuiApp {
         // 「切了 / 分了但光标不见了、打字没反应」。
         dirty |= self.sync_focused_pane();
         dirty |= self.drain_render_events();
+        // OSC 52：pane 里的 pi 之类应用把「选中即复制」发成转义序列。
+        // 每拍扫一遍全部 Surface：应用写完剪贴板后可能不再输出，不能等
+        // 它的下一条事件才处理。隐藏 tab 也照收（切回来就是最新）。
+        let mut clipboard_writes = std::mem::take(&mut self.clipboard_writes);
+        for surface in self.surfaces.values_mut() {
+            clipboard_writes.extend(surface.take_clipboard_writes());
+        }
+        for text in clipboard_writes.drain(..) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
         self.qwerty_labels = !cx.keyboard_layout().id().to_lowercase().contains("colemak");
         self.sync_native_shortcuts();
         self.sync_menu_state();
@@ -1228,6 +1247,8 @@ impl GpuiApp {
     /// `PaneHistory` 这类事件真的落了地。
     pub fn drain_render_events(&mut self) -> bool {
         let mut dirty = false;
+        // 剪贴板文本在 Surface 的借用里取不到 `&mut self`；先收集后落地。
+        let mut clipboard_writes: Vec<String> = Vec::new();
         let workspaces: Vec<String> = self.store.workspace_ids().map(str::to_string).collect();
         for workspace in workspaces {
             // 拓扑里列出的 pane + 已经有输出排队的 pane：后者可能还没进
@@ -1260,6 +1281,7 @@ impl GpuiApp {
                 if pending.is_empty() {
                     continue;
                 }
+                let mut fed_render = false;
                 let surface = self
                     .surfaces
                     .entry((workspace.clone(), pane_id))
@@ -1267,13 +1289,24 @@ impl GpuiApp {
                 for event in pending {
                     match event.kind() {
                         ClientEventKind::PaneSnapshot | ClientEventKind::PaneFrame => {
-                            surface.feed_full(&event.data)
+                            surface.feed_full(&event.data);
+                            fed_render = true;
                         }
-                        ClientEventKind::PaneOutput => surface.feed(&event.data),
+                        ClientEventKind::PaneOutput => {
+                            surface.feed(&event.data);
+                            fed_render = true;
+                        }
                         // Core 的 attach 历史回填：纯文本行，直接进 scrollback。
                         ClientEventKind::PaneHistory => {
                             let added = surface.feed_history(&event.data);
+                            fed_render = true;
                             tracing::debug!(pane_id, added, "pane history");
+                        }
+                        // OSC 52：应用要求写本机剪贴板（pi 的「选中即复制」）。
+                        // 隐藏 tab 照收：切回来就是最新内容。剪贴板不改画面。
+                        ClientEventKind::ClipboardWrite => {
+                            clipboard_writes
+                                .push(String::from_utf8_lossy(&event.data).into_owned());
                         }
                         ClientEventKind::PaneClosed
                         | ClientEventKind::PaneResized
@@ -1284,9 +1317,10 @@ impl GpuiApp {
                 // 常驻 Surface 照常吃字节（切过去就是最新画面），但每一条输出都
                 // 把整窗标脏会让 CPU 长期接近一核（`SURFACE.md`：Scene 常驻，
                 // 不可见的 pane 不参与绘制）。
-                dirty |= self.pane_is_visible(&workspace, pane_id);
+                dirty |= fed_render && self.pane_is_visible(&workspace, pane_id);
             }
         }
+        self.clipboard_writes.extend(clipboard_writes);
         dirty
     }
 
@@ -1446,6 +1480,7 @@ impl GpuiApp {
             config_reload_pending: false,
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
+            clipboard_writes: Vec::new(),
             ports: crate::frontend::gpui::model::ports::PortsState::default(),
             ports_open: false,
             show_title_bar: true,
