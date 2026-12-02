@@ -539,5 +539,11 @@
   "ports_bind_lan": "0.0.0.0",
   "ports_unattributed": "No port of this workspace could be attributed — the machine list below still shows every local listener",
   "ports_invalid_port": "Enter a port between 1 and 65535",
+  "ports_remote": "Remote ports",
+  "ports_ssh_empty": "No remote listener found — forward a port below",
+  "ports_forwarding": "Forwarding…",
+  "ports_remote_address_pending": "Resolving the remote address…",
+  "ports_add_remote_placeholder": "Remote port…",
+  "ports_ssh_scope": "Forwarded: local listener → remote 127.0.0.1:PORT (ssh -L) · Remote ports: listeners on the SSH target",
   "ports_action_rejected": "Core rejected the port action"
 }

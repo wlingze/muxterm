@@ -521,6 +521,29 @@ impl Muxterm {
         remote_port: u16,
         allow_lan: bool,
     ) -> anyhow::Result<()> {
+        self.start_ssh_forward(workspace_id, remote_port, allow_lan, true)
+    }
+
+    /// Start a forward for a port the user typed. Unlike [`Self::forward_ssh_port`]
+    /// the port does not have to appear in the pane output or the remote
+    /// listener scan first: a manual `ssh -L` works for any remote service.
+    pub(crate) fn forward_ssh_manual_port(
+        &mut self,
+        workspace_id: &crate::protocol::WorkspaceId,
+        remote_port: u16,
+        allow_lan: bool,
+    ) -> anyhow::Result<()> {
+        self.start_ssh_forward(workspace_id, remote_port, allow_lan, false)
+    }
+
+    fn start_ssh_forward(
+        &mut self,
+        workspace_id: &crate::protocol::WorkspaceId,
+        remote_port: u16,
+        allow_lan: bool,
+        require_discovered: bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(remote_port != 0, "port must be between 1 and 65535");
         let key = (workspace_id.clone(), remote_port);
         self.poll_ssh_port_forwards(workspace_id);
         if self
@@ -550,14 +573,16 @@ impl Muxterm {
                 .ok_or_else(|| anyhow::anyhow!("SSH workspace has no host alias"))?;
             (alias, workspace.ssh_ports().contains(&remote_port))
         };
-        let machine_port = self
-            .ssh_machine_ports
-            .get(workspace_id)
-            .is_some_and(|ports| ports.contains(&remote_port));
-        anyhow::ensure!(
-            discovered_in_workspace || machine_port,
-            "remote port {remote_port} was not found on this SSH target"
-        );
+        if require_discovered {
+            let machine_port = self
+                .ssh_machine_ports
+                .get(workspace_id)
+                .is_some_and(|ports| ports.contains(&remote_port));
+            anyhow::ensure!(
+                discovered_in_workspace || machine_port,
+                "remote port {remote_port} was not found on this SSH target"
+            );
+        }
         let connection = self
             .connections
             .get("ssh", &alias)

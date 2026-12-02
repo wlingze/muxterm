@@ -156,7 +156,8 @@ mod tests {
     use crate::protocol::WorkspaceId;
     use crate::runtime::MockRuntime;
     use crate::transport::{
-        ByteChannel, ChannelRequest, TargetConnection, TransportError, TransportResult,
+        ByteChannel, ChannelRequest, TargetConnection, TcpPortForward, TransportError,
+        TransportResult,
     };
     use crate::workspace::Workspace;
     use std::ffi::{CStr, CString};
@@ -191,6 +192,31 @@ mod tests {
                 .recv()
                 .unwrap_or_else(|_| Err("scan fixture closed".into()))
                 .map_err(TransportError::message)
+        }
+        fn open_tcp_forward_with_access(
+            &self,
+            remote_port: u16,
+            allow_lan: bool,
+        ) -> TransportResult<Box<dyn TcpPortForward>> {
+            // 固定端口，测试才能断言「远端 9999 → 本地 40999」。
+            Ok(Box::new(FixedForward {
+                local_port: 40_000 + remote_port % 1000,
+                lan: allow_lan,
+            }))
+        }
+    }
+
+    struct FixedForward {
+        local_port: u16,
+        lan: bool,
+    }
+
+    impl TcpPortForward for FixedForward {
+        fn local_port(&self) -> u16 {
+            self.local_port
+        }
+        fn lan_access_enabled(&self) -> bool {
+            self.lan
         }
     }
 
@@ -308,6 +334,68 @@ mod tests {
             listing["scan_error"],
             "Transport 操作失败: ss and lsof failed"
         );
+    }
+
+    /// 手动转发：用户填的远端端口不必先出现在 pane 输出或扫描结果里。
+    #[test]
+    fn manual_ssh_port_forward_accepts_undiscovered_ports() {
+        use crate::protocol::ffi::functions::ports::{
+            muxterm_workspace_manual_port_forward_json, muxterm_workspace_manual_port_stop_json,
+        };
+
+        let mut fixture = Fixture::new();
+        let (id, ports) = fixture.add("port-test-manual", Ok("192.0.2.10"));
+        ports.send(Ok(Vec::new())).unwrap();
+        fixture.wait_listing(&id, |value| value["scan_pending"] == false);
+
+        let c_id = CString::new(id.to_string()).unwrap();
+        let started = unsafe {
+            let result = muxterm_workspace_manual_port_forward_json(
+                fixture.handle,
+                c_id.as_ptr(),
+                9999,
+                false,
+            );
+            let value: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(result).to_bytes()).unwrap();
+            muxterm_free_string(result);
+            value
+        };
+        assert_eq!(started["ok"], true, "{started}");
+        assert_eq!(started["pending"], true, "SSH 转发是异步的");
+
+        let listing = fixture.wait_listing(&id, |value| {
+            value["ports"].as_array().is_some_and(|ports| {
+                ports
+                    .iter()
+                    .any(|port| port["remote_port"] == 9999 && port["local_port"].is_number())
+            })
+        });
+        let port = listing["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|port| port["remote_port"] == 9999)
+            .unwrap();
+        assert_eq!(port["local_port"], 40999);
+        assert_eq!(port["discovered"], false);
+        assert_eq!(port["lan_access_enabled"], false);
+
+        let stopped = unsafe {
+            let result =
+                muxterm_workspace_manual_port_stop_json(fixture.handle, c_id.as_ptr(), 9999);
+            let value: serde_json::Value =
+                serde_json::from_slice(CStr::from_ptr(result).to_bytes()).unwrap();
+            muxterm_free_string(result);
+            value
+        };
+        assert_eq!(stopped["stopped"], true, "{stopped}");
+        let listing = fixture.wait_listing(&id, |value| {
+            value["ports"]
+                .as_array()
+                .is_some_and(|ports| ports.is_empty())
+        });
+        assert_eq!(listing["ports"].as_array().unwrap().len(), 0);
     }
 
     #[test]

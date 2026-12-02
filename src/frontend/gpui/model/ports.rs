@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::frontend::gpui::model::text_input::TextInput;
 use crate::frontend::utils::corebridge::{
-    ClientMachinePort, ClientManualForward, ClientWorkspacePort,
+    ClientMachinePort, ClientManualForward, ClientSshPort, ClientSshPortListing,
+    ClientWorkspacePort,
 };
 
 /// 新端口提示的停留时间：够看清端口号和进程名，又不至于挡视线。
@@ -42,6 +43,17 @@ pub struct PortsState {
     pub machine: Vec<ClientMachinePort>,
     /// 用户手动添加的转发（会话级，Core 持有 listener）。
     pub forwards: Vec<ClientManualForward>,
+    /// SSH 工作区：远端端口 + 转发状态（Core 的 `ssh_ports_json`）。
+    /// 本机工作区始终为空。
+    pub ssh_ports: Vec<ClientSshPort>,
+    /// 远端端口在浏览器里的主机名（`ssh -G` 解析结果）。
+    pub ssh_host: Option<String>,
+    pub ssh_host_error: Option<String>,
+    /// 远端监听扫描还没返回。
+    pub ssh_scan_pending: bool,
+    pub ssh_scan_error: Option<String>,
+    /// 当前面板对应的 workspace 是不是 SSH：决定列表结构与触发的 FFI。
+    pub is_ssh: bool,
     /// 手动转发输入框：端口号。
     pub add_port: TextInput,
     /// 绑定范围：`true` = `0.0.0.0`（局域网可见），默认 `false` = `127.0.0.1`。
@@ -92,6 +104,12 @@ impl PortsState {
         self.forwards = forwards;
         self.pending = pending;
         self.error = error;
+        self.is_ssh = false;
+        self.ssh_ports.clear();
+        self.ssh_host = None;
+        self.ssh_host_error = None;
+        self.ssh_scan_pending = false;
+        self.ssh_scan_error = None;
         self.polled_at = Some(now);
         for port in &added {
             self.push_toast(port, now);
@@ -119,9 +137,46 @@ impl PortsState {
         self.add_port.clear();
     }
 
-    /// 面板是不是完全空的（转发 / 归属 / 本机都没有）。
+    /// 面板是不是完全空的（转发 / 归属 / 本机 / 远端都没有）。
     pub fn is_blank(&self) -> bool {
-        self.ports.is_empty() && self.machine.is_empty() && self.forwards.is_empty()
+        self.ports.is_empty()
+            && self.machine.is_empty()
+            && self.forwards.is_empty()
+            && self.ssh_ports.is_empty()
+    }
+
+    /// 吃掉一份 SSH 远端端口快照。
+    ///
+    /// 有本地端口的条目同时投影成 `forwards`，复用本机转发行的渲染与停止动作；
+    /// 其余条目留在 `ssh_ports` 里，面板按「转发中 / 失败 / 可转发」展示。
+    pub fn apply_ssh(&mut self, listing: ClientSshPortListing, now: Instant) {
+        self.is_ssh = true;
+        self.ssh_host = listing.remote_host;
+        self.ssh_host_error = listing.remote_host_error;
+        self.ssh_scan_pending = listing.scan_pending;
+        self.ssh_scan_error = listing.scan_error.clone();
+        self.forwards = listing
+            .ports
+            .iter()
+            .filter_map(|port| {
+                port.local_port.map(|local_port| ClientManualForward {
+                    target_port: port.remote_port,
+                    local_port,
+                    bind: if port.lan_access_enabled {
+                        "0.0.0.0".into()
+                    } else {
+                        "127.0.0.1".into()
+                    },
+                    url: format!("http://127.0.0.1:{local_port}"),
+                })
+            })
+            .collect();
+        self.ssh_ports = listing.ports;
+        self.ports.clear();
+        self.machine.clear();
+        self.pending = listing.scan_pending;
+        self.error = listing.scan_error;
+        self.polled_at = Some(now);
     }
 
     fn push_toast(&mut self, port: &ClientWorkspacePort, now: Instant) {
@@ -158,9 +213,50 @@ impl PortsState {
         before != self.toasts.len()
     }
 
-    /// 状态点徽标：当前端口数（0 = 不显示徽标）。
+    /// 提交转发后立刻把行标成「转发中」：SSH 隧道要等 OpenSSH 连上，
+    /// 下一次轮询（1.5s）之前不能让用户以为点击没反应。
+    pub fn mark_pending_ssh(&mut self, remote_port: u16) {
+        if self
+            .ssh_ports
+            .iter()
+            .any(|port| port.remote_port == remote_port)
+        {
+            return;
+        }
+        self.ssh_ports.push(ClientSshPort {
+            remote_port,
+            local_port: None,
+            pending: true,
+            error: None,
+            discovered: false,
+            lan_access_enabled: false,
+        });
+        self.ssh_ports.sort_by_key(|port| port.remote_port);
+    }
+
+    /// 停止转发后立刻收掉行：不让停掉的转发行在轮询前继续显示成本地端口。
+    pub fn mark_stopped_ssh(&mut self, remote_port: u16) {
+        self.ssh_ports
+            .retain(|port| port.remote_port != remote_port);
+        self.forwards
+            .retain(|forward| forward.target_port != remote_port);
+    }
+
+    /// 某个远端端口是否正在起隧道（按钮去重用）。
+    pub fn pending_ssh_port(&self, remote_port: u16) -> bool {
+        self.ssh_ports
+            .iter()
+            .any(|port| port.remote_port == remote_port && port.pending)
+    }
+
+    /// 状态点徽标：当前端口数（0 = 不显示徽标）。SSH 工作区数远端端口。
     pub fn badge(&self) -> Option<String> {
-        (!self.ports.is_empty()).then(|| self.ports.len().to_string())
+        let count = if self.is_ssh {
+            self.ssh_ports.len()
+        } else {
+            self.ports.len()
+        };
+        (count > 0).then(|| count.to_string())
     }
 
     /// 是否到了下一次轮询时间。
@@ -216,6 +312,49 @@ mod tests {
         );
         assert!(added.is_empty(), "打开窗口时就已在跑的服务不算新启动");
         assert_eq!(state.badge().as_deref(), Some("1"));
+    }
+
+    fn ssh_port(remote: u16, local: Option<u16>, pending: bool) -> ClientSshPort {
+        ClientSshPort {
+            remote_port: remote,
+            local_port: local,
+            pending,
+            error: None,
+            discovered: true,
+            lan_access_enabled: false,
+        }
+    }
+
+    #[test]
+    fn ssh_listing_projects_forwarded_ports_and_switches_back_to_local() {
+        let now = Instant::now();
+        let mut state = PortsState::default();
+        state.apply_ssh(
+            ClientSshPortListing {
+                ports: vec![
+                    ssh_port(3000, None, false),
+                    ssh_port(5173, Some(49001), false),
+                ],
+                scan_pending: false,
+                scan_error: None,
+                remote_host: Some("devbox".into()),
+                remote_host_error: None,
+            },
+            now,
+        );
+        assert!(state.is_ssh, "SSH 快照要切到远端布局");
+        assert_eq!(state.badge().as_deref(), Some("2"), "徽标数远端端口");
+        assert_eq!(state.forwards.len(), 1, "有本地端口的才是转发行");
+        assert_eq!(state.forwards[0].target_port, 5173);
+        assert_eq!(state.forwards[0].local_port, 49001);
+        assert_eq!(state.forwards[0].url, "http://127.0.0.1:49001");
+
+        // 切回本机 workspace：远端状态必须清干净，不能把上一台的端口留着。
+        state.apply(Vec::new(), Vec::new(), Vec::new(), false, None, now);
+        assert!(!state.is_ssh);
+        assert!(state.ssh_ports.is_empty());
+        assert!(state.forwards.is_empty());
+        assert!(state.badge().is_none());
     }
 
     #[test]

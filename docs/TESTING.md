@@ -749,7 +749,11 @@ Attach 的验收不是“列表可见”或“topology 恢复”，而是以下�
 - `transport::ssh::address::tests`：真实 `ssh -G -F` 的 Include / Match、HostName、IPv4/IPv6、
   AddressFamily、DNS 选择及解析失败。只解析测试配置，不连接用户机器。
 - `protocol::ffi::functions::ssh_ports::tests`：地址先于慢端口扫描返回、两类错误独立、
-  Workspace 地址隔离和关闭清理；使用 MockRuntime，不操作用户服务器。
+  Workspace 地址隔离和关闭清理；**手动转发不再要求端口先被发现**（`FixedForward`
+  固定本地端口），停止后记录清空；使用 MockRuntime，不操作用户服务器。
+- `gpui_chrome::ssh_workspace_ports_show_remote_rows_and_forward_actions`：SSH 面板
+  的远端行 / 转发中 / 失败 / 已转发行与徽标；`model::ports` 验证 SSH 快照与本机快照
+  不会串台。
 - macOS `SSHPortPickerE2ETests`：真实弹层的 Forward / Stop 与 Open 列位置，远端 IP + 远端端口，
   IPv6、切换目标、地址未就绪、原有转发操作及明暗外观。浏览器入口注入回调，测试不启动浏览器。
 

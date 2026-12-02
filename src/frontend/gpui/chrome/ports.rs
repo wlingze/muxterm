@@ -29,10 +29,10 @@ impl GpuiApp {
         }
         let theme = self.theme().clone();
         let ports = &self.ports;
-        let groups = ports.grouped();
         let mut rows: Vec<AnyElement> = Vec::new();
 
         // 手动转发段：Core 已经把 listener 起好了，这里只显示真实端口。
+        // SSH 工作区同样复用这一段：有了本地端口的远端端口就是一条转发行。
         if !ports.forwards.is_empty() {
             rows.push(section_header(&tr(TextKey::PortsForwarded), &theme));
             for forward in &ports.forwards {
@@ -40,7 +40,46 @@ impl GpuiApp {
             }
         }
 
+        if ports.is_ssh {
+            // SSH 工作区：本地进程树扫不到远端 pid，列表来自远端发现 +
+            // 用户的 `ssh -L` 转发状态。没有本地端口的条目可以直接转发。
+            let remote: Vec<_> = ports
+                .ssh_ports
+                .iter()
+                .filter(|port| port.local_port.is_none())
+                .collect();
+            if !remote.is_empty() {
+                rows.push(section_header(&tr(TextKey::PortsRemote), &theme));
+                for port in remote {
+                    rows.push(ssh_port_row(
+                        port,
+                        ports.ssh_host.as_deref(),
+                        ports.ssh_host_error.as_deref(),
+                        &theme,
+                        cx,
+                    ));
+                }
+            }
+            if rows.is_empty() {
+                rows.push(
+                    div()
+                        .debug_selector(|| "ports-empty".into())
+                        .py(px(18.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.muted)
+                        .child(SharedString::from(if ports.ssh_scan_pending {
+                            tr(TextKey::PortsPending)
+                        } else {
+                            tr(TextKey::PortsSshEmpty)
+                        }))
+                        .into_any_element(),
+                );
+            }
+            return Some(self.render_ports_panel(&theme, rows, &tr(TextKey::PortsSshScope), cx));
+        }
+
         // 按 tab 分组的归属端口。
+        let groups = ports.grouped();
         for (tab_id, tab_name, items) in groups {
             let title = if tab_name.trim().is_empty() {
                 format!("tab {tab_id}")
@@ -97,106 +136,119 @@ impl GpuiApp {
                     .into_any_element(),
             );
         }
+        Some(self.render_ports_panel(&theme, rows, &tr(TextKey::PortsScope), cx))
+    }
+
+    fn render_ports_panel(
+        &self,
+        theme: &Theme,
+        rows: Vec<AnyElement>,
+        scope: &str,
+        cx: &mut gpui::Context<Self>,
+    ) -> AnyElement {
+        let ports = &self.ports;
         let error = ports.error.clone();
         let action_error = ports.action_error.clone();
-        Some(
-            div()
-                .id("ports-overlay")
-                .debug_selector(|| "ports-overlay".into())
-                .occlude()
-                .absolute()
-                .inset_0()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui::rgba(0x00000033))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|app, _, _, cx| app.close_ports(cx)),
-                )
-                .child(
-                    div()
-                        .id("ports-panel")
-                        .debug_selector(|| "ports-panel".into())
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .w(px(PORTS_WIDTH))
-                        .h(px(PORTS_HEIGHT))
-                        .max_h(px(PORTS_HEIGHT * 2.0))
-                        .p(px(14.0))
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(theme.chrome_bg)
-                        .text_size(px(12.5))
-                        .text_color(theme.label())
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
+        // SSH 的 forwards 是从 ssh_ports 投影出来的，不能重复计数。
+        let count = if ports.is_ssh {
+            ports.ssh_ports.len()
+        } else {
+            ports.ports.len() + ports.machine.len() + ports.forwards.len()
+        };
+        div()
+            .id("ports-overlay")
+            .debug_selector(|| "ports-overlay".into())
+            .occlude()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000033))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, _, _, cx| app.close_ports(cx)),
+            )
+            .child(
+                div()
+                    .id("ports-panel")
+                    .debug_selector(|| "ports-panel".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .w(px(PORTS_WIDTH))
+                    .h(px(PORTS_HEIGHT))
+                    .max_h(px(PORTS_HEIGHT * 2.0))
+                    .p(px(14.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.chrome_bg)
+                    .text_size(px(12.5))
+                    .text_color(theme.label())
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(SharedString::from(tr(TextKey::PortsTitle))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.muted)
+                                    .child(SharedString::from(format!("{count} · Esc",))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ports-list")
+                            .debug_selector(|| "ports-list".into())
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(self.ports_scroll_handle())
+                            .children(rows),
+                    )
+                    .when_some(error, |element, error| {
+                        element.child(
                             div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .child(SharedString::from(tr(TextKey::PortsTitle))),
-                                )
-                                .child(div().text_size(px(11.0)).text_color(theme.muted).child(
-                                    SharedString::from(format!(
-                                        "{} · Esc",
-                                        ports.ports.len()
-                                            + ports.machine.len()
-                                            + ports.forwards.len()
-                                    )),
+                                .debug_selector(|| "ports-error".into())
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .child(SharedString::from(
+                                    tr(TextKey::PortsError).replace("{error}", &error),
                                 )),
                         )
-                        .child(
+                    })
+                    .when_some(action_error, |element, error| {
+                        element.child(
                             div()
-                                .id("ports-list")
-                                .debug_selector(|| "ports-list".into())
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(self.ports_scroll_handle())
-                                .children(rows),
+                                .debug_selector(|| "ports-action-error".into())
+                                .text_size(px(11.0))
+                                .text_color(theme.danger)
+                                .child(SharedString::from(error)),
                         )
-                        .when_some(error, |element, error| {
-                            element.child(
-                                div()
-                                    .debug_selector(|| "ports-error".into())
-                                    .text_size(px(11.0))
-                                    .text_color(theme.danger)
-                                    .child(SharedString::from(
-                                        tr(TextKey::PortsError).replace("{error}", &error),
-                                    )),
-                            )
-                        })
-                        .when_some(action_error, |element, error| {
-                            element.child(
-                                div()
-                                    .debug_selector(|| "ports-action-error".into())
-                                    .text_size(px(11.0))
-                                    .text_color(theme.danger)
-                                    .child(SharedString::from(error)),
-                            )
-                        })
-                        .child(self.render_port_form(&theme, cx))
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme.muted)
-                                .child(SharedString::from(tr(TextKey::PortsScope))),
-                        ),
-                )
-                .into_any_element(),
-        )
+                    })
+                    .child(self.render_port_form(theme, cx))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(SharedString::from(scope.to_string())),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 新端口 toast：右下角一列，4s 自动消失，可点叉关掉。
@@ -390,7 +442,11 @@ impl GpuiApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(input_line(
                         &self.ports.add_port,
-                        &tr(TextKey::PortsAddPlaceholder),
+                        &tr(if self.ports.is_ssh {
+                            TextKey::PortsAddRemotePlaceholder
+                        } else {
+                            TextKey::PortsAddPlaceholder
+                        }),
                         theme,
                     )),
             )
@@ -479,6 +535,113 @@ fn forward_row(
         theme,
         cx,
     )
+}
+
+/// SSH 远端端口行：`:port` + 远端地址（或转发中 / 失败），可直接起 `ssh -L`。
+fn ssh_port_row(
+    port: &crate::frontend::utils::corebridge::ClientSshPort,
+    host: Option<&str>,
+    host_error: Option<&str>,
+    theme: &Theme,
+    cx: &mut gpui::Context<GpuiApp>,
+) -> AnyElement {
+    let remote_port = port.remote_port;
+    let url = host
+        .map(|host| format!("http://{host}:{remote_port}"))
+        .unwrap_or_default();
+    let (value, value_color) = if port.pending {
+        (tr(TextKey::PortsForwarding), theme.muted)
+    } else if let Some(error) = port.error.as_deref() {
+        (error.to_string(), theme.danger)
+    } else if !url.is_empty() {
+        (url.clone(), theme.muted)
+    } else if let Some(error) = host_error {
+        (error.to_string(), theme.danger)
+    } else {
+        (tr(TextKey::PortsRemoteAddressPending), theme.muted)
+    };
+    let forward_port = remote_port;
+    let forward_debug = format!("ssh-port-{remote_port}-forward");
+    let open_debug = format!("ssh-port-{remote_port}-open");
+    let row_key = format!("ssh-port-{remote_port}");
+    let error_key = format!("ssh-port-{remote_port}-error");
+    let open_url = url.clone();
+    div()
+        .id(SharedString::from(row_key.clone()))
+        .debug_selector(move || row_key.clone())
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(4.0))
+        .hover(|style| style.bg(theme.active_bg))
+        .child(
+            div()
+                .flex_none()
+                .min_w(px(52.0))
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(SharedString::from(format!(":{remote_port}"))),
+        )
+        .child(
+            div()
+                .debug_selector(move || error_key.clone())
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(value_color)
+                .child(SharedString::from(value)),
+        )
+        .child(
+            div()
+                .id(SharedString::from(forward_debug.clone()))
+                .debug_selector(move || forward_debug.clone())
+                .flex_none()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .bg(theme.active_bg)
+                .text_size(px(11.0))
+                .cursor_pointer()
+                .when(port.pending, |element| element.opacity(0.5))
+                .hover(|style| style.bg(theme.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |app, _, _, cx| {
+                        cx.stop_propagation();
+                        if !app.ports.pending_ssh_port(forward_port) {
+                            app.submit_ssh_port_forward(forward_port, cx);
+                        }
+                    }),
+                )
+                .child(SharedString::from(tr(TextKey::PortsForward))),
+        )
+        .when(!url.is_empty(), |element| {
+            element.child(
+                div()
+                    .id(SharedString::from(open_debug.clone()))
+                    .debug_selector(move || open_debug.clone())
+                    .flex_none()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(theme.muted)
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.border))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&open_url);
+                        }),
+                    )
+                    .child(SharedString::from(tr(TextKey::PortsOpen))),
+            )
+        })
+        .into_any_element()
 }
 
 /// 本机端口行：不属于本 workspace，但仍然可以点开。

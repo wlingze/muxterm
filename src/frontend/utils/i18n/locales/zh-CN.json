@@ -539,5 +539,11 @@
   "ports_bind_lan": "0.0.0.0",
   "ports_unattributed": "这个工作区的端口没能归属出来 —— 下面的「本机端口」仍然列出所有本机监听",
   "ports_invalid_port": "请输入 1–65535 之间的端口号",
+  "ports_remote": "远端端口",
+  "ports_ssh_empty": "远端没有发现监听端口 —— 可以在下面填端口转发",
+  "ports_forwarding": "转发中…",
+  "ports_remote_address_pending": "正在解析远端地址…",
+  "ports_add_remote_placeholder": "远端端口…",
+  "ports_ssh_scope": "转发：本机 listener → 远端 127.0.0.1:PORT（ssh -L）· 远端端口：SSH 目标上的监听",
   "ports_action_rejected": "核心拒绝了这次端口操作"
 }
