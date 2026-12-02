@@ -55,3 +55,15 @@ pub fn keys(chords: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// 剪贴板快捷键：macOS 是 `⌘C/V`，其它平台是 `Ctrl+Shift+C/V`。
+///
+/// 不能用 `keys("cmd-c")`：Linux / Windows 的命令键（缺省 Alt）
+/// 按惯例要留给终端，复制粘贴不在它上面。
+pub fn clipboard_keys(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-shift-{key}")
+    }
+}

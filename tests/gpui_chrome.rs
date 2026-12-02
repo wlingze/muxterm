@@ -12,7 +12,7 @@ mod agent_notification;
 mod keys;
 #[path = "support/gpui_settings.rs"]
 mod settings_regressions;
-use keys::keys;
+use keys::{clipboard_keys, keys};
 use muxterm::frontend::command_queue::ClientCommand;
 use muxterm::frontend::gpui::chrome::palette_view::PaletteAction;
 use muxterm::frontend::gpui::chrome::sidebar_view::{CommandKey, RowTarget, Section};
@@ -4482,7 +4482,7 @@ fn cmd_v_pastes_a_clipboard_image(cx: &mut TestAppContext) {
         vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0],
     );
     cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_image(&image)));
-    cx.simulate_keystrokes(&keys("cmd-v"));
+    cx.simulate_keystrokes(&clipboard_keys("v"));
     cx.run_until_parked();
     assert!(
         cx.debug_bounds("image-paste-banner").is_some(),
@@ -6476,7 +6476,7 @@ fn dragging_selects_text_and_cmd_c_copies_it(cx: &mut TestAppContext) {
     let selection = cx.update(|_, cx| view.update(cx, |app, _| app.selection_for(10)));
     assert!(selection.is_some(), "拖拽后必须有选区");
 
-    cx.simulate_keystrokes(&keys("cmd-c"));
+    cx.simulate_keystrokes(&clipboard_keys("c"));
     let copied = cx.update(|_, cx| {
         cx.read_from_clipboard()
             .and_then(|item| item.text())
@@ -6485,6 +6485,31 @@ fn dragging_selects_text_and_cmd_c_copies_it(cx: &mut TestAppContext) {
     assert!(
         copied.contains("hello world") && copied.contains("second"),
         "Cmd-C 必须复制选区：{copied:?}"
+    );
+}
+
+/// Linux / Windows：剪贴板是 Ctrl+Shift+C/V。这两个键没有活可干时也必须
+/// 被吃掉 —— 漏给 PTY 的 Ctrl+Shift+C 就是 0x03（SIGINT），会打断前台程序。
+#[gpui::test]
+fn clipboard_shortcut_never_leaks_a_control_byte_into_the_pane(cx: &mut TestAppContext) {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let (view, cx) = mount(two_tab_store(), cx);
+    cx.update(|_, cx| {
+        view.update(cx, |app, cx| {
+            app.feed_pane_for_tests("local@@dev@tmux@dev", 10, 40, 10, b"hello", cx);
+            app.take_commands_for_tests();
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| view.update(cx, |app, _| app.selection_for(10).is_none())));
+
+    cx.simulate_keystrokes(&clipboard_keys("c"));
+    cx.simulate_keystrokes(&clipboard_keys("v"));
+    assert!(
+        pane_input(&view, cx, 10).is_empty(),
+        "Ctrl+Shift+C/V 不能变成 ^C / ^V 送进 pane"
     );
 }
 
@@ -6828,7 +6853,7 @@ fn select_all_takes_the_whole_screen(cx: &mut TestAppContext) {
     assert!(text.contains("first line"), "整屏都要选中：{text:?}");
     assert!(text.contains("third"), "最后一行也要选中：{text:?}");
 
-    cx.simulate_keystrokes(&keys("cmd-c"));
+    cx.simulate_keystrokes(&clipboard_keys("c"));
     let copied = cx.update(|_, cx| {
         cx.read_from_clipboard()
             .and_then(|item| item.text())

@@ -202,7 +202,62 @@ impl KeyChord {
 }
 
 /// 内置快捷键表。`Cmd+[` / `Cmd+]` 切 pane 必须保持不变。
+///
+/// 这是 macOS 表（`command` = ⌘），也是各平台菜单与设置的共同默认。
 pub fn builtin_action(chord: &KeyChord) -> Option<KeyAction> {
+    builtin_action_for(chord, true)
+}
+
+/// 当前平台的默认键表：剪贴板按平台惯例（macOS `⌘C/V`，其它 `Ctrl+Shift+C/V`）。
+pub fn platform_builtin_action(chord: &KeyChord) -> Option<KeyAction> {
+    builtin_action_for(
+        chord,
+        crate::frontend::gpui::platform::os() == crate::frontend::gpui::platform::DesktopOs::MacOs,
+    )
+}
+
+/// 非 macOS 的剪贴板惯例。
+///
+/// 用户报障：Linux 上复制/粘贴被绑成 `Alt+C/V`。那是把 macOS 的 `⌘C/V`
+/// 直接搬到命令键（Linux 默认 Alt）上，readline 的 `Alt+C` / `Alt+V` 因此失效。
+/// 非 macOS 改成 `Ctrl+Shift+C/V`（gnome-terminal / konsole / xfce4-terminal 一致），
+/// 并把命令键 + C/V 原样还给终端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardBinding {
+    /// 照 macOS 表处理。
+    Inherit,
+    /// 绑定到动作。
+    Bind(KeyAction),
+    /// 不吃这个键，交给终端。
+    PassThrough,
+}
+
+fn clipboard_binding(chord: &KeyChord, macos: bool) -> ClipboardBinding {
+    if macos {
+        return ClipboardBinding::Inherit;
+    }
+    if chord.control && chord.shift && !chord.command && !chord.option {
+        return match chord.key.as_str() {
+            "c" => ClipboardBinding::Bind(KeyAction::Copy),
+            "v" => ClipboardBinding::Bind(KeyAction::Paste),
+            _ => ClipboardBinding::Inherit,
+        };
+    }
+    if chord.command && !chord.shift && !chord.control && !chord.option {
+        return match chord.key.as_str() {
+            "c" | "v" => ClipboardBinding::PassThrough,
+            _ => ClipboardBinding::Inherit,
+        };
+    }
+    ClipboardBinding::Inherit
+}
+
+fn builtin_action_for(chord: &KeyChord, macos: bool) -> Option<KeyAction> {
+    match clipboard_binding(chord, macos) {
+        ClipboardBinding::Bind(action) => return Some(action),
+        ClipboardBinding::PassThrough => return None,
+        ClipboardBinding::Inherit => {}
+    }
     let key = chord.key.as_str();
 
     // Cmd-C 复制选区（不发 ^C 进 PTY）。
@@ -446,7 +501,7 @@ pub fn action(
     if let Some(action) = custom.and_then(|map| map.get(chord)) {
         return Some(*action);
     }
-    let builtin = builtin_action(chord)?;
+    let builtin = platform_builtin_action(chord)?;
     if suppressed.contains(&builtin) {
         return None;
     }
@@ -769,6 +824,30 @@ pub fn suppressed_actions(values: &serde_json::Value) -> HashSet<KeyAction> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Linux / Windows：剪贴板是 Ctrl+Shift+C/V，命令键（默认 Alt）+C/V 还给终端。
+    #[test]
+    fn non_mac_clipboard_uses_ctrl_shift_and_leaves_alt_to_the_terminal() {
+        let ctrl_shift_c = KeyChord::new(false, true, false, true, "c");
+        let ctrl_shift_v = KeyChord::new(false, true, false, true, "v");
+        assert_eq!(
+            builtin_action_for(&ctrl_shift_c, false),
+            Some(KeyAction::Copy)
+        );
+        assert_eq!(
+            builtin_action_for(&ctrl_shift_v, false),
+            Some(KeyAction::Paste)
+        );
+        // Linux 的命令键是 Alt：不能拿来当复制，readline 的 Alt-C / Alt-V 要用。
+        assert_eq!(builtin_action_for(&KeyChord::command("c"), false), None);
+        assert_eq!(builtin_action_for(&KeyChord::command("v"), false), None);
+        // macOS 表不变：⌘C 复制，Ctrl+Shift+C 仍进终端。
+        assert_eq!(
+            builtin_action_for(&KeyChord::command("c"), true),
+            Some(KeyAction::Copy)
+        );
+        assert_eq!(builtin_action_for(&ctrl_shift_c, true), None);
+    }
 
     // === KeyBindingsTests（FlatChromeTests.swift）===
 
