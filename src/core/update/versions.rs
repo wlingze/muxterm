@@ -17,10 +17,11 @@ use super::install::{
     self, installed_version, sha256_file, InstallOutcome, UpdateError, APP_DIR_ENV,
 };
 use super::releases::{
-    describe_http_error, latest_version, parse_checksum_file, parse_releases, same_version,
-    ReleaseError, ReleaseInfo, RELEASES_API_URL,
+    describe_http_error, format_unix_minutes, latest_version, parse_checksum_file, parse_releases,
+    same_version, ReleaseError, ReleaseInfo, RELEASES_API_URL,
 };
 use super::service::VERSION_ENV;
+use super::usage::{now_unix, VersionUsageHistory, HEARTBEAT_SECONDS};
 use super::NETWORK_TIMEOUT;
 
 /// 覆盖 releases API 地址（本地 mock / 企业镜像）。
@@ -270,6 +271,9 @@ pub struct VersionService {
     events: VecDeque<serde_json::Value>,
     last_backup: Option<PathBuf>,
     installed: Option<String>,
+    usage: VersionUsageHistory,
+    usage_path: Option<PathBuf>,
+    last_usage_touch: i64,
 }
 
 impl Default for VersionService {
@@ -324,6 +328,55 @@ impl VersionService {
             events: VecDeque::new(),
             last_backup: None,
             installed: None,
+            usage: VersionUsageHistory::new(),
+            usage_path: None,
+            last_usage_touch: 0,
+        }
+    }
+
+    /// 开始记录当前版本的使用会话。由前端在应用启动时调用一次。
+    pub fn start_usage_tracking(&mut self) {
+        if self.usage_path.is_some() {
+            return;
+        }
+        let Some(path) = VersionUsageHistory::default_path() else {
+            return;
+        };
+        self.track_usage_at(path);
+    }
+
+    /// 测试与自定义布局：把使用记录写到指定文件。
+    pub fn track_usage_at(&mut self, path: PathBuf) {
+        let now = now_unix();
+        let mut usage = VersionUsageHistory::load(&path);
+        usage.start_session(&self.current_version, now);
+        if let Err(error) = usage.save(&path) {
+            tracing::warn!(target = "muxterm::update", "版本使用记录写入失败: {error}");
+        }
+        self.usage = usage;
+        self.usage_path = Some(path);
+        self.last_usage_touch = now;
+    }
+
+    /// 心跳：运行期间每 `HEARTBEAT_SECONDS` 更新一次最后使用时间。
+    pub fn touch_usage_if_due(&mut self) {
+        if self.usage_path.is_none() {
+            return;
+        }
+        let now = now_unix();
+        if now.saturating_sub(self.last_usage_touch) < HEARTBEAT_SECONDS {
+            return;
+        }
+        let Some(path) = self.usage_path.clone() else {
+            return;
+        };
+        self.last_usage_touch = now;
+        self.usage.touch(now);
+        if let Err(error) = self.usage.save(&path) {
+            tracing::warn!(
+                target = "muxterm::update",
+                "版本使用记录心跳写入失败: {error}"
+            );
         }
     }
 
@@ -591,6 +644,24 @@ impl VersionService {
             .collect();
         let installed = installed_version(&self.install_root).or_else(|| self.installed.clone());
         let restart_command = self.restart_command().ok().map(|command| command.display());
+        let usage: Vec<_> = self
+            .usage
+            .summarize(now_unix())
+            .into_iter()
+            .map(|summary| {
+                serde_json::json!({
+                    "version": summary.version,
+                    "first_used_at": summary.first_used_at,
+                    "last_used_at": summary.last_used_at,
+                    "total_seconds": summary.total_seconds,
+                    "session_count": summary.session_count,
+                    "current": summary.current,
+                    "first_used_label": format_unix_minutes(summary.first_used_at),
+                    "last_used_label": format_unix_minutes(summary.last_used_at),
+                    "current_since_label": summary.current_since.and_then(format_unix_minutes),
+                })
+            })
+            .collect();
         serde_json::json!({
             "supported": supported,
             "current_version": self.current_version,
@@ -606,6 +677,7 @@ impl VersionService {
             "install_dir": self.install_root.display().to_string(),
             "restart_command": restart_command,
             "releases": releases,
+            "usage": usage,
             "busy": self.is_busy(),
         })
     }
@@ -628,6 +700,18 @@ impl VersionService {
 
     fn set_failed(&mut self, message: String, _code: &'static str) {
         self.set_phase(VersionPhase::Failed { message }, None);
+    }
+}
+
+impl Drop for VersionService {
+    fn drop(&mut self) {
+        let Some(path) = &self.usage_path else {
+            return;
+        };
+        self.usage.finish(now_unix());
+        if let Err(error) = self.usage.save(path) {
+            tracing::warn!(target = "muxterm::update", "版本使用记录收尾失败: {error}");
+        }
     }
 }
 
@@ -1078,6 +1162,67 @@ mod tests {
         let error = service.start_install("v2.0.0").unwrap_err();
         assert!(error.to_string().contains(".sha256"));
         assert!(!root.join("muxterm").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn records_current_version_usage_and_finishes_on_drop() {
+        let root = temp_root("usage");
+        let usage_path = root.join("version-usage.json");
+        let started;
+        {
+            let mut service = service(
+                Arc::new(FakeTransport::new("v2.0.0", b"new")),
+                Arc::new(FakeLauncher {
+                    fail: false,
+                    launched: Mutex::new(Vec::new()),
+                }),
+                &root,
+            );
+            service.track_usage_at(usage_path.clone());
+            let status = service.status_json();
+            assert_eq!(status["usage"][0]["version"], "v1.0.0");
+            assert_eq!(status["usage"][0]["current"], true);
+            assert_eq!(status["usage"][0]["session_count"], 1);
+            started = status["usage"][0]["first_used_at"].as_i64().unwrap();
+            assert!(status["usage"][0]["first_used_label"]
+                .as_str()
+                .unwrap()
+                .ends_with("UTC"));
+        }
+
+        let history = VersionUsageHistory::load(&usage_path);
+        assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0].started_at, started);
+        assert!(history.sessions()[0].ended_at.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_usage_session_is_closed_at_its_last_heartbeat() {
+        let root = temp_root("usage-stale");
+        let usage_path = root.join("version-usage.json");
+        let mut old = VersionUsageHistory::new();
+        old.start_session("v1.0.0", 1_000);
+        old.touch(1_060);
+        old.save(&usage_path).unwrap();
+
+        {
+            let mut service = service(
+                Arc::new(FakeTransport::new("v2.0.0", b"new")),
+                Arc::new(FakeLauncher {
+                    fail: false,
+                    launched: Mutex::new(Vec::new()),
+                }),
+                &root,
+            );
+            service.track_usage_at(usage_path.clone());
+        }
+
+        let history = VersionUsageHistory::load(&usage_path);
+        assert_eq!(history.sessions().len(), 2);
+        assert_eq!(history.sessions()[0].ended_at, Some(1_060));
+        assert!(history.sessions()[1].started_at > 1_060);
         let _ = std::fs::remove_dir_all(&root);
     }
 

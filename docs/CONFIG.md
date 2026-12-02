@@ -53,6 +53,7 @@ runtime / transport  →  （不读 config）
 | `configs/themes/{black,white}.toml` | 随应用发布的内置主题 | 只读默认值 |
 | `~/.config/muxterm/quickconnect.toml` | 旧版本 Project 文件，迁移输入/备份 | 否 |
 | `~/.config/muxterm/preferences.toml` | 旧 Linux 运行期偏好，仅用于一次迁移 | 否 |
+| `~/.config/muxterm/version-usage.json` | 版本使用记录（会话起止、心跳） | 否 |
 | macOS UserDefaults | 旧 macOS 运行期偏好，仅用于一次迁移 | 否 |
 
 解析优先级从低到高为：
