@@ -35,7 +35,7 @@ const ATTENTION_INTERVAL: Duration = Duration::from_millis(1_000);
 const PORTS_INTERVAL_OPEN: Duration = Duration::from_millis(1_500);
 /// 面板关着时只为了徽标和 toast：`lsof` + `ps` 一次约 80ms。
 /// 5s 一次等于常驻 1.6% 的核；徽标不需要这么新，放宽到 20s。
-const PORTS_INTERVAL_CLOSED: Duration = Duration::from_millis(5_000);
+const PORTS_INTERVAL_CLOSED: Duration = Duration::from_millis(20_000);
 
 /// 卡顿诊断：pump 每完成一拍更新心跳。watchdog 线程在 [`STALL_AFTER_MS`]
 /// 没有心跳时，把各线程的 wchan / syscall 写进日志。没有这层，UI 线程卡在
