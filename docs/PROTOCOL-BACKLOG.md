@@ -35,7 +35,7 @@ Herdr 的 VT 把其中一部分拆成独立消息。所以「支持 Herdr 这些
 | --- | --- | --- | --- |
 | `TerminalBell` | `%output` 里的 BEL | Herdr 路径丢掉；tmux 路径已是 Attention | 同一条 `AttentionSource::Bel` |
 | `WindowTitle` | `%output` 里的 OSC 0/2，或 `#{pane_title}` 订阅 | Herdr 路径丢掉 | 现有 pane 标题，不发明产品 Window |
-| `Clipboard` | `%output` 里的 OSC 52 | 已接（2026-12-03） | 现有 OSC 52 写剪贴板 |
+| `Clipboard` | `%output` 里的 OSC 52 | 已接（2026-12-03），但上游只发 shell client | 现有 OSC 52 写剪贴板 |
 | `DirectTerminalKeyboardProtocol` | tmux extended-keys，在字节流里 | 已用（2026-12-03），只作门控 | 键盘状态，不另做 UI |
 | `Notify`（Sound / Toast / SystemToast） | `%output` 里的 OSC 9 / 99 / 777 / 1337 | Herdr 路径丢掉 | Attention / 系统通知；先看 kind，不要把声音当 toast |
 | `KittyKeyboardReportAll` | tmux extended-keys / kitty keyboard，在字节流里 | 丢掉 | 键盘状态，不另做 UI |
@@ -53,6 +53,11 @@ session 里，`TerminalAttach` 和 `AppDirectGraphics` 都没有收到 `Graphics
 - `Clipboard`：协议 22 的 tag 5 → `StateChange::ClipboardWrite` →
   FFI `STATE_CLIPBOARD_WRITE` → 前端写系统剪贴板。旧 generation 与重复序号丢弃。
   `emulate.rs`（tmux 字节）与前端 Surface（OSC 52 字节）各一条路，不重复写。
+  **上游限制**：herdr 0.9.5 只把这条消息发给 foreground **shell** client
+  （`send_to_foreground_client`），且 VT 把 OSC 52 从输出里吃掉。muxterm 用
+  terminal stream 接 pane，实测（2026-12-03）两者都收不到。所以 Herdr 路径上
+  应用发起的复制（pi / vim 的「选中即复制」）要等上游把 `Clipboard` 也发给
+  terminal client，或者在帧里保留 OSC 52。tmux 路径不受影响。
 - `DirectTerminalKeyboardProtocol`：只作门控。flags/level 非 0 时按键交回
   `pane.send_keys` 编码；`None` 与 `(0, 0)` 才允许可打印字节直写 control 流。
 
