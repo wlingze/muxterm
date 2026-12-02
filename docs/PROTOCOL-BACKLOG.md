@@ -35,7 +35,8 @@ Herdr 的 VT 把其中一部分拆成独立消息。所以「支持 Herdr 这些
 | --- | --- | --- | --- |
 | `TerminalBell` | `%output` 里的 BEL | Herdr 路径丢掉；tmux 路径已是 Attention | 同一条 `AttentionSource::Bel` |
 | `WindowTitle` | `%output` 里的 OSC 0/2，或 `#{pane_title}` 订阅 | Herdr 路径丢掉 | 现有 pane 标题，不发明产品 Window |
-| `Clipboard` | `%output` 里的 OSC 52 | Herdr 路径丢掉 | 现有 OSC 52 写剪贴板 |
+| `Clipboard` | `%output` 里的 OSC 52 | 已接（2026-12-03） | 现有 OSC 52 写剪贴板 |
+| `DirectTerminalKeyboardProtocol` | tmux extended-keys，在字节流里 | 已用（2026-12-03），只作门控 | 键盘状态，不另做 UI |
 | `Notify`（Sound / Toast / SystemToast） | `%output` 里的 OSC 9 / 99 / 777 / 1337 | Herdr 路径丢掉 | Attention / 系统通知；先看 kind，不要把声音当 toast |
 | `KittyKeyboardReportAll` | tmux extended-keys / kitty keyboard，在字节流里 | 丢掉 | 键盘状态，不另做 UI |
 | `PrefixInputSource` | 无。Herdr 前缀键切输入法 | 丢掉 | 只在 Herdr prefix 时有意义 |
@@ -46,6 +47,14 @@ Herdr 的 VT 把其中一部分拆成独立消息。所以「支持 Herdr 这些
 
 `Graphics*` 只在打开 `kitty_graphics` 时才有意义。2026-10-13 在隔离的 herdr 0.8.0
 session 里，`TerminalAttach` 和 `AppDirectGraphics` 都没有收到 `GraphicsFile`。
+
+两条已接消息的细节：
+
+- `Clipboard`：协议 22 的 tag 5 → `StateChange::ClipboardWrite` →
+  FFI `STATE_CLIPBOARD_WRITE` → 前端写系统剪贴板。旧 generation 与重复序号丢弃。
+  `emulate.rs`（tmux 字节）与前端 Surface（OSC 52 字节）各一条路，不重复写。
+- `DirectTerminalKeyboardProtocol`：只作门控。flags/level 非 0 时按键交回
+  `pane.send_keys` 编码；`None` 与 `(0, 0)` 才允许可打印字节直写 control 流。
 
 ## 2. OSC 7501 Program Status Protocol
 
