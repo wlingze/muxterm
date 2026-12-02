@@ -353,6 +353,20 @@ fn window_menu(state: MenuState) -> Menu {
     }
 }
 
+/// 剪贴板菜单项的快捷键：macOS `⌘C/V`，其它平台 `Ctrl+Shift+C/V`。
+fn clipboard_key(key: &str) -> MenuKey {
+    if crate::frontend::gpui::platform::os() == crate::frontend::gpui::platform::DesktopOs::MacOs {
+        return MenuKey::command(key);
+    }
+    MenuKey {
+        key: key.to_string(),
+        command: false,
+        shift: true,
+        option: false,
+        control: true,
+    }
+}
+
 fn edit_menu(state: MenuState) -> Menu {
     Menu {
         title: "Edit".to_string(),
@@ -361,14 +375,14 @@ fn edit_menu(state: MenuState) -> Menu {
             item(
                 "Copy",
                 KeyAction::Copy,
-                Some(MenuKey::command("c")),
+                Some(clipboard_key("c")),
                 false,
                 state.has_selection,
             ),
             item(
                 "Paste",
                 KeyAction::Paste,
-                Some(MenuKey::command("v")),
+                Some(clipboard_key("v")),
                 false,
                 true,
             ),

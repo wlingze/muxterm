@@ -112,7 +112,7 @@ pub fn catalog() -> Vec<ShortcutRow> {
             (false, true, false, true),
         ] {
             let chord = KeyChord::new(command, shift, option, control, key);
-            let Some(action) = shortcuts::builtin_action(&chord) else {
+            let Some(action) = shortcuts::platform_builtin_action(&chord) else {
                 continue;
             };
             let id = shortcuts::shortcut_id(action);

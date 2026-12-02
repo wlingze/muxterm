@@ -33,7 +33,8 @@ const IDLE_PUMP_INTERVAL: Duration = Duration::from_millis(64);
 const ATTENTION_INTERVAL: Duration = Duration::from_millis(1_000);
 /// 端口面板打开时的轮询间隔（Core 侧 2s 节流，前端比它略密以免看到滞后）。
 const PORTS_INTERVAL_OPEN: Duration = Duration::from_millis(1_500);
-/// 面板关着时只为了徽标和 toast：`lsof` + `ps` 一次约 80ms，别太勤。
+/// 面板关着时只为了徽标和 toast：`lsof` + `ps` 一次约 80ms。
+/// 5s 一次等于常驻 1.6% 的核；徽标不需要这么新，放宽到 20s。
 const PORTS_INTERVAL_CLOSED: Duration = Duration::from_millis(5_000);
 
 /// 卡顿诊断：pump 每完成一拍更新心跳。watchdog 线程在 [`STALL_AFTER_MS`]
@@ -2494,7 +2495,12 @@ impl GpuiApp {
                 window.zoom_window();
                 true
             }
-            KeyAction::Copy => self.copy_selection(cx),
+            // 没有选区时也要吃掉这个键：漏给 PTY 的 Ctrl+Shift+C 就是一个
+            // 0x03（SIGINT）。终端惯例也是「没东西可复制就什么都不做」。
+            KeyAction::Copy => {
+                self.copy_selection(cx);
+                true
+            }
             KeyAction::Paste => {
                 // 剪贴板里是图片时交给 Core：它自己把 PNG 传到目标机器并把路径
                 // 写进 pane。前端只做 PNG 编码与横幅，绝不自己拼 scp 命令。
