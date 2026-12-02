@@ -6,7 +6,7 @@
 use super::settings_controls as controls;
 use crate::frontend::gpui::{state::GpuiApp, theme::Theme};
 use crate::frontend::utils::corebridge::{
-    ClientReleaseInfo, ClientVersionPhase, ClientVersionStatus,
+    ClientReleaseInfo, ClientVersionPhase, ClientVersionStatus, ClientVersionUsage,
 };
 use crate::frontend::utils::i18n::{tr, tr_args, TextKey};
 use gpui::{div, prelude::*, px, AnyElement, FontWeight, MouseButton, Rgba, SharedString};
@@ -136,14 +136,169 @@ pub(super) fn version_section(
         content.push(error_row(error, theme));
     }
 
+    let mut sections = vec![controls::card(theme, content)];
+    if let Some(status) = status {
+        if !status.usage.is_empty() {
+            sections.push(usage_card(status, theme));
+        }
+    }
+
     div()
         .id("settings-version-section")
         .debug_selector(|| "settings-version-section".into())
         .min_w_0()
         .flex()
         .flex_col()
-        .child(controls::card(theme, content))
+        .gap(px(14.0))
+        .children(sections)
         .into_any_element()
+}
+
+/// 版本使用记录：每个版本一行，展示使用区间与累计时长。
+fn usage_card(status: &ClientVersionStatus, theme: &Theme) -> AnyElement {
+    let mut rows = vec![div()
+        .px(px(18.0))
+        .py(px(12.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::MEDIUM)
+        .child(tr(TextKey::VersionUsageTitle))
+        .into_any_element()];
+    for (index, usage) in status.usage.iter().enumerate() {
+        if index > 0 {
+            rows.push(controls::row_separator(theme));
+        }
+        rows.push(usage_row(usage, theme));
+    }
+    controls::card(theme, rows)
+}
+
+fn usage_row(usage: &ClientVersionUsage, theme: &Theme) -> AnyElement {
+    let duration = duration_label(usage.total_seconds);
+    let range = if usage.current {
+        let since = usage
+            .current_since_label
+            .as_deref()
+            .or(usage.first_used_label.as_deref())
+            .unwrap_or_default();
+        tr_args(
+            TextKey::VersionUsageCurrent,
+            &[("time", since), ("duration", &duration)],
+        )
+    } else {
+        tr_args(
+            TextKey::VersionUsageRange,
+            &[
+                (
+                    "start",
+                    usage.first_used_label.as_deref().unwrap_or_default(),
+                ),
+                ("end", usage.last_used_label.as_deref().unwrap_or_default()),
+                ("duration", &duration),
+            ],
+        )
+    };
+    let sessions = (usage.session_count > 1).then(|| {
+        tr_args(
+            TextKey::VersionUsageSessions,
+            &[("count", &usage.session_count.to_string())],
+        )
+    });
+
+    div()
+        .id(SharedString::from(format!(
+            "settings-version-usage-row-{}",
+            usage.version
+        )))
+        .debug_selector({
+            let version = usage.version.clone();
+            move || format!("settings-version-usage-row-{version}")
+        })
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(16.0))
+        .px(px(18.0))
+        .py(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .flex_none()
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.fg)
+                        .child(usage.version.clone()),
+                )
+                .when(usage.current, |style| {
+                    style.child(
+                        div()
+                            .px(px(6.0))
+                            .h(px(17.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.0))
+                            .bg(Rgba {
+                                a: 0.15,
+                                ..theme.accent
+                            })
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.accent)
+                            .child(tr(TextKey::VersionBadgeCurrent)),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_end()
+                .gap(px(2.0))
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.0))
+                .text_color(theme.muted)
+                .child(range)
+                .when_some(sessions, |style, sessions| {
+                    style.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.muted)
+                            .child(sessions),
+                    )
+                }),
+        )
+        .into_any_element()
+}
+
+fn duration_label(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = (seconds % 86_400) / 3_600;
+    let minutes = (seconds % 3_600) / 60;
+    if days > 0 {
+        tr_args(
+            TextKey::VersionDurationDays,
+            &[("days", &days.to_string()), ("hours", &hours.to_string())],
+        )
+    } else if hours > 0 {
+        tr_args(
+            TextKey::VersionDurationHours,
+            &[
+                ("hours", &hours.to_string()),
+                ("minutes", &minutes.to_string()),
+            ],
+        )
+    } else if minutes > 0 {
+        tr_args(
+            TextKey::VersionDurationMinutes,
+            &[("minutes", &minutes.to_string())],
+        )
+    } else {
+        tr(TextKey::VersionDurationUnderMinute)
+    }
 }
 
 fn release_rows(

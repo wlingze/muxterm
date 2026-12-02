@@ -6,6 +6,7 @@ use gpui::{px, size, TestAppContext};
 use muxterm::frontend::gpui::state::GpuiApp;
 use muxterm::frontend::utils::corebridge::{
     ClientReleaseInfo, ClientVersionPhase, ClientVersionProgress, ClientVersionStatus,
+    ClientVersionUsage,
 };
 use muxterm::frontend::view_store::ViewStore;
 
@@ -74,6 +75,30 @@ fn status(phase: ClientVersionPhase) -> ClientVersionStatus {
             release("v1.3.1", false, true, true, false),
             release("v1.3.0", false, false, true, true),
             release("v1.1.0", false, false, false, false),
+        ],
+        usage: vec![
+            ClientVersionUsage {
+                version: "v1.3.0".into(),
+                first_used_at: 1_764_594_000,
+                last_used_at: 1_764_609_300,
+                total_seconds: 15_300,
+                session_count: 2,
+                current: true,
+                first_used_label: Some("2026-12-01 21:00 UTC".into()),
+                last_used_label: Some("2026-12-02 01:15 UTC".into()),
+                current_since_label: Some("2026-12-02 01:00 UTC".into()),
+            },
+            ClientVersionUsage {
+                version: "v1.2.0".into(),
+                first_used_at: 1_763_618_400,
+                last_used_at: 1_763_820_120,
+                total_seconds: 201_720,
+                session_count: 7,
+                current: false,
+                first_used_label: Some("2026-11-20 10:00 UTC".into()),
+                last_used_label: Some("2026-11-30 18:20 UTC".into()),
+                current_since_label: None,
+            },
         ],
     }
 }
@@ -193,4 +218,28 @@ fn failed_state_renders_a_readable_error(cx: &mut TestAppContext) {
     let reported = cx
         .update(|_, cx| view.update(cx, |app, _| app.version_error_message().map(str::to_string)));
     assert!(reported.unwrap().contains("校验失败"));
+}
+
+#[gpui::test]
+fn usage_history_renders_ranges_and_durations(cx: &mut TestAppContext) {
+    let (view, cx) = mount(cx);
+    open_preview(
+        &view,
+        cx,
+        status(ClientVersionPhase::Ready),
+        Some("v1.4.0"),
+        None,
+    );
+
+    assert!(cx
+        .debug_bounds("settings-version-usage-row-v1.3.0")
+        .is_some());
+    assert!(cx
+        .debug_bounds("settings-version-usage-row-v1.2.0")
+        .is_some());
+    assert!(
+        cx.debug_bounds("settings-version-usage-row-v1.1.0")
+            .is_none(),
+        "没有使用记录的版本不画行"
+    );
 }

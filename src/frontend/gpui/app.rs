@@ -22,6 +22,9 @@ use crate::frontend::gpui::chrome::status_bar::STATUS_BAR_HEIGHT;
 pub fn run(socket: Option<String>, session: Option<String>) -> anyhow::Result<()> {
     let connect_socket = socket.clone();
     let client = connect(socket, session)?;
+    if let Err(error) = client.version_usage_start() {
+        tracing::warn!(target = "muxterm", "版本使用记录启动失败: {error}");
+    }
     let pump = EventPump::new(client);
     let mut store = ViewStore::default();
     pump.sync_view_store(&mut store)?;

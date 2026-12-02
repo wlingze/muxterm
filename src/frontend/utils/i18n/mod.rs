@@ -555,6 +555,14 @@ define_text_keys! {
     VersionSelectHint => "version_select_hint",
     VersionSelected => "version_selected",
     VersionDone => "version_done",
+    VersionUsageTitle => "version_usage_title",
+    VersionUsageCurrent => "version_usage_current",
+    VersionUsageRange => "version_usage_range",
+    VersionUsageSessions => "version_usage_sessions",
+    VersionDurationDays => "version_duration_days",
+    VersionDurationHours => "version_duration_hours",
+    VersionDurationMinutes => "version_duration_minutes",
+    VersionDurationUnderMinute => "version_duration_under_minute",
 }
 
 /// 简写别名：平台模块可以使用 `Key::CommandPalette`，不暴露 JSON 字符串。
