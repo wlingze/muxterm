@@ -2712,6 +2712,11 @@ impl HerdrRuntime {
                     event_ordinal,
                     data,
                 } => {
+                    // 上层限制：herdr 0.9.5 只把 `Clipboard` 发给 foreground
+                    // shell client（server/headless/notifications.rs
+                    // `send_to_foreground_client`）。muxterm 用 terminal
+                    // stream 接 pane，既收不到这条消息，也收不到 OSC 52
+                    // 字节（帧是 VT 屏幕 diff）。这里保留解码，等上游转发。
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
