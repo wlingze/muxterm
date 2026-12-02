@@ -75,6 +75,7 @@ pub use super::functions::update::{
     muxterm_update_check_json, muxterm_update_install_json, muxterm_update_status_json,
     muxterm_update_take_events_json, muxterm_version_install_json, muxterm_version_refresh_json,
     muxterm_version_restart_json, muxterm_version_status_json, muxterm_version_take_events_json,
+    muxterm_version_usage_start_json,
 };
 pub use super::functions::workspace::{
     muxterm_create_tmux_session_json, muxterm_get_layout, muxterm_get_pane_output,

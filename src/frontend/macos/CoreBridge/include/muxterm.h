@@ -319,6 +319,7 @@ char* muxterm_update_take_events_json(struct MuxtermHandle* h);
 // ── 设置页版本切换（Linux x86_64）──
 // 列出 GitHub releases、安装指定版本、重启。异步结果通过 status/events 观察。
 char* muxterm_version_status_json(struct MuxtermHandle* h);
+char* muxterm_version_usage_start_json(struct MuxtermHandle* h);
 char* muxterm_version_refresh_json(struct MuxtermHandle* h);
 char* muxterm_version_install_json(struct MuxtermHandle* h, const char* version);
 char* muxterm_version_restart_json(struct MuxtermHandle* h);

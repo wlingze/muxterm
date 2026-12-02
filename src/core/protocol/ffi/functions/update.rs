@@ -103,6 +103,7 @@ pub unsafe extern "C" fn muxterm_version_status_json(h: *mut MuxtermHandle) -> *
             return json_error("handle 为空");
         }
         let handle = &mut *h;
+        handle.version_switcher.touch_usage_if_due();
         handle.version_switcher.poll();
         json_string(serde_json::json!({
             "ok": true,
@@ -110,6 +111,26 @@ pub unsafe extern "C" fn muxterm_version_status_json(h: *mut MuxtermHandle) -> *
         }))
     }))
     .unwrap_or_else(|_| json_error("version status panic"))
+}
+
+/// 开始记录当前版本的使用会话。应用启动时调用一次；重复调用无副作用。
+///
+/// # Safety
+/// `h` 是有效的 handle。
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_version_usage_start_json(h: *mut MuxtermHandle) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() {
+            return json_error("handle 为空");
+        }
+        let handle = &mut *h;
+        handle.version_switcher.start_usage_tracking();
+        json_string(serde_json::json!({
+            "ok": true,
+            "status": handle.version_switcher.status_json(),
+        }))
+    }))
+    .unwrap_or_else(|_| json_error("version usage panic"))
 }
 
 /// 刷新 GitHub releases 列表（异步）。
@@ -243,6 +264,7 @@ mod tests {
             }
             for function in [
                 muxterm_version_status_json,
+                muxterm_version_usage_start_json,
                 muxterm_version_refresh_json,
                 muxterm_version_restart_json,
                 muxterm_version_take_events_json,
@@ -269,6 +291,7 @@ mod tests {
             "muxterm_update_install_json",
             "muxterm_update_take_events_json",
             "muxterm_version_status_json",
+            "muxterm_version_usage_start_json",
             "muxterm_version_refresh_json",
             "muxterm_version_install_json",
             "muxterm_version_restart_json",

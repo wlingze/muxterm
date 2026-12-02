@@ -306,18 +306,35 @@ pub fn describe_http_error(
 /// Unix 秒 → `YYYY-MM-DD HH:MM:SS UTC`（不引入 chrono）。
 fn format_unix_timestamp(raw: &str) -> Option<String> {
     let seconds: i64 = raw.trim().parse().ok()?;
+    format_unix_seconds(seconds, true)
+}
+
+/// Unix 秒 → `YYYY-MM-DD HH:MM UTC`；版本使用记录只需要分钟精度。
+pub(crate) fn format_unix_minutes(seconds: i64) -> Option<String> {
+    format_unix_seconds(seconds, false)
+}
+
+fn format_unix_seconds(seconds: i64, include_seconds: bool) -> Option<String> {
     if seconds <= 0 {
         return None;
     }
     let days = seconds / 86_400;
     let day_seconds = seconds % 86_400;
     let (year, month, day) = civil_from_days(days);
-    Some(format!(
-        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
-        day_seconds / 3_600,
-        (day_seconds % 3_600) / 60,
-        day_seconds % 60
-    ))
+    if include_seconds {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+            day_seconds / 3_600,
+            (day_seconds % 3_600) / 60,
+            day_seconds % 60
+        ))
+    } else {
+        Some(format!(
+            "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
+            day_seconds / 3_600,
+            (day_seconds % 3_600) / 60
+        ))
+    }
 }
 
 /// Howard Hinnant 的 days-from-civil 逆变换。
