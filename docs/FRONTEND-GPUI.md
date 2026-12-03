@@ -350,9 +350,9 @@ Zed 明确「先派发快捷键、再交给输入法」（`zed.dev/blog/keyboard
 - Shortcuts：搜索、录制（必须带修饰键、冲突拒绝）、禁用、恢复；每行并排显示
   Colemak 与 QWERTY 两套标签，并写明「预设只改标签，手位不变」。
 - Updates：GENERAL 更新开关 + VERSIONS 版本列表；选择版本后安装，完成时提示
-  重启。VERSION USAGE 按版本展示首次 / 最近使用时间与累计时长，记录由 Core
-  写到 `~/.config/muxterm/version-usage.jsonl`：启动不写，运行期每小时追加一条
-  检查点，正常退出追加一条完成记录；前端只渲染。
+  重启。每个版本行内展示整体使用起止、累计时长、启动次数；记录由 Core 写到
+  `~/.config/muxterm/version-usage.jsonl`：启动不写，运行期每小时追加一条检查点，
+  正常退出追加一条完成记录；前端只渲染汇总结果。
 - Apply 是**单笔原子 Core 事务**（`ConfigApplyTransaction` + RFC6902 patches）：
   收到成功回执前不关窗口、不清草稿；失败保留草稿并显示错误。
 - 录制态绝不执行动作；设置窗口打开时主窗口不处理按键；关设置不关主窗口。

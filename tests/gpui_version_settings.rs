@@ -16,7 +16,7 @@ fn mount(cx: &mut TestAppContext) -> (gpui::Entity<GpuiApp>, &mut gpui::VisualTe
         window.focus(&app.focus_handle());
         app
     });
-    cx.simulate_resize(size(px(1024.), px(820.)));
+    cx.simulate_resize(size(px(1024.), px(1100.)));
     (view, cx)
 }
 
@@ -221,7 +221,7 @@ fn failed_state_renders_a_readable_error(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn usage_history_renders_ranges_and_durations(cx: &mut TestAppContext) {
+fn usage_summary_is_embedded_in_each_release_row(cx: &mut TestAppContext) {
     let (view, cx) = mount(cx);
     open_preview(
         &view,
@@ -231,15 +231,20 @@ fn usage_history_renders_ranges_and_durations(cx: &mut TestAppContext) {
         None,
     );
 
-    assert!(cx
-        .debug_bounds("settings-version-usage-row-v1.3.0")
-        .is_some());
-    assert!(cx
-        .debug_bounds("settings-version-usage-row-v1.2.0")
-        .is_some());
+    for selector in [
+        "settings-version-usage-v1.4.0",
+        "settings-version-usage-v1.3.1",
+        "settings-version-usage-v1.3.0",
+        "settings-version-usage-v1.1.0",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "{selector} 的版本行必须带使用汇总"
+        );
+    }
     assert!(
-        cx.debug_bounds("settings-version-usage-row-v1.1.0")
+        cx.debug_bounds("settings-version-usage-row-v1.3.0")
             .is_none(),
-        "没有使用记录的版本不画行"
+        "使用记录不能拆成独立卡片"
     );
 }
