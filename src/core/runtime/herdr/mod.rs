@@ -9,6 +9,7 @@
 //! 客户端用 `ps` 或 tmux `#()` 做周期采样。
 
 mod channel;
+mod clipboard;
 pub mod events;
 pub mod forward;
 mod input;

@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -59,6 +59,8 @@ pub struct HerdrSession {
     /// SSH 目标的 `$HOME`。只缓存成功结果；探测失败下次再建 tab 时重试。
     target_home: Arc<OnceLock<String>>,
     wire_protocol: Arc<AtomicU32>,
+    /// 只在本进程内共享；缓存键包含 transport、目标、会话名与 socket。
+    pub(super) clipboard_allowed: Arc<AtomicBool>,
     pub(super) update: Arc<std::sync::Mutex<super::update::UpdateState>>,
 }
 
@@ -127,6 +129,7 @@ impl HerdrSession {
             process_utf8_locale: Arc::new(OnceLock::new()),
             target_home: Arc::new(OnceLock::new()),
             wire_protocol: Arc::new(AtomicU32::new(19)),
+            clipboard_allowed: Arc::new(AtomicBool::new(false)),
             update: Arc::new(std::sync::Mutex::new(super::update::UpdateState::default())),
         }
     }

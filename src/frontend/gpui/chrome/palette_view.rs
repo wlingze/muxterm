@@ -76,6 +76,8 @@ pub enum PaletteAction {
     SetLanguage(Language),
     /// 主题在浅/深之间切换。
     ToggleTheme,
+    /// 对当前会话显式授权，不改变其它连接或磁盘配置。
+    SessionClipboard(bool),
     /// 状态栏来源在 tmux / theme 之间切换。
     ToggleStatusBarMode,
 }
@@ -136,6 +138,19 @@ impl PaletteState {
 /// 过滤：保持目录顺序，只留下命中项。
 pub fn filter<'a>(items: &'a [PaletteItem], query: &str) -> Vec<&'a PaletteItem> {
     items.iter().filter(|item| item.matches(query)).collect()
+}
+
+pub fn session_clipboard_item(allowed: bool) -> PaletteItem {
+    PaletteItem::localized(
+        if allowed {
+            TextKey::DisableSessionClipboard
+        } else {
+            TextKey::EnableSessionClipboard
+        },
+        TextKey::SessionClipboardDetail,
+        "session clipboard osc52 pi copy 会话 剪贴板 复制",
+        PaletteAction::SessionClipboard(!allowed),
+    )
 }
 
 /// 命令目录。`tabs` 是当前 tab 的名字（生成 `Switch to Tab N`）。

@@ -14,7 +14,7 @@ use super::wire::{
     ClientLaunchMode, ClientMessage, RenderEncoding, ServerMessage, TerminalFrame, MAX_FRAME_SIZE,
 };
 
-const MAX_V22_FRAME_SIZE: usize = 32 * 1024 * 1024;
+pub(super) const MAX_V22_FRAME_SIZE: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireProtocol {
@@ -337,7 +337,7 @@ pub fn read_stream_message<R: Read>(
     }
 }
 
-fn decode_payload<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
+pub(super) fn decode_payload<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
     let (message, consumed): (T, usize) =
         bincode::serde::decode_from_slice(payload, bincode::config::standard())
             .context("decode Herdr message")?;

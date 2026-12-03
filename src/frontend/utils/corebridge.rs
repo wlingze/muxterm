@@ -1532,6 +1532,48 @@ pub struct CoreBridge {
 pub type FfiClient = CoreBridge;
 
 impl CoreBridge {
+    /// None 表示当前连接不提供这项能力。查询不会建立网络连接。
+    pub fn session_clipboard_permission(
+        &self,
+        workspace: &str,
+        change: Option<bool>,
+    ) -> Option<bool> {
+        let ws = cstring(workspace);
+        match unsafe {
+            ffi::muxterm_workspace_session_clipboard_permission(
+                self.handle.as_ptr(),
+                ws.as_ptr(),
+                change.map_or(-1, i32::from),
+            )
+        } {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    pub fn poll_session_clipboard(
+        &self,
+        workspace: &str,
+        size: Option<(u16, u16)>,
+    ) -> anyhow::Result<Option<String>> {
+        let ws = cstring(workspace);
+        let (cols, rows) = size.unwrap_or_default();
+        let raw = unsafe {
+            ffi::muxterm_workspace_session_clipboard_poll_json(
+                self.handle.as_ptr(),
+                ws.as_ptr(),
+                cols,
+                rows,
+            )
+        };
+        if raw.is_null() {
+            return Ok(None);
+        }
+        let value = Self::discovery_json(|| raw)?;
+        Ok(value["text"].as_str().map(str::to_owned))
+    }
+
     pub fn start_image_paste(&self, workspace: &str, pane: u32, png: &[u8]) -> anyhow::Result<()> {
         self.start_image_transfer(workspace, pane, png, true)
     }

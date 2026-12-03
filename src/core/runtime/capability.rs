@@ -27,6 +27,8 @@ pub enum RuntimeCapability {
     SplitResize,
     /// Runtime 持有终端历史，滚动通过 ScrollPane 返回权威画面。
     ServerScroll,
+    /// 允许用户按连接身份授权接收会话级应用剪贴板。
+    SessionClipboard,
     /// 能列出当前仓库的 checkout。
     WorktreeList,
     /// 能建 checkout 并打开成新 Workspace。

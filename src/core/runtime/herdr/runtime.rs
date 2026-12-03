@@ -29,6 +29,7 @@ use crate::runtime::{
     ControlEvent, RenderEvent, Runtime, RuntimeBatch, RuntimeCapability, RuntimeSignal,
 };
 
+use super::clipboard::ClipboardEndpoint;
 use super::events::{EventStream, EventStreamEvent, HerdrEventKind};
 use super::input::{ApiInput, InputWriter};
 use super::mutation::{MutationQueue, PendingMutation};
@@ -80,6 +81,8 @@ const HERDR_CAPABILITIES: &[RuntimeCapability] = &[
     RuntimeCapability::WorktreeList,
     RuntimeCapability::WorktreeCreate,
     RuntimeCapability::WorktreeOpen,
+    // 留在末尾：旧 wire 版本的实例不提供 shell endpoint。
+    RuntimeCapability::SessionClipboard,
 ];
 
 /// 同时在飞的 stream start 上限。
@@ -209,6 +212,8 @@ pub struct HerdrRuntime {
     /// 远端 focus 串行执行，排队期间只保留最后一次用户意图。
     focus_tx: Option<mpsc::Sender<FocusRequest>>,
     input_writer: Option<InputWriter>,
+    /// 只有在用户授权、GUI 有焦点时才存在；连接身份是整个 named session。
+    session_clipboard: Option<ClipboardEndpoint>,
     /// lifecycle generation：detach/shutdown 后晚到的 mutation 结果直接丢弃。
     lifecycle_generation: u64,
     /// §6.4 完成态焦点：settle Completed 后，事件流里可能还排着 pane.focus
@@ -533,6 +538,7 @@ impl HerdrRuntime {
             update_error: None,
             focus_tx: None,
             input_writer: None,
+            session_clipboard: None,
             lifecycle_generation: 0,
             focus_pin: None,
             forward: None,
@@ -2712,11 +2718,11 @@ impl HerdrRuntime {
                     event_ordinal,
                     data,
                 } => {
-                    // 上层限制：herdr 0.9.5 只把 `Clipboard` 发给 foreground
-                    // shell client（server/headless/notifications.rs
-                    // `send_to_foreground_client`）。muxterm 用 terminal
-                    // stream 接 pane，既收不到这条消息，也收不到 OSC 52
-                    // 字节（帧是 VT 屏幕 diff）。这里保留解码，等上游转发。
+                    // 逐 pane 侧信道。v22 的官方服务通过单独的前台 shell
+                    // endpoint 投递会话级复制，不把它伪装成当前 pane 的事件。
+                    if self.session.wire_protocol() == 22 {
+                        continue;
+                    }
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
@@ -3114,6 +3120,7 @@ impl HerdrRuntime {
 
     /// 停止全部流（detach/shutdown/drop）。
     fn stop_all_streams(&mut self) {
+        self.session_clipboard = None;
         self.input_writer = None;
         self.lifecycle_generation = self.lifecycle_generation.saturating_add(1);
         self.pending_index_seeds.clear();
@@ -4619,7 +4626,55 @@ impl Runtime for HerdrRuntime {
     }
 
     fn support(&self) -> &'static [RuntimeCapability] {
-        HERDR_CAPABILITIES
+        if self.session.wire_protocol() == 22 {
+            HERDR_CAPABILITIES
+        } else {
+            &HERDR_CAPABILITIES[..HERDR_CAPABILITIES.len() - 1]
+        }
+    }
+
+    fn session_clipboard_permission(&mut self, change: Option<bool>) -> bool {
+        use std::sync::atomic::Ordering;
+        if let Some(allowed) = change {
+            self.session
+                .clipboard_allowed
+                .store(allowed, Ordering::Release);
+            if !allowed {
+                self.session_clipboard = None;
+            }
+        }
+        self.session.clipboard_allowed.load(Ordering::Acquire)
+    }
+
+    fn poll_session_clipboard(
+        &mut self,
+        viewport: Option<(u16, u16)>,
+    ) -> crate::runtime::RuntimeResult<Option<String>> {
+        let Some(size) = viewport.filter(|_| {
+            self.foreground
+                && self.status == BackendStatus::Connected
+                && self.session.wire_protocol() == 22
+                && self.session_clipboard_permission(None)
+        }) else {
+            self.session_clipboard = None;
+            return Ok(None);
+        };
+        // 授权和开连接分开：CLI、后台 workspace、失焦窗口都不会接管复制。
+        let result = (|| {
+            if self.session_clipboard.is_none() {
+                self.session_clipboard =
+                    Some(ClipboardEndpoint::start(Arc::clone(&self.session), size)?);
+            }
+            self.session_clipboard
+                .as_ref()
+                .expect("started endpoint")
+                .poll(size)
+        })();
+        if result.is_err() {
+            // 失败后需要显式再开启，不让事件泵循环握手。
+            self.session_clipboard_permission(Some(false));
+        }
+        Ok(result?)
     }
 
     fn start_update(&mut self) -> crate::runtime::RuntimeResult<()> {
@@ -4671,6 +4726,9 @@ impl Runtime for HerdrRuntime {
             return;
         }
         self.foreground = foreground;
+        if !foreground {
+            self.session_clipboard = None;
+        }
         if foreground {
             // 切回是一次恢复请求，但不是抢占外部 controller 的许可。
             for slot in self.stream_slots.values_mut() {

@@ -150,6 +150,20 @@ pub trait Runtime: State + Send {
     fn pane_process_roots(&self) -> Vec<(PaneId, crate::protocol::TabId, u32)> {
         Vec::new()
     }
+
+    /// 查询或更改此连接身份的会话剪贴板授权。默认不授权。
+    fn session_clipboard_permission(&mut self, _change: Option<bool>) -> bool {
+        false
+    }
+
+    /// 只有可见且有焦点的 GUI 才提供实际 viewport；None 释放接收端。
+    /// 返回的是前台客户端的副作用，不含 pane 身份，也不进入输出历史。
+    fn poll_session_clipboard(
+        &mut self,
+        _viewport: Option<(u16, u16)>,
+    ) -> RuntimeResult<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
