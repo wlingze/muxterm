@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::io;
 #[cfg(unix)]
-use std::io::Read;
-#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, windows))]
-use std::process::{Child, Command, Stdio};
+#[cfg(any(windows, test))]
+use std::process::Command;
+#[cfg(windows)]
+use std::process::{Child, Stdio};
 use std::sync::Arc;
 #[cfg(unix)]
 use std::sync::Mutex;
@@ -22,12 +22,17 @@ use crate::transport::{
     TransportResult,
 };
 
+#[cfg(unix)]
+use crate::forward::SshUnixSocketForward;
+#[cfg(unix)]
+use std::sync::Weak;
+
 /// A reusable target connection for local or SSH target context.
 pub struct Connect {
     transport_id: String,
     target: String,
     #[cfg(unix)]
-    unix_forwards: Mutex<HashMap<PathBuf, Arc<SshUnixSocketForward>>>,
+    unix_forwards: Mutex<HashMap<PathBuf, Weak<SshUnixSocketForward>>>,
 }
 
 impl Connect {
@@ -353,6 +358,10 @@ impl Drop for SshTcpPortForward {
 
 /// 取（或启动）某个远端路径的 SSH UnixSocket forward。
 ///
+/// 缓存只存 `Weak`：真正的所有者是正在使用它的 channel。最后一个 channel
+/// 释放时 `SshUnixSocketForward::Drop` 立即杀 ssh 并删目录；缓存本身不能
+/// 延长子进程生命周期。这也让关闭 workspace 后不必再依赖某个全局清理时机。
+///
 /// 启动 forward 可能要等满 5s（ssh 要先把本地 socket 建出来）。**不能**拿着
 /// 注册表锁等：同一个连接上几十个 pane 同时在开流时，一个慢 forward 会把
 /// 所有 channel open（包括打开 workspace 的 `session.snapshot`）串行堵住，
@@ -362,27 +371,29 @@ impl Drop for SshTcpPortForward {
 /// Windows 走 TCP/命名管道，没有这个注册表。
 #[cfg(unix)]
 fn forward_for_path(
-    forwards: &std::sync::Mutex<std::collections::HashMap<PathBuf, Arc<SshUnixSocketForward>>>,
+    forwards: &std::sync::Mutex<std::collections::HashMap<PathBuf, Weak<SshUnixSocketForward>>>,
     remote_path: &Path,
     start: impl FnOnce() -> anyhow::Result<SshUnixSocketForward>,
 ) -> anyhow::Result<Arc<SshUnixSocketForward>> {
     {
-        let guard = forwards
+        let mut guard = forwards
             .lock()
             .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
-        if let Some(forward) = guard.get(remote_path) {
-            return Ok(Arc::clone(forward));
+        if let Some(forward) = guard.get(remote_path).and_then(Weak::upgrade) {
+            return Ok(forward);
         }
+        // 清掉已死的 weak 项，避免远端 socket 路径长期累积。
+        guard.remove(remote_path);
         // 交还锁再启动：并发请求各自启动，输的那份 Drop 时杀掉自己的 ssh。
     }
     let forward = Arc::new(start()?);
     let mut guard = forwards
         .lock()
         .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
-    if let Some(existing) = guard.get(remote_path) {
-        return Ok(Arc::clone(existing));
+    if let Some(existing) = guard.get(remote_path).and_then(Weak::upgrade) {
+        return Ok(existing);
     }
-    guard.insert(remote_path.to_path_buf(), Arc::clone(&forward));
+    guard.insert(remote_path.to_path_buf(), Arc::downgrade(&forward));
     Ok(forward)
 }
 
@@ -409,7 +420,8 @@ impl Connect {
             .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
         if forwards
             .get(remote_path)
-            .is_some_and(|current| Arc::ptr_eq(current, failed))
+            .and_then(Weak::upgrade)
+            .is_some_and(|current| Arc::ptr_eq(&current, failed))
         {
             forwards.remove(remote_path);
         }
@@ -423,7 +435,7 @@ impl Connect {
     ) -> anyhow::Result<(UnixStream, Arc<SshUnixSocketForward>)> {
         for attempt in 0..2 {
             let forward = self.ssh_unix_socket_forward(remote_path)?;
-            match UnixStream::connect(&forward.local_path) {
+            match UnixStream::connect(forward.local_path()) {
                 Ok(stream) => return Ok((stream, forward)),
                 Err(error)
                     if attempt == 0
@@ -439,7 +451,7 @@ impl Connect {
                 Err(error) => {
                     return Err(anyhow::anyhow!(
                         "连接 SSH UnixSocket forwarding 失败（{}）：{error}",
-                        forward.local_path.display()
+                        forward.local_path().display()
                     ));
                 }
             }
@@ -700,133 +712,6 @@ impl Drop for SocketByteChannel {
     }
 }
 
-#[cfg(unix)]
-#[derive(Debug)]
-struct SshForwardDirectory(PathBuf);
-
-#[cfg(unix)]
-impl SshForwardDirectory {
-    fn create() -> io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-
-        // macOS 的 TMPDIR 很长；socket 路径不能再拼 alias 和长时间戳。
-        // 使用短路径下的独占私有目录，创建失败时不触碰已有目录。
-        let mut random = [0u8; 8];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let token = u64::from_ne_bytes(random);
-        let path = PathBuf::from(format!("/tmp/mt-fwd-{}-{token:016x}", std::process::id()));
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-
-    fn socket_path(&self) -> PathBuf {
-        self.0.join("s")
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SshForwardDirectory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(unix)]
-#[derive(Debug)]
-struct SshUnixSocketForward {
-    child: Child,
-    local_path: PathBuf,
-    _directory: SshForwardDirectory,
-}
-
-#[cfg(unix)]
-impl SshUnixSocketForward {
-    fn start(alias: &str, remote_path: &Path) -> anyhow::Result<Self> {
-        Self::start_command(alias, remote_path, Command::new("ssh"))
-    }
-
-    fn start_command(
-        alias: &str,
-        remote_path: &Path,
-        mut command: Command,
-    ) -> anyhow::Result<Self> {
-        let remote_path = remote_path
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("SSH UnixSocket path 不是 UTF-8"))?;
-        let directory = SshForwardDirectory::create()?;
-        let local_path = directory.socket_path();
-        // 文件位于 0700 私有目录；避免管道写满让 ssh 卡住，失败时仅读取有限诊断。
-        let stderr_path = directory.0.join("stderr");
-        let stderr = std::fs::File::create(&stderr_path)?;
-        command.args([
-            "-nNT",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ConnectTimeout=2",
-            // Unix socket 转发是长连接；不要复用用户的 control master，
-            // 避免 master 切换 / 失效时第一次 ping 直接失败。
-            "-o",
-            "ControlMaster=no",
-            "-o",
-            "ControlPath=none",
-        ]);
-        if let Some(config) = std::env::var_os("MUXTERM_SSH_CONFIG_PATH") {
-            command.arg("-F").arg(config);
-        }
-        command
-            .arg("-L")
-            .arg(format!("{}:{}", local_path.display(), remote_path))
-            .arg(alias)
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr));
-        let mut child = command
-            .spawn()
-            .map_err(|error| anyhow::anyhow!("spawn SSH UnixSocket forwarding 失败: {error}"))?;
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut exit_status = None;
-        while Instant::now() < deadline {
-            if let Ok(Some(status)) = child.try_wait() {
-                exit_status = Some(status);
-                break;
-            }
-            if local_path.exists() {
-                return Ok(Self {
-                    child,
-                    local_path,
-                    _directory: directory,
-                });
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-
-        let _ = child.kill();
-        let _ = child.wait();
-        let mut diagnostic = Vec::new();
-        if let Ok(file) = std::fs::File::open(&stderr_path) {
-            let _ = file.take(4096).read_to_end(&mut diagnostic);
-        }
-        let reason =
-            exit_status.map_or_else(|| "等待超时".to_string(), |status| status.to_string());
-        Err(anyhow::anyhow!(
-            "SSH UnixSocket forwarding 未就绪（alias={alias}, remote={remote_path}, {reason}）: {}",
-            String::from_utf8_lossy(&diagnostic).trim()
-        ))
-    }
-}
-
-#[cfg(unix)]
-impl Drop for SshUnixSocketForward {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        // 字段随后 drop：先停止 ssh，再移除该转发独占的临时目录。
-    }
-}
-
 /// Windows 上的 SSH socket 转发：本地 loopback TCP → 远端 Unix socket。
 ///
 /// Win32-OpenSSH 不支持把本地 Unix socket 作为 `-L` 的本地端，但 `-L
@@ -940,37 +825,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ssh_forward_socket_binds_in_private_directory_and_is_cleaned_up() {
-        use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
-
-        let directory = SshForwardDirectory::create().unwrap();
-        let second = SshForwardDirectory::create().unwrap();
-        let path = directory.socket_path();
-        assert_ne!(path, second.socket_path());
-        assert_eq!(
-            std::fs::metadata(&directory.0)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        let listener = UnixListener::bind(&path).expect("SSH local socket path must be bindable");
-        let mut client = UnixStream::connect(&path).unwrap();
-        client.write_all(b"ping").unwrap();
-        let (mut server, _) = listener.accept().unwrap();
-        let mut data = [0; 4];
-        server.read_exact(&mut data).unwrap();
-        assert_eq!(&data, b"ping");
-        drop(listener);
-        drop(directory);
-        assert!(!path.parent().unwrap().exists());
-        assert!(second.0.exists(), "cleanup must not remove another forward");
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn ssh_forward_failure_preserves_stderr_and_exit_status() {
         let mut command = Command::new("sh");
         command.args(["-c", "printf 'forward bind failed' >&2; exit 42"]);
@@ -986,6 +840,47 @@ mod tests {
         assert!(error.contains("test-alias"), "{error}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_forward_lives_only_as_long_as_its_channels() {
+        let forwards = Mutex::new(std::collections::HashMap::new());
+        let remote = Path::new("/remote/herdr.sock");
+        let first = forward_for_path(&forwards, remote, || {
+            SshUnixSocketForward::start_test_forward(remote)
+        })
+        .expect("first forward");
+        let pid = first.pid();
+        let directory = first.local_path().parent().unwrap().to_path_buf();
+        assert!(directory.exists());
+
+        let second = forward_for_path(&forwards, remote, || {
+            panic!("缓存命中时不得重复启动 forward")
+        })
+        .expect("cache hit");
+        assert!(Arc::ptr_eq(&first, &second), "同一路径必须共享一个 forward");
+        drop(first);
+        assert!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) } == 0,
+            "还有 channel 持有时不能杀 ssh"
+        );
+
+        drop(second);
+        assert!(
+            unsafe { libc::kill(pid as libc::pid_t, 0) } != 0,
+            "最后一个 channel 释放后 ssh 必须退出"
+        );
+        assert!(!directory.exists(), "最后一个 channel 释放后目录必须删除");
+        assert!(
+            forwards
+                .lock()
+                .unwrap()
+                .get(remote)
+                .and_then(|weak| weak.upgrade())
+                .is_none(),
+            "缓存里不能残留强引用"
+        );
+    }
+
     /// 启动 forward 时不能拿着注册表锁：慢 forward 会把同一连接上所有
     /// channel open（包括打开 workspace 的 snapshot）串行堵死。
     ///
@@ -996,8 +891,9 @@ mod tests {
     fn forward_start_does_not_hold_the_registry_lock() {
         use std::sync::{mpsc, Arc, Mutex};
 
-        let forwards: Arc<Mutex<std::collections::HashMap<PathBuf, Arc<SshUnixSocketForward>>>> =
-            Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let forwards: Arc<
+            Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<SshUnixSocketForward>>>,
+        > = Arc::new(Mutex::new(std::collections::HashMap::new()));
         let (first_tx, first_rx) = mpsc::channel();
         let (second_tx, second_rx) = mpsc::channel();
         let path = PathBuf::from("/remote/herdr.sock");

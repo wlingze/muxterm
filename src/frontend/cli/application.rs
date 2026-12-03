@@ -291,6 +291,8 @@ pub fn run() -> anyhow::Result<()> {
     // macOS 的 `muxterm gui` 只是启动器：Swift app 进程会自己 init 同一个
     // log-file；CLI 再 init 会两个进程同时写文件造成日志双写。
     log_socket(&cli);
+    // 启动时清理上次崩溃留下的 SSH 转发孤儿，并安装 SIGTERM/SIGINT 清理。
+    crate::forward::prepare_process();
 
     // 子命令分派
     if let Some(cmd) = &cli.cmd {
