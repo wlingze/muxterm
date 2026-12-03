@@ -136,142 +136,41 @@ pub(super) fn version_section(
         content.push(error_row(error, theme));
     }
 
-    let mut sections = vec![controls::card(theme, content)];
-    if let Some(status) = status {
-        if !status.usage.is_empty() {
-            sections.push(usage_card(status, theme));
-        }
-    }
-
     div()
         .id("settings-version-section")
         .debug_selector(|| "settings-version-section".into())
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(14.0))
-        .children(sections)
+        .child(controls::card(theme, content))
         .into_any_element()
 }
 
-/// 版本使用记录：每个版本一行，展示使用区间与累计时长。
-fn usage_card(status: &ClientVersionStatus, theme: &Theme) -> AnyElement {
-    let mut rows = vec![div()
-        .px(px(18.0))
-        .py(px(12.0))
-        .text_size(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(tr(TextKey::VersionUsageTitle))
-        .into_any_element()];
-    for (index, usage) in status.usage.iter().enumerate() {
-        if index > 0 {
-            rows.push(controls::row_separator(theme));
-        }
-        rows.push(usage_row(usage, theme));
-    }
-    controls::card(theme, rows)
-}
-
-fn usage_row(usage: &ClientVersionUsage, theme: &Theme) -> AnyElement {
-    let duration = duration_label(usage.total_seconds);
-    let range = if usage.current {
-        let since = usage
-            .current_since_label
-            .as_deref()
-            .or(usage.first_used_label.as_deref())
-            .unwrap_or_default();
-        tr_args(
-            TextKey::VersionUsageCurrent,
-            &[("time", since), ("duration", &duration)],
-        )
-    } else {
-        tr_args(
-            TextKey::VersionUsageRange,
-            &[
-                (
-                    "start",
-                    usage.first_used_label.as_deref().unwrap_or_default(),
-                ),
-                ("end", usage.last_used_label.as_deref().unwrap_or_default()),
-                ("duration", &duration),
-            ],
-        )
+/// 使用汇总放在版本行内：整体起止时间 + 累计时长 + 启动次数。
+fn usage_summary(usage: Option<&ClientVersionUsage>) -> String {
+    let Some(usage) = usage else {
+        return tr(TextKey::VersionUsageNever);
     };
-    let sessions = (usage.session_count > 1).then(|| {
-        tr_args(
+    let duration = duration_label(usage.total_seconds);
+    let mut text = tr_args(
+        TextKey::VersionUsageRange,
+        &[
+            (
+                "start",
+                usage.first_used_label.as_deref().unwrap_or_default(),
+            ),
+            ("end", usage.last_used_label.as_deref().unwrap_or_default()),
+            ("duration", &duration),
+        ],
+    );
+    if usage.session_count > 1 {
+        text.push_str(" · ");
+        text.push_str(&tr_args(
             TextKey::VersionUsageSessions,
             &[("count", &usage.session_count.to_string())],
-        )
-    });
-
-    div()
-        .id(SharedString::from(format!(
-            "settings-version-usage-row-{}",
-            usage.version
-        )))
-        .debug_selector({
-            let version = usage.version.clone();
-            move || format!("settings-version-usage-row-{version}")
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .px(px(18.0))
-        .py(px(10.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .flex_none()
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.fg)
-                        .child(usage.version.clone()),
-                )
-                .when(usage.current, |style| {
-                    style.child(
-                        div()
-                            .px(px(6.0))
-                            .h(px(17.0))
-                            .flex()
-                            .items_center()
-                            .rounded(px(4.0))
-                            .bg(Rgba {
-                                a: 0.15,
-                                ..theme.accent
-                            })
-                            .text_size(px(9.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.accent)
-                            .child(tr(TextKey::VersionBadgeCurrent)),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .items_end()
-                .gap(px(2.0))
-                .flex_1()
-                .min_w_0()
-                .text_size(px(11.0))
-                .text_color(theme.muted)
-                .child(range)
-                .when_some(sessions, |style, sessions| {
-                    style.child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(theme.muted)
-                            .child(sessions),
-                    )
-                }),
-        )
-        .into_any_element()
+        ));
+    }
+    text
 }
 
 fn duration_label(seconds: u64) -> String {
@@ -325,7 +224,16 @@ fn release_rows(
         .releases
         .iter()
         .enumerate()
-        .map(|(index, release)| release_row(release, index + 1 < total, selected, theme, cx))
+        .map(|(index, release)| {
+            release_row(
+                release,
+                index + 1 < total,
+                selected,
+                status.usage_for(&release.version),
+                theme,
+                cx,
+            )
+        })
         .collect()
 }
 
@@ -333,10 +241,12 @@ fn release_row(
     release: &ClientReleaseInfo,
     divider: bool,
     selected: Option<&str>,
+    usage: Option<&ClientVersionUsage>,
     theme: &Theme,
     cx: &mut gpui::Context<GpuiApp>,
 ) -> AnyElement {
     let tag = release.version.clone();
+    let select_tag = tag.clone();
     let is_selected = selected == Some(release.version.as_str());
     let date = release
         .published_at
@@ -369,9 +279,9 @@ fn release_row(
         .flex()
         .items_center()
         .gap(px(12.0))
-        .min_h(px(46.0))
+        .min_h(px(62.0))
         .px(px(18.0))
-        .py(px(6.0))
+        .py(px(7.0))
         .when(divider, |style| style.border_b_1())
         .border_color(theme.border)
         .when(is_selected, |style| style.bg(theme.active_bg))
@@ -381,7 +291,7 @@ fn release_row(
             MouseButton::Left,
             cx.listener(move |app, _, _, cx| {
                 cx.stop_propagation();
-                app.version_select(&tag, cx);
+                app.version_select(&select_tag, cx);
             }),
         )
         .child(radio(is_selected, theme))
@@ -416,7 +326,18 @@ fn release_row(
                             })
                             .child(meta),
                     )
-                }),
+                })
+                .child(
+                    div()
+                        .id(SharedString::from(format!("settings-version-usage-{tag}")))
+                        .debug_selector({
+                            let tag = tag.clone();
+                            move || format!("settings-version-usage-{tag}")
+                        })
+                        .text_size(px(10.5))
+                        .text_color(theme.muted)
+                        .child(usage_summary(usage)),
+                ),
         )
         .into_any_element()
 }
