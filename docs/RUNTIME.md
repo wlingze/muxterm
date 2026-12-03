@@ -212,10 +212,9 @@ SSH 工作区的 `pane_process_roots` 是空（远端 pid 在本机没有意义�
 父进程退出）时前端仍然要列得出端口，否则面板就是一句「没有服务」而机器上跑着一堆。
 
 `core::forward::ManualForward` 是手动转发：在 `127.0.0.1` / `0.0.0.0` 上起 listener，
-TCP 代理到 `127.0.0.1:<port>`。目标端口被服务自己占着时换临时端口——`SO_REUSEADDR`
-允许 `0.0.0.0:p` 与 `127.0.0.1:p` 同时绑上，那样会形成一个转发到自己的环，所以启动
-前先 `port_is_free(p)` 探测，占着就直接换端口。转发是会话级（`Muxterm::manual_port_forwards`），
-`close_workspace` 一并丢弃。
+TCP 代理到 `127.0.0.1:<port>`。listener **永远**绑临时端口，不用目标端口号：目标是服务
+自己占着时根本绑不上；目标还空着时绑上会让转发连回自己（一个连接就能把线程和 fd 打满）。
+转发是会话级（`Muxterm::manual_port_forwards`），`close_workspace` 一并丢弃。
 
 ### 3.3 Runtime 权威 agent 状态
 

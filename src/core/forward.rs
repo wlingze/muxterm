@@ -8,8 +8,8 @@
 //!    用户自己填端口号，照样要能点开。
 //!
 //! 两种都用同一套：开一个本地 listener（`127.0.0.1` 或 `0.0.0.0`），把连接
-//! 代理到本机目标端口。目标端口被服务自己占着（很常见）时退到临时端口，面板
-//! 显示真实监听端口 —— 用户点开的是转发出来的那一个。
+//! 代理到本机目标端口。listener **永远**绑临时端口，面板显示真实监听端口 ——
+//! 用户点开的是转发出来的那一个。
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
@@ -66,27 +66,25 @@ pub struct ManualForward {
 }
 
 impl ManualForward {
-    /// 在 `scope` 上监听 `target_port`，转发到 `127.0.0.1:target_port`。
+    /// 在 `scope` 上监听一个临时端口，转发到 `127.0.0.1:target_port`。
     ///
-    /// 目标端口已经在监听（服务自己就监听在 `127.0.0.1:port`）时退到临时端口：
     /// 用户要的是「能访问到这个服务」，端口号换成别的照样点得开，面板里会
     /// 把真实端口显示出来。
     ///
-    /// **必须先探测**：`TcpListener` 默认带 `SO_REUSEADDR`，在 macOS 上
-    /// `0.0.0.0:port` 和已有的 `127.0.0.1:port` 能同时绑上 —— 那样本机连接
-    /// 会落到旧服务、局域网连接落到我们的 listener，而我们的 listener 又转发到
-    /// `127.0.0.1:port`，形成一个到自己的环。宁可换端口，也不能出现这种状态。
+    /// **永远不用目标端口号**，两种情况下都必须换：
+    ///
+    /// 1. 目标端口已经被服务自己占着（最常见）：`0.0.0.0:port` 在 Linux 上
+    ///    直接 `EADDRINUSE`；macOS 因为 `SO_REUSEADDR` 能和 `127.0.0.1:port`
+    ///    同时绑上，但那样本机连接落到旧服务、局域网连接落到我们的 listener，
+    ///    语义不是用户要的。
+    /// 2. 目标端口还空着（服务没起来或用户填错）：绑上去等于让 listener 占用
+    ///    目标端口，`pipe` 就会连回自己 —— 一个连接进来会无限自连，几毫秒内
+    ///    耗尽线程和 fd，还会把端口从真正的服务手里抢走。
+    ///
+    /// 临时端口两种情况都正确：服务没起来时连接被拒绝（快速失败），服务起来
+    /// 后转发自动可用。
     pub fn start(target_port: u16, scope: BindScope) -> io::Result<Self> {
-        let preferred = if port_is_free(target_port) {
-            target_port
-        } else {
-            0
-        };
-        let listener = match scope.listen(preferred) {
-            Ok(listener) => listener,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => scope.listen(0)?,
-            Err(error) => return Err(error),
-        };
+        let listener = scope.listen(0)?;
         listener.set_nonblocking(true)?;
         let local_port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
@@ -123,7 +121,7 @@ impl ManualForward {
         self.target_port
     }
 
-    /// 真实监听端口（目标端口被占时是临时端口）。
+    /// 真实监听端口（临时端口，转发到 `target_port`）。
     pub fn local_port(&self) -> u16 {
         self.local_port
     }
@@ -142,16 +140,6 @@ impl Drop for ManualForward {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
-}
-
-/// 目标端口是否空闲（没有任何 listener 占着 loopback/通配地址）。
-///
-/// 用「绑一次再放掉」探测，**不**向服务发连接：探测连接会被计进服务日志，
-/// 单次 accept 的服务（测试里的 echo server 就是）还会被探测吃掉。
-/// `127.0.0.1:p` 绑不上说明 p 已被占：要么有人绑着 loopback，要么绑着
-/// `0.0.0.0:p` —— 两种情况下我们都不能再绑同一个端口。
-fn port_is_free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
 }
 
 /// 把一条进来的连接接到目标端口，双向 cp。
@@ -218,7 +206,7 @@ mod tests {
     }
 
     /// 目标端口被服务自己占着时（监听 `127.0.0.1:port`），`0.0.0.0:port`
-    /// 是绑不上的；转发表必须退到临时端口而不是报错。
+    /// 是绑不上的；转发必须退到临时端口而不是报错。
     #[test]
     fn falls_back_to_an_ephemeral_port_when_the_target_is_taken() {
         let (target_port, server) = echo_server();
@@ -235,6 +223,44 @@ mod tests {
         let mut buffer = [0u8; 4];
         client.read_exact(&mut buffer).expect("read echo");
         assert_eq!(&buffer, b"pong");
+        drop(client);
+        let _ = server.join();
+    }
+
+    /// 目标端口还空着（服务没起来 / 用户填错）时绝不能绑目标端口：绑上去
+    /// `pipe` 就连回自己，一个连接能在一瞬间自连出上千条线程。目标端口必须
+    /// 留给服务，转发只占临时端口；服务起来后转发自动通路。
+    #[test]
+    fn a_forward_never_binds_the_free_target_port() {
+        // 拿一个当前空闲的端口当「服务还没起来」的目标。
+        let target_port = {
+            let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe bind");
+            probe.local_addr().expect("probe addr").port()
+        };
+        let forward = ManualForward::start(target_port, BindScope::Loopback).expect("forward");
+        assert_ne!(
+            forward.local_port(),
+            target_port,
+            "转发不能占用目标端口，否则会自连接成环"
+        );
+        // 目标端口仍然能由服务自己绑上（绑不上就说明被转发抢走了）。
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, target_port))
+            .expect("目标端口必须留给真正的服务");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buffer = [0u8; 4];
+                if stream.read_exact(&mut buffer).is_ok() {
+                    let _ = stream.write_all(&buffer);
+                }
+            }
+        });
+        // 服务起来之后，转发照样能把流量送到它。
+        let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, forward.local_port()))
+            .expect("connect to forward");
+        client.write_all(b"late").expect("write");
+        let mut buffer = [0u8; 4];
+        client.read_exact(&mut buffer).expect("read echo");
+        assert_eq!(&buffer, b"late");
         drop(client);
         let _ = server.join();
     }
