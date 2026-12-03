@@ -19,6 +19,8 @@ pub fn install_hook() {
     HOOK_INSTALLED.call_once(|| {
         let default = panic::take_hook();
         panic::set_hook(Box::new(move |info| {
+            // 进程即将 abort/退出，不能指望字段 Drop；先杀掉 SSH 转发子进程。
+            crate::forward::terminate_all_forwards();
             let message = panic_message(info.payload());
             let backtrace = std::backtrace::Backtrace::force_capture();
             tracing::error!(

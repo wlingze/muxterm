@@ -14,8 +14,126 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Once;
 use std::time::Duration;
+
+#[cfg(unix)]
+#[path = "forward/reaper.rs"]
+pub(crate) mod reaper;
+#[cfg(unix)]
+#[path = "forward/ssh.rs"]
+pub(crate) mod ssh;
+
+/// 新拉起的转发子进程 pid。固定槽位是为了让信号 handler 不做内存分配和加锁。
+#[cfg(unix)]
+const FORWARD_SLOTS: usize = 256;
+#[cfg(unix)]
+static FORWARD_PIDS: [AtomicI32; FORWARD_SLOTS] = [const { AtomicI32::new(0) }; FORWARD_SLOTS];
+#[cfg(unix)]
+static FORWARD_SIGNAL_HOOK: Once = Once::new();
+#[cfg(unix)]
+static FORWARD_SWEEP: Once = Once::new();
+
+#[cfg(unix)]
+pub(crate) fn register_forward_process(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    let pid = pid as i32;
+    for slot in &FORWARD_PIDS {
+        if slot
+            .compare_exchange(0, pid, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed)
+            .is_ok()
+        {
+            return;
+        }
+    }
+    tracing::warn!(target: "muxterm::forward", pid, "转发进程槽位已满，SIGTERM 时可能漏杀");
+}
+
+#[cfg(unix)]
+pub(crate) fn unregister_forward_process(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    let pid = pid as i32;
+    for slot in &FORWARD_PIDS {
+        let _ = slot.compare_exchange(pid, 0, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+    }
+}
+
+/// panic / SIGTERM 路径使用：不等待，直接对进程组发 SIGKILL。
+#[cfg(unix)]
+pub(crate) fn terminate_all_forwards() {
+    for slot in &FORWARD_PIDS {
+        let pid = slot.swap(0, AtomicOrdering::AcqRel);
+        if pid > 0 {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+extern "C" fn forward_signal_handler(signal: libc::c_int) {
+    terminate_all_forwards();
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// 应用启动时调用一次：清理上次崩溃留下的孤儿，并安装信号清理。
+///
+/// `MUXTERM_DISABLE_FORWARD_SWEEP=1` 只用于测试隔离，生产不设置。
+#[cfg(unix)]
+pub(crate) fn prepare_process() {
+    FORWARD_SIGNAL_HOOK.call_once(|| unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            forward_signal_handler as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            forward_signal_handler as *const () as libc::sighandler_t,
+        );
+    });
+    FORWARD_SWEEP.call_once(|| {
+        if std::env::var_os("MUXTERM_DISABLE_FORWARD_SWEEP").is_some() {
+            return;
+        }
+        let root = std::env::var_os("MUXTERM_FORWARD_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let report = reaper::sweep_orphans(&root);
+        if report.changed() || !report.errors.is_empty() {
+            tracing::info!(
+                target: "muxterm::forward",
+                removed_dirs = report.removed_dirs,
+                killed_processes = report.killed_processes,
+                kept_live_dirs = report.kept_live_dirs,
+                skipped = report.skipped,
+                errors = ?report.errors,
+                "SSH 转发孤儿清理完成"
+            );
+        }
+    });
+}
+
+#[cfg(not(unix))]
+pub(crate) fn terminate_all_forwards() {}
+
+#[cfg(not(unix))]
+pub(crate) fn prepare_process() {}
+
+#[cfg(unix)]
+pub(crate) use ssh::SshUnixSocketForward;
 
 /// listener 的绑定范围。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

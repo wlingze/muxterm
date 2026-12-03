@@ -300,6 +300,15 @@ headless `herdr --session <name> server`，等待 socket 就绪后再发现或�
 SSH Unix socket 转发使用独立的 SSH 连接（`ControlMaster=no`），创建 workspace 前
 的 `ping` 会短重试，覆盖转发刚建立或 Herdr socket handoff 的瞬时窗口。
 
+转发子进程由 `core::forward::ssh::SshUnixSocketForward` 独占持有：`Connect` 只缓存
+`Weak`，活动 channel 才持有强引用。最后一个 channel 关闭时同步终止 ssh 进程组并
+删除 `/tmp/mt-fwd-<pid>-<token>/`；缓存本身不能延长子进程生命周期。新转发以
+`muxterm-sshd` 作为 argv[0]，并放进独立 session。应用启动时
+`core::forward::reaper` 扫描 `/tmp/mt-fwd-*`：所有者为存活的 muxterm 进程时跳过，
+否则只清理当前 uid、0700、名字严格匹配的目录，并终止命令行确实指向该目录的
+ssh / muxterm-sshd。SIGTERM/SIGINT 与 panic hook 也会先杀已登记的转发；SIGKILL
+留下的孤儿由下一次启动清理。
+
 Herdr workspace id 不再复用项目 `path`。生成五段 `WorkspaceId` 时第五段优先 `workspace_id`。
 
 #### Workspace 中更新 Runtime

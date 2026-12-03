@@ -200,6 +200,8 @@ fn boxed_handle(
     rt: tokio::runtime::Runtime,
     connections: ConnectionRegistry,
 ) -> *mut MuxtermHandle {
+    // macOS .app 走 FFI，不经过 CLI application::run；这里也做一次。
+    crate::forward::prepare_process();
     let runtime_registry = catalog.runtime_registry();
     let transport_registry = catalog.transport_registry();
     let attention_config = crate::config::Config::load()
@@ -443,7 +445,11 @@ pub extern "C" fn muxterm_init_logging(log_file: *const c_char, level: *const c_
         let level = cstr_opt(level).unwrap_or_else(|| "info".into());
         let file = cstr_opt(log_file).map(std::path::PathBuf::from);
         match init_logging(LoggingConfig { level, file }) {
-            Ok(()) => 0,
+            Ok(()) => {
+                // macOS .app 也走这条 FFI；panic 时先杀已登记的 SSH 转发。
+                crate::fault::install_hook();
+                0
+            }
             Err(_) => -1,
         }
     }))
