@@ -263,6 +263,14 @@ macOS 的 `Cmd+D` / `Cmd+S` 与 View 菜单一致；`Cmd+Shift+D` / `Cmd+Shift+S
 所在机器，再把文件路径插入终端（不自动回车）。SSH 上传可能耗时，界面会显示编码 /
 上传 / 完成 / 失败状态。
 
+### 4.6 Herdr 会话内的应用复制
+
+在 Muxterm 的 GPUI 窗口打开所需的 Herdr 工作区，从命令面板选择 **允许此会话写入剪贴板**（英文界面也可搜 `session clipboard`）。例如，pi 的全屏选区或 Vim 发送 OSC 52 时，文本会复制到运行 Muxterm 的电脑，不需要修改或重启 Herdr。Linux 默认按 `Alt+Shift+P` 打开命令面板。
+
+默认不接收。请只为可信的会话开启：Herdr 按整个 named session 投递文本，不区分发起复制的工作区或 pane。接收期间 Herdr 会把 Muxterm 当作前台客户端，并可按实际窗口大小调整没有独立控制端的终端。离开窗口时暂停接收；要撤销权限，选择 **禁止此会话写入剪贴板**。退出 Muxterm 后授权失效。
+
+本机选区不依赖这项权限。按住 Shift 拖选仍由 Muxterm 复制。应用必须发出 OSC 52，单纯写远端桌面剪贴板的内容不会传输。对没有 SSH 环境标记的远端 pi，可用 `PI_CLIPBOARD_OSC52=1 pi` 启动。
+
 ---
 
 ## 5. 快捷键总表
