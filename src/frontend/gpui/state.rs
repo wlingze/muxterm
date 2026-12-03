@@ -206,6 +206,9 @@ pub struct GpuiApp {
     /// pane 里应用发出的 OSC 52（pi 的选中即复制）。
     /// 解析在终端网格里完成，下一拍在 UI 线程写进系统剪贴板。
     clipboard_writes: Vec<String>,
+    /// 没有人授权时，不给每一拍增加一次 FFI 调用。
+    session_clipboard_used: bool,
+    main_window_focused: bool,
     /// 本机 web 服务端口：当前快照 + 新端口提示（状态点徽标 / toast 数据源）。
     pub(crate) ports: crate::frontend::gpui::model::ports::PortsState,
     /// 端口面板是否打开（点状态点）。
@@ -510,6 +513,8 @@ impl GpuiApp {
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
             clipboard_writes: Vec::new(),
+            session_clipboard_used: false,
+            main_window_focused: false,
             ports: crate::frontend::gpui::model::ports::PortsState::default(),
             ports_open: false,
             show_title_bar,
@@ -879,6 +884,40 @@ impl GpuiApp {
         ImagePasteFeedback::make(&stage)
     }
 
+    /// 窗口失焦时立即丢弃旧接收端，不在后台接收会话复制。
+    pub fn bind_clipboard_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.main_window_focused = window.is_window_active();
+        cx.observe_window_activation(window, |app, window, cx| {
+            app.main_window_focused = window.is_window_active();
+            app.poll_session_clipboard(cx);
+        })
+        .detach();
+    }
+
+    fn poll_session_clipboard(&mut self, cx: &mut Context<Self>) {
+        if !self.session_clipboard_used {
+            return;
+        }
+        let (Some(pump), Some(workspace)) = (self.pump.as_ref(), self.visible.as_deref()) else {
+            return;
+        };
+        let viewport = self
+            .last_client_size
+            .as_ref()
+            .filter(|(id, _, _)| self.main_window_focused && id == workspace)
+            .map(|(_, cols, rows)| (*cols, *rows));
+        match pump.client().poll_session_clipboard(workspace, viewport) {
+            Ok(Some(text)) if viewport.is_some() => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text))
+            }
+            Err(err) => {
+                self.open_info(cx);
+                self.info_status = Some(format!("Session clipboard: {err}"));
+            }
+            _ => {}
+        }
+    }
+
     pub fn pump_once(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         let mut settings_result = None;
@@ -971,6 +1010,7 @@ impl GpuiApp {
         for text in clipboard_writes.drain(..) {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
+        self.poll_session_clipboard(cx);
         self.qwerty_labels = !cx.keyboard_layout().id().to_lowercase().contains("colemak");
         self.sync_native_shortcuts();
         self.sync_menu_state();
@@ -1481,6 +1521,8 @@ impl GpuiApp {
             input_urgent_until: None,
             image_paste: crate::frontend::gpui::model::image_paste::ImagePasteTimeline::new(),
             clipboard_writes: Vec::new(),
+            session_clipboard_used: false,
+            main_window_focused: false,
             ports: crate::frontend::gpui::model::ports::PortsState::default(),
             ports_open: false,
             show_title_bar: true,
@@ -2913,7 +2955,17 @@ impl GpuiApp {
             return self.language_menu_items();
         }
         let tabs: Vec<String> = self.tabs().into_iter().map(|tab| tab.name).collect();
-        crate::frontend::gpui::chrome::palette_view::root_items(&tabs)
+        let mut items = crate::frontend::gpui::chrome::palette_view::root_items(&tabs);
+        if let Some(allowed) = self.visible.as_deref().and_then(|ws| {
+            self.pump
+                .as_ref()?
+                .client()
+                .session_clipboard_permission(ws, None)
+        }) {
+            items
+                .push(crate::frontend::gpui::chrome::palette_view::session_clipboard_item(allowed));
+        }
+        items
     }
 
     /// 过滤后的可见命令。
@@ -3081,6 +3133,18 @@ impl GpuiApp {
                 crate::frontend::gpui::chrome::tab_bar_view::TabBarPosition::Bottom,
                 cx,
             ),
+            PaletteAction::SessionClipboard(allowed) => {
+                if let (Some(ws), Some(pump)) = (self.visible.as_deref(), self.pump.as_ref()) {
+                    if pump
+                        .client()
+                        .session_clipboard_permission(ws, Some(allowed))
+                        == Some(allowed)
+                    {
+                        self.session_clipboard_used |= allowed;
+                        self.poll_session_clipboard(cx);
+                    }
+                }
+            }
             PaletteAction::Info => self.open_info(cx),
             PaletteAction::Ports => self.open_ports(cx),
             PaletteAction::OpenLocal => self.open_local_sessions(cx),

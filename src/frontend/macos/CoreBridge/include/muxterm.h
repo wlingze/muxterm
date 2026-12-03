@@ -153,6 +153,8 @@ char* muxterm_image_paste_start_json(struct MuxtermHandle* h, const char* worksp
 char* muxterm_image_store_start_json(struct MuxtermHandle* h, const char* workspace, uint32_t pane, const uint8_t* png, size_t len);
 /* pending=true means the transfer is still running. injected tells whether the pane already got the path. */
 char* muxterm_image_paste_poll_json(struct MuxtermHandle* h);
+int32_t muxterm_workspace_session_clipboard_permission(struct MuxtermHandle* h, const char* workspace, int32_t change);
+char* muxterm_workspace_session_clipboard_poll_json(struct MuxtermHandle* h, const char* workspace, uint16_t cols, uint16_t rows);
 char* muxterm_workspace_list(struct MuxtermHandle* h);
 int muxterm_workspace_activate(struct MuxtermHandle* h, const char* id);
 int muxterm_workspace_close(struct MuxtermHandle* h, const char* id);

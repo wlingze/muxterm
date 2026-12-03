@@ -63,7 +63,11 @@ pub fn run(socket: Option<String>, session: Option<String>) -> anyhow::Result<()
                 cx.quit();
                 true
             });
-            let view = cx.new(|cx| GpuiApp::new(pump, store, commands, connect_socket.clone(), cx));
+            let view = cx.new(|cx| {
+                let mut app = GpuiApp::new(pump, store, commands, connect_socket.clone(), cx);
+                app.bind_clipboard_window(window, cx);
+                app
+            });
             crate::frontend::gpui::platform::bind_main_window_controls(&view, window, cx);
             let handle = view.read(cx).focus_handle();
             window.focus(&handle);

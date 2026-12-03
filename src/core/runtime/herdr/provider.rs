@@ -279,6 +279,7 @@ impl RuntimeProvider for HerdrDriver {
             RuntimeCapability::PersistDetach,
             RuntimeCapability::RuntimeUpdate,
             RuntimeCapability::ServerScroll,
+            RuntimeCapability::SessionClipboard,
             RuntimeCapability::Discover,
             RuntimeCapability::MultiTab,
             RuntimeCapability::SplitPane,

@@ -5,6 +5,81 @@ use super::support::{
 use std::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+/// 查询（-1）、关闭（0）或开启（1）此连接身份的会话剪贴板。
+/// 返回 -1 表示不支持或工作区已切走；否则返回当前授权状态。
+/// # Safety
+/// handle 必须独占有效；workspace 必须是有效 C 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_workspace_session_clipboard_permission(
+    h: *mut MuxtermHandle,
+    workspace: *const c_char,
+    change: i32,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(handle) = h.as_mut() else { return -1 };
+        let Some(ws) = cstr_opt(workspace) else {
+            return -1;
+        };
+        let id = parse_workspace_id(&ws);
+        if handle.pool().active_id() != Some(&id) {
+            return -1;
+        }
+        let Some(ws) = handle.pool_mut().get_mut(&id) else {
+            return -1;
+        };
+        if !ws
+            .runtime()
+            .support()
+            .contains(&crate::runtime::RuntimeCapability::SessionClipboard)
+        {
+            return -1;
+        }
+        let change = match change {
+            -1 => None,
+            0 => Some(false),
+            1 => Some(true),
+            _ => return -1,
+        };
+        i32::from(ws.runtime_mut().session_clipboard_permission(change))
+    }))
+    .unwrap_or(-1)
+}
+
+/// 只为有焦点的实际窗口轮询。任一格数为零即关闭接收端。
+/// 没有写入时返回 NULL；非空 JSON 由 muxterm_free_string 释放。
+/// # Safety
+/// handle 必须独占有效；workspace 必须是有效 C 字符串。
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_workspace_session_clipboard_poll_json(
+    h: *mut MuxtermHandle,
+    workspace: *const c_char,
+    cols: u16,
+    rows: u16,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(handle) = h.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        let Some(ws) = cstr_opt(workspace) else {
+            return std::ptr::null_mut();
+        };
+        let id = parse_workspace_id(&ws);
+        let visible = handle.pool().active_id() == Some(&id) && cols > 0 && rows > 0;
+        let Some(ws) = handle.pool_mut().get_mut(&id) else {
+            return std::ptr::null_mut();
+        };
+        match ws
+            .runtime_mut()
+            .poll_session_clipboard(visible.then_some((cols, rows)))
+        {
+            Ok(Some(text)) => json_string(serde_json::json!({"ok":true,"text":text})),
+            Ok(None) => std::ptr::null_mut(),
+            Err(error) => json_error(error),
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /// # Safety
 /// handle 必须独占有效；workspace 是 C 字符串，png 指向 len 个可读字节。
 #[no_mangle]
