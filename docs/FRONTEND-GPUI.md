@@ -471,7 +471,7 @@ OSC 8 的 URI 存在 `Grid` 的链接表里，格子只存 `u16` 下标（滚回
 1. **转发**（`forwards`）：面板底部填端口 + 选 `127.0.0.1` / `0.0.0.0`（默认
    loopback，`0.0.0.0` = 局域网可见），Enter 或「转发」提交。
    - 本机 workspace：Core 用 `forward::ManualForward` 起本地 listener，把 TCP
-     代理到 `127.0.0.1:<port>`；目标端口被服务自己占着时换临时端口。
+     代理到 `127.0.0.1:<port>`；listener 永远绑临时端口，目标端口号留给服务。
    - SSH workspace：Core 起独立 `ssh -L 绑定:<临时端口>:127.0.0.1:<port>` 隧道
      （`forward_ssh_manual_port`，不要求端口先被发现），本地端口由 OpenSSH
      决定，异步回填。两个分支最终都是 `目标 → 绑定:真实端口` 的转发行，

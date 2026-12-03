@@ -158,7 +158,7 @@ pub(crate) struct SshPortListing {
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ManualForwardView {
     pub target_port: u16,
-    /// 真实监听端口：目标端口被服务自己占着时是临时端口。
+    /// 真实监听端口（永远是临时端口，转发到 `target_port`）。
     pub local_port: u16,
     pub bind: &'static str,
     pub url: String,
