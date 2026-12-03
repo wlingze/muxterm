@@ -35,7 +35,7 @@ Herdr 的 VT 把其中一部分拆成独立消息。所以「支持 Herdr 这些
 | --- | --- | --- | --- |
 | `TerminalBell` | `%output` 里的 BEL | Herdr 路径丢掉；tmux 路径已是 Attention | 同一条 `AttentionSource::Bel` |
 | `WindowTitle` | `%output` 里的 OSC 0/2，或 `#{pane_title}` 订阅 | Herdr 路径丢掉 | 现有 pane 标题，不发明产品 Window |
-| `Clipboard` | `%output` 里的 OSC 52 | 已接（2026-12-03），但上游只发 shell client | 现有 OSC 52 写剪贴板 |
+| `Clipboard` | `%output` 里的 OSC 52 | v22：用户按会话授权后从前台 shell endpoint 接收 | GPUI 写本机剪贴板 |
 | `DirectTerminalKeyboardProtocol` | tmux extended-keys，在字节流里 | 已用（2026-12-03），只作门控 | 键盘状态，不另做 UI |
 | `Notify`（Sound / Toast / SystemToast） | `%output` 里的 OSC 9 / 99 / 777 / 1337 | Herdr 路径丢掉 | Attention / 系统通知；先看 kind，不要把声音当 toast |
 | `KittyKeyboardReportAll` | tmux extended-keys / kitty keyboard，在字节流里 | 丢掉 | 键盘状态，不另做 UI |
@@ -50,14 +50,16 @@ session 里，`TerminalAttach` 和 `AppDirectGraphics` 都没有收到 `Graphics
 
 两条已接消息的细节：
 
-- `Clipboard`：协议 22 的 tag 5 → `StateChange::ClipboardWrite` →
-  FFI `STATE_CLIPBOARD_WRITE` → 前端写系统剪贴板。旧 generation 与重复序号丢弃。
-  `emulate.rs`（tmux 字节）与前端 Surface（OSC 52 字节）各一条路，不重复写。
-  **上游限制**：herdr 0.9.5 只把这条消息发给 foreground **shell** client
-  （`send_to_foreground_client`），且 VT 把 OSC 52 从输出里吃掉。muxterm 用
-  terminal stream 接 pane，实测（2026-12-03）两者都收不到。所以 Herdr 路径上
-  应用发起的复制（pi / vim 的「选中即复制」）要等上游把 `Clipboard` 也发给
-  terminal client，或者在帧里保留 OSC 52。tmux 路径不受影响。
+- `Clipboard`：Herdr 0.9.5 的前台 **shell 客户端** 收到 tag 5。它没有来源 pane；
+  terminal stream 不携带 OSC 52。Muxterm 按用户授权走官方 `endpoint.hello.v1`，
+  不改 Herdr。文本经独立 FFI poll 到达 GPUI，不标到当前 pane，也不进入终端历史。
+  失焦、切离 Workspace、撤销授权都会关闭接收端；旧连接的数据不重放。
+  权限按 transport、目标、named session 和 socket 区分，默认关闭，不写入磁盘。
+  服务端可以按 shell 客户端的实际 viewport 调整无控制端的后台终端。
+  使用步骤见[用户指南](USER-GUIDE.md#46-herdr-会话内的应用复制)。
+  源码核对（2026-12-03T14:02:13+08:00）：[官方客户端](https://github.com/herdrdev/herdr/blob/v0.9.5/src/client/mod.rs#L1986-L2000)、
+  [消息投递](https://github.com/herdrdev/herdr/blob/v0.9.5/src/server/headless/notifications.rs#L334-L340)、
+  [窗口尺寸](https://github.com/herdrdev/herdr/blob/v0.9.5/src/server/headless/client_views.rs#L565-L598)。
 - `DirectTerminalKeyboardProtocol`：只作门控。flags/level 非 0 时按键交回
   `pane.send_keys` 编码；`None` 与 `(0, 0)` 才允许可打印字节直写 control 流。
 
