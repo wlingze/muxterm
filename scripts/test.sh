@@ -93,6 +93,8 @@ run_core() {
         --test ssh_no_fallback \
         --test ssh_transport_unit \
         --test four_mode_integration \
+        --test version_switch_integration \
+        --test version_usage_ffi \
         -- --test-threads="$THREADS"
 }
 
@@ -196,6 +198,9 @@ run_gpui() {
         --test gpui_surface_events \
         --test gpui_workspace_picker \
         -- --test-threads="$THREADS"
+    cargo test --no-default-features --features gpui,test-harness \
+        --test gpui_version_settings \
+        -- --test-threads="$THREADS"
 
     # 发布 profile 也要能编过（release-only cfg 比 debug 测试更容易漏）。
     cargo build --release --no-default-features --features gpui
@@ -219,6 +224,9 @@ run_gpui_cross() {
         --test gpui_harness_smoke \
         --test gpui_platform \
         --test gpui_chrome \
+        -- --test-threads="$THREADS"
+    cargo test --no-default-features --features gpui,test-harness \
+        --test gpui_version_settings \
         -- --test-threads="$THREADS"
     # 平台不变量（路径 / shell / IPC / 终止进程）在任意平台都能整份跑完。
     cargo test --no-default-features --features tui,test-harness \

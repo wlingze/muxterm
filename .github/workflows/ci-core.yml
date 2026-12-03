@@ -35,6 +35,8 @@ on:
       - "tests/existing_ssh_contract.rs"
       - "tests/runtime_transport_matrix_contract.rs"
       - "tests/ffi_tmux_discovery.rs"
+      - "tests/version_switch_integration.rs"
+      - "tests/version_usage_ffi.rs"
       - "tests/platform.rs"
       - "src/core/ipc.rs"
       - "tests/support/**"
