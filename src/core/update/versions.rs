@@ -21,7 +21,9 @@ use super::releases::{
     same_version, ReleaseError, ReleaseInfo, RELEASES_API_URL,
 };
 use super::service::VERSION_ENV;
-use super::usage::{now_unix, VersionUsageHistory, VersionUseSession};
+use super::usage::{
+    new_session_id, now_unix, VersionUsageHistory, VersionUseSession, HEARTBEAT_SECONDS,
+};
 use super::NETWORK_TIMEOUT;
 
 /// 覆盖 releases API 地址（本地 mock / 企业镜像）。
@@ -273,7 +275,9 @@ pub struct VersionService {
     installed: Option<String>,
     usage: VersionUsageHistory,
     usage_path: Option<PathBuf>,
+    usage_session_id: Option<String>,
     usage_started_at: Option<i64>,
+    usage_last_checkpoint: i64,
 }
 
 impl Default for VersionService {
@@ -330,7 +334,9 @@ impl VersionService {
             installed: None,
             usage: VersionUsageHistory::new(),
             usage_path: None,
+            usage_session_id: None,
             usage_started_at: None,
+            usage_last_checkpoint: 0,
         }
     }
 
@@ -347,9 +353,45 @@ impl VersionService {
 
     /// 测试与自定义布局：从指定文件读历史，当前会话只放内存。
     pub fn track_usage_at(&mut self, path: PathBuf) {
+        let now = now_unix();
         self.usage = VersionUsageHistory::load(&path);
         self.usage_path = Some(path);
-        self.usage_started_at = Some(now_unix());
+        self.usage_session_id = Some(new_session_id());
+        self.usage_started_at = Some(now);
+        self.usage_last_checkpoint = now;
+    }
+
+    /// 每小时追加一条检查点；主事件泵调用，到时才写。
+    pub fn heartbeat_if_due(&mut self) {
+        if self.usage_path.is_none() || self.usage_session_id.is_none() {
+            return;
+        }
+        let Some(started_at) = self.usage_started_at else {
+            return;
+        };
+        let now = now_unix();
+        if now.saturating_sub(self.usage_last_checkpoint) < HEARTBEAT_SECONDS {
+            return;
+        }
+        let Some(path) = self.usage_path.clone() else {
+            return;
+        };
+        let Some(session_id) = self.usage_session_id.clone() else {
+            return;
+        };
+        self.usage_last_checkpoint = now;
+        if let Err(error) = VersionUsageHistory::append_checkpoint(
+            &path,
+            &session_id,
+            &self.current_version,
+            started_at,
+            now,
+        ) {
+            tracing::warn!(
+                target = "muxterm::update",
+                "版本使用检查点写入失败: {error}"
+            );
+        }
     }
 
     pub fn current_version(&self) -> &str {
@@ -681,16 +723,19 @@ impl VersionService {
 
 impl Drop for VersionService {
     fn drop(&mut self) {
-        let (Some(path), Some(started_at)) = (&self.usage_path, self.usage_started_at) else {
+        let (Some(path), Some(session_id), Some(started_at)) = (
+            &self.usage_path,
+            &self.usage_session_id,
+            self.usage_started_at,
+        ) else {
             return;
         };
-        let ended_at = now_unix().max(started_at);
         let session = VersionUseSession {
             version: self.current_version.clone(),
             started_at,
-            ended_at,
+            ended_at: now_unix().max(started_at),
         };
-        if let Err(error) = VersionUsageHistory::append(path, &session) {
+        if let Err(error) = VersionUsageHistory::append_complete(path, session_id, &session) {
             tracing::warn!(target = "muxterm::update", "版本使用记录追加失败: {error}");
         }
     }
@@ -1183,11 +1228,50 @@ mod tests {
     }
 
     #[test]
+    fn heartbeat_writes_at_most_once_per_hour() {
+        let root = temp_root("usage-heartbeat");
+        let usage_path = root.join("version-usage.jsonl");
+        {
+            let mut service = service(
+                Arc::new(FakeTransport::new("v2.0.0", b"new")),
+                Arc::new(FakeLauncher {
+                    fail: false,
+                    launched: Mutex::new(Vec::new()),
+                }),
+                &root,
+            );
+            service.track_usage_at(usage_path.clone());
+            assert!(!usage_path.exists(), "启动时不能写使用记录");
+
+            service.usage_last_checkpoint = now_unix();
+            service.heartbeat_if_due();
+            assert!(!usage_path.exists(), "不到 1 小时不能写检查点");
+
+            service.usage_last_checkpoint = now_unix() - HEARTBEAT_SECONDS - 1;
+            service.heartbeat_if_due();
+            let raw = std::fs::read_to_string(&usage_path).unwrap();
+            assert_eq!(raw.lines().count(), 1);
+            assert!(raw.contains("\"kind\":\"checkpoint\""));
+        }
+
+        // Drop 追加完成记录；读取时完成记录优先，检查点不会重复计为一次会话。
+        let raw = std::fs::read_to_string(&usage_path).unwrap();
+        assert_eq!(raw.lines().count(), 2);
+        assert!(raw.contains("\"kind\":\"complete\""));
+        let history = VersionUsageHistory::load(&usage_path);
+        assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0].version, "v1.0.0");
+        assert!(history.sessions()[0].ended_at >= history.sessions()[0].started_at);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn existing_usage_is_merged_with_the_current_session() {
         let root = temp_root("usage-merge");
         let usage_path = root.join("version-usage.jsonl");
-        VersionUsageHistory::append(
+        VersionUsageHistory::append_complete(
             &usage_path,
+            "old",
             &VersionUseSession {
                 version: "v1.0.0".into(),
                 started_at: 1_000,

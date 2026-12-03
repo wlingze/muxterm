@@ -185,6 +185,7 @@ pub unsafe extern "C" fn muxterm_poll_events(
             return -1;
         }
         let handle = &mut *h;
+        handle.version_switcher.heartbeat_if_due();
         handle.clear_event_bufs();
         for (ws_id, batch) in handle.pool_mut().poll_background_batches() {
             handle.apply_attention_for_batch(&ws_id, &batch);

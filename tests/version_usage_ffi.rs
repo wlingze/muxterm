@@ -28,11 +28,18 @@ fn ffi_starts_and_finishes_a_version_usage_session() {
         assert_eq!(value["ok"], true);
         assert_eq!(value["status"]["usage"][0]["version"], BUILD_VERSION);
         assert_eq!(value["status"]["usage"][0]["current"], true);
+        assert!(
+            !root.join("muxterm/version-usage.jsonl").exists(),
+            "启动时不能写使用记录"
+        );
 
         muxterm::ffi::muxterm_free(handle);
     }
 
     let path = root.join("muxterm/version-usage.jsonl");
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(raw.lines().count(), 1);
+    assert!(raw.contains("\"kind\":\"complete\""));
     let history = VersionUsageHistory::load(&path);
     assert_eq!(history.sessions().len(), 1);
     assert_eq!(history.sessions()[0].version, BUILD_VERSION);

@@ -1,25 +1,35 @@
-//! 版本使用记录：append-only 日志，每次正常退出只追加一条已完成会话。
+//! 版本使用记录：append-only JSONL，每小时一个检查点，退出时追加完成记录。
 //!
-//! 设计目标是最少写盘：
+//! 记录格式（一行一个 JSON 对象）：
 //!
-//! * 启动时不写文件；当前会话只放内存；
-//! * 运行期间不写心跳；
-//! * 正常退出时追加一行 `{version, started_at, ended_at}`；
-//! * 异常退出没有收尾，因此那一次会话不记录。
+//! ```text
+//! {"kind":"checkpoint","session_id":"...","version":"v1.3.0","started_at":...,"last_seen_at":...}
+//! {"kind":"complete","session_id":"...","version":"v1.3.0","started_at":...,"ended_at":...}
+//! ```
 //!
-//! 一行一个 JSON 对象，避免每次退出重写整份历史；多个实例同时退出时也只是
-//! 各自追加一行。读取时跳过损坏或半截的行。
+//! 设计取舍：
+//!
+//! * 启动不写；第一次检查点在启动 1 小时后。
+//! * 运行期每小时追加一行，不重写历史。
+//! * 正常退出追加一条完成记录，读取时完成记录优先于检查点。
+//! * 异常退出没有完成记录，读取时用最后检查点时间收尾，最多少算 1 小时。
+//! * 所有行按 `session_id` 分组，多个实例同时运行也不会互相覆盖。
 
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+
+/// 检查点间隔：1 小时。
+pub const HEARTBEAT_SECONDS: i64 = 3_600;
 
 /// 读取时保留的最近会话上限；文件本身按行追加，不主动重写。
 pub const MAX_SESSIONS: usize = 10_000;
 
 /// 一次已完成的版本使用会话。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionUseSession {
     pub version: String,
     pub started_at: i64,
@@ -39,10 +49,49 @@ pub struct VersionUsageSummary {
     pub current_since: Option<i64>,
 }
 
-/// 已完成会话的内存视图；不负责启动/退出时机。
+/// 已完成会话的内存视图；不负责启动/退出/心跳时机。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct VersionUsageHistory {
     sessions: Vec<VersionUseSession>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum UsageRecord<'a> {
+    Checkpoint {
+        session_id: &'a str,
+        version: &'a str,
+        started_at: i64,
+        last_seen_at: i64,
+    },
+    Complete {
+        session_id: &'a str,
+        version: &'a str,
+        started_at: i64,
+        ended_at: i64,
+    },
+}
+
+/// 读取用的宽松结构：兼容早期没有 `kind` 的完成记录。
+#[derive(Deserialize)]
+struct RawRecord {
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    version: String,
+    started_at: i64,
+    #[serde(default)]
+    last_seen_at: Option<i64>,
+    #[serde(default)]
+    ended_at: Option<i64>,
+}
+
+struct Group {
+    version: String,
+    started_at: i64,
+    last_seen_at: i64,
+    ended_at: Option<i64>,
 }
 
 impl VersionUsageHistory {
@@ -54,24 +103,86 @@ impl VersionUsageHistory {
         &self.sessions
     }
 
-    /// 读取 JSONL；损坏行、时间倒序行直接跳过。
+    /// 读取 JSONL，按 `session_id` 合并检查点与完成记录。
+    ///
+    /// 完成记录优先；只有检查点说明进程异常退出，用最后检查点收尾。
     pub fn load(path: &Path) -> Self {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
             Err(_) => return Self::default(),
         };
-        let mut sessions: Vec<VersionUseSession> = raw
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.is_empty() {
-                    return None;
+        let mut groups: Vec<Group> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+
+        for (line_index, line) in raw.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Ok(record) = serde_json::from_str::<RawRecord>(line) else {
+                continue;
+            };
+            if record.started_at <= 0 {
+                continue;
+            }
+            let kind = record.kind.as_deref();
+            match kind {
+                Some("checkpoint") => {}
+                None | Some("complete") if record.ended_at.is_some() => {}
+                _ => continue,
+            }
+            let session_id = record
+                .session_id
+                .unwrap_or_else(|| format!("legacy-{line_index}"));
+
+            let position = match index.get(&session_id) {
+                Some(&position) => position,
+                None => {
+                    groups.push(Group {
+                        version: record.version.clone(),
+                        started_at: record.started_at,
+                        last_seen_at: record.started_at,
+                        ended_at: None,
+                    });
+                    let position = groups.len() - 1;
+                    index.insert(session_id, position);
+                    position
                 }
-                serde_json::from_str::<VersionUseSession>(line)
-                    .ok()
-                    .filter(|session| session.ended_at >= session.started_at)
+            };
+            let group = &mut groups[position];
+            group.started_at = group.started_at.min(record.started_at);
+
+            match kind {
+                Some("checkpoint") => {
+                    let last_seen = record.last_seen_at.unwrap_or(record.started_at);
+                    group.last_seen_at = group.last_seen_at.max(last_seen);
+                }
+                // 完成记录；早期版本没有 `kind`，但有 `ended_at`。
+                _ => {
+                    if let Some(ended_at) = record.ended_at {
+                        group.ended_at = Some(
+                            group
+                                .ended_at
+                                .map_or(ended_at, |current| current.max(ended_at)),
+                        );
+                        group.last_seen_at = group.last_seen_at.max(ended_at);
+                    }
+                }
+            }
+        }
+
+        let mut sessions: Vec<VersionUseSession> = groups
+            .into_iter()
+            .filter_map(|group| {
+                let ended_at = group.ended_at.unwrap_or(group.last_seen_at);
+                (ended_at >= group.started_at).then_some(VersionUseSession {
+                    version: group.version,
+                    started_at: group.started_at,
+                    ended_at,
+                })
             })
             .collect();
+        sessions.sort_by_key(|session| session.started_at);
         if sessions.len() > MAX_SESSIONS {
             let drop = sessions.len() - MAX_SESSIONS;
             sessions.drain(0..drop);
@@ -79,31 +190,40 @@ impl VersionUsageHistory {
         Self { sessions }
     }
 
-    /// 追加一条已完成会话；只写这一行，不重写历史。
-    pub fn append(path: &Path, session: &VersionUseSession) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .read(true)
-            .open(path)?;
-        // 上次追加如果被中断，文件可能没有结尾换行；先补一个，避免两条
-        // JSON 粘成一行后一起损坏。
-        let len = file.metadata()?.len();
-        if len > 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut last = [0u8; 1];
-            file.read_exact(&mut last)?;
-            if last[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
-        let line = serde_json::to_string(session).map_err(std::io::Error::other)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
-        file.flush()
+    /// 追加一条小时检查点；只写这一行。
+    pub fn append_checkpoint(
+        path: &Path,
+        session_id: &str,
+        version: &str,
+        started_at: i64,
+        last_seen_at: i64,
+    ) -> std::io::Result<()> {
+        append_line(
+            path,
+            &UsageRecord::Checkpoint {
+                session_id,
+                version,
+                started_at,
+                last_seen_at,
+            },
+        )
+    }
+
+    /// 追加一条完成记录；只写这一行。
+    pub fn append_complete(
+        path: &Path,
+        session_id: &str,
+        session: &VersionUseSession,
+    ) -> std::io::Result<()> {
+        append_line(
+            path,
+            &UsageRecord::Complete {
+                session_id,
+                version: &session.version,
+                started_at: session.started_at,
+                ended_at: session.ended_at,
+            },
+        )
     }
 
     /// 按版本汇总；`current` 是仍在内存中的当前会话。
@@ -147,6 +267,32 @@ impl VersionUsageHistory {
     }
 }
 
+fn append_line(path: &Path, record: &UsageRecord<'_>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .read(true)
+        .open(path)?;
+    // 上次追加如果被中断，文件可能没有结尾换行；先补一个，避免两条
+    // JSON 粘成一行后一起损坏。
+    let len = file.metadata()?.len();
+    if len > 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last)?;
+        if last[0] != b'\n' {
+            file.write_all(b"\n")?;
+        }
+    }
+    let line = serde_json::to_string(record).map_err(std::io::Error::other)?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.flush()
+}
+
 fn add_session(
     summaries: &mut Vec<VersionUsageSummary>,
     version: &str,
@@ -187,6 +333,17 @@ fn add_session(
     }
 }
 
+/// 新的会话 id：进程 id + 纳秒时间 + 进程内序号，避免会话互相合并。
+pub fn new_session_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{sequence}", std::process::id())
+}
+
 /// 当前 Unix 秒；系统时钟异常时返回 1，保证会话可记录。
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -223,15 +380,61 @@ mod tests {
     }
 
     #[test]
-    fn appends_and_loads_completed_sessions() {
-        let path = temp_path("append");
-        VersionUsageHistory::append(&path, &session("v1.0.0", 1_000, 1_600)).unwrap();
-        VersionUsageHistory::append(&path, &session("v2.0.0", 2_000, 2_900)).unwrap();
+    fn checkpoints_and_complete_merge_into_one_session() {
+        let path = temp_path("merge");
+        VersionUsageHistory::append_checkpoint(&path, "s1", "v1.0.0", 1_000, 4_600).unwrap();
+        VersionUsageHistory::append_checkpoint(&path, "s1", "v1.0.0", 1_000, 8_200).unwrap();
+        VersionUsageHistory::append_complete(&path, "s1", &session("v1.0.0", 1_000, 9_000))
+            .unwrap();
+
+        let history = VersionUsageHistory::load(&path);
+        assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0], session("v1.0.0", 1_000, 9_000));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn checkpoint_without_complete_is_closed_at_last_seen() {
+        let path = temp_path("crash");
+        VersionUsageHistory::append_checkpoint(&path, "s1", "v1.0.0", 1_000, 4_600).unwrap();
+        VersionUsageHistory::append_checkpoint(&path, "s1", "v1.0.0", 1_000, 8_200).unwrap();
+
+        let history = VersionUsageHistory::load(&path);
+        assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0], session("v1.0.0", 1_000, 8_200));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn sessions_from_different_instances_do_not_merge() {
+        let path = temp_path("instances");
+        VersionUsageHistory::append_checkpoint(&path, "a", "v1.0.0", 1_000, 4_600).unwrap();
+        VersionUsageHistory::append_complete(&path, "a", &session("v1.0.0", 1_000, 5_000)).unwrap();
+        VersionUsageHistory::append_checkpoint(&path, "b", "v2.0.0", 2_000, 5_600).unwrap();
+        VersionUsageHistory::append_complete(&path, "b", &session("v2.0.0", 2_000, 6_000)).unwrap();
 
         let history = VersionUsageHistory::load(&path);
         assert_eq!(history.sessions().len(), 2);
-        assert_eq!(history.sessions()[0], session("v1.0.0", 1_000, 1_600));
-        assert_eq!(history.sessions()[1], session("v2.0.0", 2_000, 2_900));
+        assert_eq!(history.sessions()[0], session("v1.0.0", 1_000, 5_000));
+        assert_eq!(history.sessions()[1], session("v2.0.0", 2_000, 6_000));
+
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_completed_lines_still_load() {
+        let path = temp_path("legacy");
+        std::fs::write(
+            &path,
+            "{\"version\":\"v1.0.0\",\"started_at\":100,\"ended_at\":200}\n",
+        )
+        .unwrap();
+
+        let history = VersionUsageHistory::load(&path);
+        assert_eq!(history.sessions().len(), 1);
+        assert_eq!(history.sessions()[0], session("v1.0.0", 100, 200));
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -242,11 +445,12 @@ mod tests {
         std::fs::write(
             &path,
             concat!(
-                "{\"version\":\"v1.0.0\",\"started_at\":100,\"ended_at\":200}\n",
+                "{\"kind\":\"checkpoint\",\"session_id\":\"s1\",\"version\":\"v1.0.0\",\"started_at\":100,\"last_seen_at\":200}\n",
                 "{not json\n",
-                "{\"version\":\"v1.1.0\",\"started_at\":300}\n",
-                "{\"version\":\"v1.2.0\",\"started_at\":400,\"ended_at\":200}\n",
-                "{\"version\":\"v2.0.0\",\"started_at\":500,\"ended_at\":600}\n",
+                "{\"kind\":\"complete\",\"session_id\":\"s1\",\"version\":\"v1.0.0\",\"started_at\":100,\"ended_at\":200}\n",
+                "{\"kind\":\"complete\",\"session_id\":\"s2\",\"version\":\"v1.1.0\",\"started_at\":300}\n",
+                "{\"kind\":\"complete\",\"session_id\":\"s3\",\"version\":\"v1.2.0\",\"started_at\":400,\"ended_at\":200}\n",
+                "{\"kind\":\"complete\",\"session_id\":\"s4\",\"version\":\"v2.0.0\",\"started_at\":500,\"ended_at\":600}\n",
             ),
         )
         .unwrap();
@@ -267,7 +471,7 @@ mod tests {
             "{\"version\":\"v1.0.0\",\"started_at\":100,\"ended_at\":200}",
         )
         .unwrap();
-        VersionUsageHistory::append(&path, &session("v2.0.0", 300, 400)).unwrap();
+        VersionUsageHistory::append_checkpoint(&path, "s1", "v2.0.0", 300, 400).unwrap();
 
         let history = VersionUsageHistory::load(&path);
         assert_eq!(history.sessions().len(), 2);
@@ -313,7 +517,12 @@ mod tests {
         let path = temp_path("cap");
         for index in 0..(MAX_SESSIONS + 2) {
             let start = index as i64 + 1;
-            VersionUsageHistory::append(&path, &session("v1.0.0", start, start + 1)).unwrap();
+            VersionUsageHistory::append_complete(
+                &path,
+                &format!("s{index}"),
+                &session("v1.0.0", start, start + 1),
+            )
+            .unwrap();
         }
         let history = VersionUsageHistory::load(&path);
         assert_eq!(history.sessions().len(), MAX_SESSIONS);
@@ -323,5 +532,10 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn session_ids_are_unique() {
+        assert_ne!(new_session_id(), new_session_id());
     }
 }
