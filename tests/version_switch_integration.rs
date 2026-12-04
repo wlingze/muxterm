@@ -180,7 +180,7 @@ fn service(
     launcher: Arc<RecordingLauncher>,
 ) -> VersionService {
     VersionService::with_parts(
-        Arc::new(HttpVersionTransport),
+        Arc::new(HttpVersionTransport::new()),
         launcher,
         "v1.0.0",
         format!("{api_base}/releases"),
@@ -317,7 +317,8 @@ fn github_rate_limit_is_a_readable_error() {
         .unwrap()
         .to_string();
     assert!(message.contains("限流"), "{message}");
-    assert!(message.contains("2026-01-01"), "{message}");
+    assert!(message.contains("约"), "{message}");
+    assert!(!message.contains("UTC"), "{message}");
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -329,7 +330,7 @@ fn network_failure_is_a_readable_error() {
     });
     // 端口 9 通常没有服务；连接立即被拒绝，不需要等完整超时。
     let mut service = VersionService::with_parts(
-        Arc::new(HttpVersionTransport),
+        Arc::new(HttpVersionTransport::new()),
         launcher,
         "v1.0.0",
         "http://127.0.0.1:9/releases",

@@ -5,11 +5,12 @@
 //!
 //! 网络与磁盘都在后台线程；FFI 主线程只 poll 状态，不阻塞 UI。
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
@@ -17,8 +18,9 @@ use super::install::{
     self, installed_version, sha256_file, InstallOutcome, UpdateError, APP_DIR_ENV,
 };
 use super::releases::{
-    describe_http_error, format_unix_minutes, latest_version, parse_checksum_file, parse_releases,
-    same_version, ReleaseError, ReleaseInfo, RELEASES_API_URL,
+    cache_label, describe_http_error_at, format_unix_minutes, format_wait, latest_version,
+    parse_checksum_file, parse_releases, retry_delay_seconds, same_version, RefreshMode,
+    ReleaseCache, ReleaseError, ReleaseFeed, ReleaseInfo, RELEASES_API_URL,
 };
 use super::service::VERSION_ENV;
 use super::usage::{
@@ -147,7 +149,7 @@ impl RestartLauncher for ProcessLauncher {
 
 /// 网络访问抽象；单元测试不碰真实网络。
 pub trait VersionTransport: Send + Sync {
-    fn fetch_releases(&self, url: &str) -> Result<Vec<ReleaseInfo>, ReleaseError>;
+    fn fetch_releases(&self, url: &str, mode: RefreshMode) -> Result<ReleaseFeed, ReleaseError>;
     fn fetch_checksum(&self, url: &str) -> Result<String, ReleaseError>;
     /// 下载资产并报告进度；返回下载内容的 SHA-256。
     fn download(
@@ -158,10 +160,141 @@ pub trait VersionTransport: Send + Sync {
     ) -> Result<String, ReleaseError>;
 }
 
+/// 进程内合并并发刷新。
+///
+/// 每个 URL 一把锁；调用开始时记下 `started`，拿到锁后若已有「开始时间晚于
+/// 本次开始」的结果，说明另一个线程已经完成了同一请求，直接复用。顺序调用
+/// （第二次在第一次完成后才开始）不会命中，仍按刷新模式访问网络。
+fn request_locks() -> &'static Mutex<HashMap<String, Arc<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn request_lock(url: &str) -> Arc<Mutex<()>> {
+    let mut locks = request_locks()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    locks
+        .entry(url.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn completed_feeds() -> &'static Mutex<HashMap<String, (Instant, ReleaseFeed)>> {
+    static COMPLETED: OnceLock<Mutex<HashMap<String, (Instant, ReleaseFeed)>>> = OnceLock::new();
+    COMPLETED.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn completed_feed(url: &str, started: Instant) -> Option<ReleaseFeed> {
+    let map = completed_feeds()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let (completed_at, feed) = map.get(url)?;
+    (*completed_at >= started).then(|| feed.clone())
+}
+
+fn remember_feed(url: &str, feed: &ReleaseFeed) {
+    if let Ok(mut map) = completed_feeds().lock() {
+        map.insert(url.to_string(), (Instant::now(), feed.clone()));
+    }
+}
+
+fn rate_limit_until() -> &'static Mutex<HashMap<String, Instant>> {
+    static UNTIL: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    UNTIL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn backoff_remaining(url: &str) -> Option<i64> {
+    let map = rate_limit_until().lock().ok()?;
+    let until = map.get(url)?;
+    let remaining = until.saturating_duration_since(Instant::now());
+    (!remaining.is_zero()).then(|| remaining.as_secs().max(1) as i64)
+}
+
+fn set_backoff(url: &str, seconds: i64) {
+    if seconds <= 0 {
+        return;
+    }
+    if let Ok(mut map) = rate_limit_until().lock() {
+        map.insert(
+            url.to_string(),
+            Instant::now() + Duration::from_secs(seconds.min(24 * 3_600) as u64),
+        );
+    }
+}
+
+/// 只在 GitHub 官方 API 上发送 token；自定义镜像地址默认不带凭据。
+fn auth_for(url: &str, token: Option<String>) -> Option<String> {
+    token
+        .filter(|_| url.starts_with("https://api.github.com/"))
+        .map(|token| format!("Bearer {token}"))
+}
+
+fn auth_header(url: &str) -> Option<String> {
+    auth_for(url, github_token())
+}
+
+/// 读取可选的 GitHub token：`GITHUB_TOKEN` 优先，其次 `GH_TOKEN`。
+pub fn github_token() -> Option<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"].iter().find_map(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    })
+}
+
 /// 基于 ureq 的生产实现。
-pub struct HttpVersionTransport;
+///
+/// `cache_path` 为 `None` 时不做磁盘缓存（测试默认如此），生产用
+/// [`HttpVersionTransport::default_cache_path`]。
+pub struct HttpVersionTransport {
+    cache_path: Option<PathBuf>,
+}
+
+impl Default for HttpVersionTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl HttpVersionTransport {
+    /// 无磁盘缓存：每次按请求模式访问网络。
+    pub fn new() -> Self {
+        Self { cache_path: None }
+    }
+
+    /// 带磁盘缓存；缓存正文、ETag 与时间戳。
+    pub fn with_cache_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_path: Some(path.into()),
+        }
+    }
+
+    /// 生产缓存位置：`~/.cache/muxterm/updates/releases-cache.json`。
+    pub fn default_cache_path() -> PathBuf {
+        super::staging_dir().join("releases-cache.json")
+    }
+
+    fn load_cache(&self, url: &str) -> Option<ReleaseCache> {
+        let cache = ReleaseCache::load(self.cache_path.as_deref()?)?;
+        (cache.url == url).then_some(cache)
+    }
+
+    fn save_cache(&self, cache: &ReleaseCache) {
+        let Some(path) = self.cache_path.as_deref() else {
+            return;
+        };
+        if let Err(error) = cache.save(path) {
+            tracing::warn!(target = "muxterm::update", "版本列表缓存写入失败: {error}");
+        }
+    }
+
+    fn cached_fallback(&self, url: &str, notice: String) -> Option<ReleaseFeed> {
+        let cache = self.load_cache(url)?;
+        cache.feed(true, Some(notice))
+    }
+
     fn get_text(url: &str) -> Result<String, ReleaseError> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(NETWORK_TIMEOUT))
@@ -169,15 +302,159 @@ impl HttpVersionTransport {
             .user_agent(concat!("muxterm/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
-        let mut response = agent
+        let mut request = agent
             .get(url)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", "application/vnd.github+json");
+        if let Some(auth) = auth_header(url) {
+            request = request.header("Authorization", &auth);
+        }
+        let mut response = request
             .call()
             .map_err(|error| ReleaseError::Network(error.to_string()))?;
         let status = response.status().as_u16();
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| ReleaseError::Network(error.to_string()))?;
+        if !(200..300).contains(&status) {
+            return Err(describe_http_error_at(
+                status,
+                response
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|value| value.to_str().ok()),
+                response
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|value| value.to_str().ok()),
+                response
+                    .headers()
+                    .get("x-ratelimit-reset")
+                    .and_then(|value| value.to_str().ok()),
+                &body,
+                super::usage::now_unix(),
+            ));
+        }
+        Ok(body)
+    }
+
+    fn fetch_releases_mode(
+        &self,
+        url: &str,
+        mode: RefreshMode,
+    ) -> Result<ReleaseFeed, ReleaseError> {
+        let started = Instant::now();
+        let lock = request_lock(url);
+        let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+        // 并发双击「刷新」只产生一次网络请求；后到的线程复用已完成结果。
+        if mode != RefreshMode::Cached {
+            if let Some(feed) = completed_feed(url, started) {
+                return Ok(feed);
+            }
+        }
+        let result = self.fetch_releases_uncached(url, mode);
+        // 缓存模式没有发请求，不能让后续手动刷新复用它。
+        if mode != RefreshMode::Cached {
+            if let Ok(feed) = &result {
+                remember_feed(url, feed);
+            }
+        }
+        result
+    }
+
+    fn fetch_releases_uncached(
+        &self,
+        url: &str,
+        mode: RefreshMode,
+    ) -> Result<ReleaseFeed, ReleaseError> {
+        let now = super::usage::now_unix();
+        let cache = self.load_cache(url);
+
+        // 缓存新鲜时直接返回，不发请求；强制刷新跳过这一步。
+        if mode == RefreshMode::Cached {
+            if let Some(cache) = cache.as_ref().filter(|cache| cache.is_fresh(now)) {
+                if let Some(feed) = cache.feed(false, None) {
+                    return Ok(feed);
+                }
+            }
+        }
+
+        // 上次限流仍在退避窗口内：不再打 GitHub，直接降级缓存或报错。
+        if let Some(remaining) = backoff_remaining(url) {
+            if let Some(feed) = self.cached_fallback(
+                url,
+                format!(
+                    "GitHub 限流，已显示{}；{}后自动重试",
+                    cache_label(now, cache.as_ref().map(|cache| cache.fetched_at))
+                        .unwrap_or_else(|| "上次的缓存".into()),
+                    format_wait(remaining)
+                ),
+            ) {
+                return Ok(feed);
+            }
+            return Err(ReleaseError::RateLimited {
+                retry_after: Some(format_wait(remaining)),
+            });
+        }
+
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(NETWORK_TIMEOUT))
+            .http_status_as_error(false)
+            .user_agent(concat!("muxterm/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        let mut request = agent
+            .get(url)
+            .header("Accept", "application/vnd.github+json");
+        if let Some(auth) = auth_header(url) {
+            request = request.header("Authorization", &auth);
+        }
+        if mode != RefreshMode::Force {
+            if let Some(etag) = cache.as_ref().and_then(|cache| cache.etag.as_deref()) {
+                request = request.header("If-None-Match", etag);
+            }
+        }
+        let mut response = match request.call() {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(feed) = self.cached_fallback(
+                    url,
+                    format!(
+                        "网络不可用，已显示{}",
+                        cache_label(now, cache.as_ref().map(|cache| cache.fetched_at))
+                            .unwrap_or_else(|| "上次的缓存".into())
+                    ),
+                ) {
+                    return Ok(feed);
+                }
+                return Err(ReleaseError::Network(error.to_string()));
+            }
+        };
+        let status = response.status().as_u16();
+
+        if status == 304 {
+            let Some(mut cache) = cache else {
+                return Err(ReleaseError::Http {
+                    status,
+                    message: "服务器返回 304，但本地没有缓存".into(),
+                });
+            };
+            cache.checked_at = now;
+            self.save_cache(&cache);
+            let Some(feed) = cache.feed(false, None) else {
+                return Err(ReleaseError::Json("缓存的版本列表已损坏".into()));
+            };
+            return Ok(feed);
+        }
+
         let remaining = response
             .headers()
             .get("x-ratelimit-remaining")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let retry_after = response
+            .headers()
+            .get("retry-after")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
         let reset = response
@@ -185,25 +462,80 @@ impl HttpVersionTransport {
             .get("x-ratelimit-reset")
             .and_then(|value| value.to_str().ok())
             .map(str::to_string);
+        let etag = response
+            .headers()
+            .get("etag")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let body = response
             .body_mut()
             .read_to_string()
             .map_err(|error| ReleaseError::Network(error.to_string()))?;
+
         if !(200..300).contains(&status) {
-            return Err(describe_http_error(
+            let limited = status == 429
+                || (status == 403
+                    && (remaining
+                        .as_deref()
+                        .is_some_and(|value| value.trim() == "0")
+                        || body.to_ascii_lowercase().contains("rate limit")));
+            if limited {
+                let delay = retry_delay_seconds(retry_after.as_deref(), reset.as_deref(), now)
+                    .unwrap_or(60);
+                set_backoff(url, delay);
+                if let Some(feed) = self.cached_fallback(
+                    url,
+                    format!(
+                        "GitHub 限流，已显示{}；{}后重试",
+                        cache_label(now, cache.as_ref().map(|cache| cache.fetched_at))
+                            .unwrap_or_else(|| "上次的缓存".into()),
+                        format_wait(delay)
+                    ),
+                ) {
+                    return Ok(feed);
+                }
+                return Err(ReleaseError::RateLimited {
+                    retry_after: Some(format_wait(delay)),
+                });
+            }
+            if status >= 500 {
+                if let Some(feed) = self.cached_fallback(
+                    url,
+                    format!(
+                        "GitHub 暂时不可用，已显示{}",
+                        cache_label(now, cache.as_ref().map(|cache| cache.fetched_at))
+                            .unwrap_or_else(|| "上次的缓存".into())
+                    ),
+                ) {
+                    return Ok(feed);
+                }
+            }
+            return Err(describe_http_error_at(
                 status,
                 remaining.as_deref(),
+                retry_after.as_deref(),
                 reset.as_deref(),
                 &body,
+                now,
             ));
         }
-        Ok(body)
+
+        let releases = parse_releases(&body)?;
+        let cache = ReleaseCache {
+            url: url.to_string(),
+            etag,
+            body,
+            fetched_at: now,
+            checked_at: now,
+        };
+        self.save_cache(&cache);
+        Ok(ReleaseFeed::network(releases, now))
     }
 }
 
 impl VersionTransport for HttpVersionTransport {
-    fn fetch_releases(&self, url: &str) -> Result<Vec<ReleaseInfo>, ReleaseError> {
-        parse_releases(&Self::get_text(url)?)
+    fn fetch_releases(&self, url: &str, mode: RefreshMode) -> Result<ReleaseFeed, ReleaseError> {
+        self.fetch_releases_mode(url, mode)
     }
 
     fn fetch_checksum(&self, url: &str) -> Result<String, ReleaseError> {
@@ -253,7 +585,7 @@ struct SharedProgress {
 }
 
 enum Outcome {
-    Listed(Result<Vec<ReleaseInfo>, ReleaseError>),
+    Listed(Result<ReleaseFeed, ReleaseError>),
     Installed(Result<InstallOutcome, ReleaseError>),
 }
 
@@ -265,6 +597,9 @@ pub struct VersionService {
     transport: Arc<dyn VersionTransport>,
     launcher: Arc<dyn RestartLauncher>,
     releases: Vec<ReleaseInfo>,
+    releases_cache_at: Option<i64>,
+    releases_stale: bool,
+    releases_notice: Option<String>,
     latest: Option<String>,
     phase: VersionPhase,
     progress: VersionProgress,
@@ -302,7 +637,9 @@ impl VersionService {
                 .join(std::env::var_os(APP_DIR_ENV).unwrap_or_else(|| OsString::from("Muxterm")))
         });
         Self::with_parts(
-            Arc::new(HttpVersionTransport),
+            Arc::new(HttpVersionTransport::with_cache_path(
+                HttpVersionTransport::default_cache_path(),
+            )),
             Arc::new(ProcessLauncher),
             current,
             api_url,
@@ -324,6 +661,9 @@ impl VersionService {
             transport,
             launcher,
             releases: Vec::new(),
+            releases_cache_at: None,
+            releases_stale: false,
+            releases_notice: None,
             latest: None,
             phase: VersionPhase::Idle,
             progress: VersionProgress::default(),
@@ -414,8 +754,22 @@ impl VersionService {
         self.pending.is_some() || self.phase.is_busy()
     }
 
-    /// 启动版本列表刷新；已有任务时返回 false。
+    /// 启动版本列表刷新：手动刷新绕过 TTL，但仍用 ETag 条件请求。
     pub fn start_refresh(&mut self) -> bool {
+        self.start_refresh_with_mode(RefreshMode::Manual)
+    }
+
+    /// 自动加载：缓存新鲜时直接返回，不发网络请求。
+    pub fn start_refresh_cached(&mut self) -> bool {
+        self.start_refresh_with_mode(RefreshMode::Cached)
+    }
+
+    /// 强制刷新：绕过 TTL 与 ETag，完整拉取（失败时仍回退缓存）。
+    pub fn start_refresh_force(&mut self) -> bool {
+        self.start_refresh_with_mode(RefreshMode::Force)
+    }
+
+    fn start_refresh_with_mode(&mut self, mode: RefreshMode) -> bool {
         if self.is_busy() {
             return false;
         }
@@ -425,7 +779,7 @@ impl VersionService {
         let spawned = std::thread::Builder::new()
             .name("muxterm-versions-list".into())
             .spawn(move || {
-                let result = transport.fetch_releases(&url);
+                let result = transport.fetch_releases(&url, mode);
                 let _ = sender.send(Outcome::Listed(result));
             });
         if spawned.is_err() {
@@ -446,9 +800,9 @@ impl VersionService {
         if self.is_busy() {
             return Err(ReleaseError::Busy);
         }
-        if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let Some(spec) = super::platform::current_spec() else {
             return Err(ReleaseError::UnsupportedPlatform);
-        }
+        };
         let release = self
             .releases
             .iter()
@@ -456,12 +810,14 @@ impl VersionService {
             .cloned()
             .ok_or_else(|| ReleaseError::MissingAsset {
                 version: version.to_string(),
+                platform: spec.label.to_string(),
             })?;
         let asset = release
             .asset
             .clone()
             .ok_or_else(|| ReleaseError::MissingAsset {
                 version: release.version.clone(),
+                platform: spec.label.to_string(),
             })?;
         let checksum_url =
             asset
@@ -528,9 +884,12 @@ impl VersionService {
         };
         self.pending = None;
         match outcome {
-            Outcome::Listed(Ok(releases)) => {
-                self.latest = latest_version(&releases).map(str::to_string);
-                self.releases = releases;
+            Outcome::Listed(Ok(feed)) => {
+                self.latest = latest_version(&feed.releases).map(str::to_string);
+                self.releases = feed.releases;
+                self.releases_cache_at = feed.cache_at;
+                self.releases_stale = feed.stale;
+                self.releases_notice = feed.notice;
                 self.set_phase(VersionPhase::Ready, None);
             }
             Outcome::Listed(Err(error)) => {
@@ -584,10 +943,17 @@ impl VersionService {
 
     /// 用户点击重启前调用：确认安装目录里有新二进制并构造命令。
     pub fn restart_command(&self) -> Result<RestartCommand, ReleaseError> {
-        let program = self.install_root.join("muxterm");
+        let program = if cfg!(target_os = "macos") {
+            self.install_root
+                .join("Contents")
+                .join("MacOS")
+                .join("Muxterm")
+        } else {
+            self.install_root.join(super::platform::executable_name())
+        };
         if !program.is_file() {
             return Err(ReleaseError::Io(format!(
-                "安装目录里没有 muxterm: {}",
+                "安装目录里没有可执行文件: {}",
                 program.display()
             )));
         }
@@ -636,7 +1002,8 @@ impl VersionService {
 
     /// 状态 JSON。前端只读这个结构，不推断文件名或安装路径。
     pub fn status_json(&self) -> serde_json::Value {
-        let supported = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        let supported = super::platform::current_spec().is_some();
+        let now = now_unix();
         let releases: Vec<_> = self
             .releases
             .iter()
@@ -695,6 +1062,14 @@ impl VersionService {
             "install_dir": self.install_root.display().to_string(),
             "restart_command": restart_command,
             "releases": releases,
+            "releases_cached_at": self.releases_cache_at,
+            "releases_stale": self.releases_stale,
+            "releases_notice": self.releases_notice,
+            "cache_label": self
+                .releases_stale
+                .then(|| cache_label(now, self.releases_cache_at))
+                .flatten(),
+            "token_configured": github_token().is_some(),
             "usage": usage,
             "busy": self.is_busy(),
         })
@@ -788,15 +1163,24 @@ fn install_version_now(
     }
 
     set_stage(shared, WorkerStage::Extract, version, 0, None);
+    let kind = install::bundle_kind(asset_name).map_err(map_update_error)?;
+    if kind == install::BundleKind::MacOsDmg {
+        // DMG 由 hdiutil 挂载后整包替换，不能走目录解压。
+        return install::install_macos_version(&archive, install_root, version)
+            .map_err(map_update_error);
+    }
     // 解压到安装目录的同级临时目录：后续 rename 不跨文件系统。
     let staging_root = install::install_staging_path(install_root).map_err(map_update_error)?;
     if let Err(error) = install::extract_archive(&archive, &staging_root) {
         let _ = std::fs::remove_dir_all(&staging_root);
         return Err(map_update_error(error));
     }
-    if !staging_root.join("muxterm").is_file() {
+    if install::find_extracted_binary(&staging_root, super::platform::executable_name()).is_none() {
         let _ = std::fs::remove_dir_all(&staging_root);
-        return Err(ReleaseError::Io("安装包里没有 muxterm".into()));
+        return Err(ReleaseError::Io(format!(
+            "安装包里没有 {}",
+            super::platform::executable_name()
+        )));
     }
     set_stage(shared, WorkerStage::Install, version, 0, None);
     let _ = std::fs::remove_dir_all(&staging);
@@ -885,11 +1269,15 @@ mod tests {
     }
 
     impl VersionTransport for FakeTransport {
-        fn fetch_releases(&self, _url: &str) -> Result<Vec<ReleaseInfo>, ReleaseError> {
+        fn fetch_releases(
+            &self,
+            _url: &str,
+            _mode: RefreshMode,
+        ) -> Result<ReleaseFeed, ReleaseError> {
             if let Some(error) = &self.release_error {
                 return Err(error.clone());
             }
-            Ok(self.releases.clone())
+            Ok(ReleaseFeed::network(self.releases.clone(), 1_700_000_000))
         }
 
         fn fetch_checksum(&self, _url: &str) -> Result<String, ReleaseError> {
@@ -1146,7 +1534,7 @@ mod tests {
         let root = temp_root("rate");
         let mut transport = FakeTransport::new("v2.0.0", b"x");
         transport.release_error = Some(ReleaseError::RateLimited {
-            reset_at: Some("2026-01-01 00:00:00 UTC".into()),
+            retry_after: Some("约 23 分钟".into()),
         });
         let mut service = service(
             Arc::new(transport),
@@ -1300,6 +1688,26 @@ mod tests {
         assert_eq!(history.sessions().len(), 2);
         assert_eq!(history.sessions()[0].started_at, 1_000);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn github_token_is_only_sent_to_the_official_api() {
+        assert_eq!(
+            auth_for(
+                "https://api.github.com/repos/o/r/releases",
+                Some("abc".into())
+            ),
+            Some("Bearer abc".into())
+        );
+        assert_eq!(
+            auth_for("https://mirror.example/releases", Some("abc".into())),
+            None,
+            "自定义镜像不应收到 GitHub 凭据"
+        );
+        assert_eq!(
+            auth_for("https://api.github.com/repos/o/r/releases", None),
+            None
+        );
     }
 
     #[test]

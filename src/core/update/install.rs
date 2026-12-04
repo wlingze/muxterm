@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::manifest::Asset;
+use super::platform;
 use super::service::UpdateTransport;
 use super::{MAX_DOWNLOAD_BYTES, NETWORK_TIMEOUT};
 
@@ -192,6 +193,8 @@ pub enum BundleKind {
     MacOsDmg,
     /// Linux `.tar.gz`，内含 `muxterm` 可执行文件。
     LinuxTarGz,
+    /// Windows `.zip`，内含 `muxterm.exe`。
+    WindowsZip,
 }
 
 /// 按文件名判断更新包类型。
@@ -200,6 +203,8 @@ pub fn bundle_kind(name: &str) -> Result<BundleKind, UpdateError> {
         Ok(BundleKind::MacOsDmg)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Ok(BundleKind::LinuxTarGz)
+    } else if name.ends_with(".zip") {
+        Ok(BundleKind::WindowsZip)
     } else {
         Err(UpdateError::UnsupportedFormat(name.to_string()))
     }
@@ -247,10 +252,23 @@ pub fn extract_linux_binary(archive: &Path, destination: &Path) -> Result<(), Up
 
 /// 把整个发布包安全解压到 `destination`。
 ///
-/// 只接受普通文件与目录：符号链接、硬链接、设备文件一律跳过。解压路径必须
-/// 落在 `destination` 内；`tar` crate 的 `unpack_in` 会做越界检查，这里再显式
-/// 拒绝绝对路径与 `..`。
+/// 按文件后缀选择 tar.gz / zip；DMG 需要挂载，不能走这里。
 pub fn extract_archive(archive: &Path, destination: &Path) -> Result<(), UpdateError> {
+    let name = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    match bundle_kind(name)? {
+        BundleKind::LinuxTarGz => extract_tar_gz_archive(archive, destination),
+        BundleKind::WindowsZip => extract_zip_archive(archive, destination),
+        BundleKind::MacOsDmg => Err(UpdateError::UnsupportedFormat(
+            "DMG 需要挂载后安装，不能直接解压".into(),
+        )),
+    }
+}
+
+/// tar.gz 解压：只接受普通文件与目录，拒绝越界路径。
+fn extract_tar_gz_archive(archive: &Path, destination: &Path) -> Result<(), UpdateError> {
     use std::path::Component;
 
     fs::create_dir_all(destination)?;
@@ -297,7 +315,64 @@ pub fn extract_archive(archive: &Path, destination: &Path) -> Result<(), UpdateE
     Ok(())
 }
 
-/// 版本切换的默认安装目录：`~/Applications/Muxterm`。
+/// zip 解压：使用 `enclosed_name` 拒绝 `..` 与绝对路径。
+fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<(), UpdateError> {
+    fs::create_dir_all(destination)?;
+    let file = fs::File::open(archive)?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|error| UpdateError::Archive(error.to_string()))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|error| UpdateError::Archive(error.to_string()))?;
+        let Some(relative) = entry.enclosed_name() else {
+            return Err(UpdateError::Archive(format!(
+                "安装包包含越界路径: {}",
+                entry.name()
+            )));
+        };
+        let target = destination.join(&relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut output = fs::File::create(&target)?;
+        std::io::copy(&mut entry, &mut output)?;
+        output.flush()?;
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode() {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode));
+        }
+    }
+    Ok(())
+}
+
+/// 在解压目录里定位可执行文件（只允许根目录或单层子目录）。
+pub fn find_extracted_binary(root: &Path, name: &str) -> Option<PathBuf> {
+    let direct = root.join(name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(root).ok()?;
+    for entry in entries.flatten() {
+        if entry.file_type().ok()?.is_dir() {
+            let candidate = entry.path().join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// 版本切换的默认安装目录。
+///
+/// - Linux / Windows：`~/Applications/Muxterm`（内含可执行文件）。
+/// - macOS：`~/Applications/Muxterm.app`（完整 bundle）。
 ///
 /// 测试或自定义安装布局用 `MUXTERM_APP_DIR` 覆盖。
 pub const APP_DIR_ENV: &str = "MUXTERM_APP_DIR";
@@ -310,14 +385,29 @@ pub fn default_install_root() -> Result<PathBuf, UpdateError> {
         }
         return Ok(root);
     }
-    crate::os::home_dir()
-        .map(|home| home.join("Applications").join("Muxterm"))
-        .ok_or(UpdateError::UnknownInstallLocation)
+    let home = crate::os::home_dir().ok_or(UpdateError::UnknownInstallLocation)?;
+    if cfg!(target_os = "macos") {
+        Ok(home.join("Applications").join("Muxterm.app"))
+    } else {
+        Ok(home.join("Applications").join("Muxterm"))
+    }
 }
 
-/// 读取安装目录里记录的版本（`VERSION` 文件）。
+/// 版本标记文件的位置：macOS 在 bundle 内，其它平台在安装目录根。
+pub fn version_marker_path(install_root: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        install_root
+            .join("Contents")
+            .join("Resources")
+            .join("VERSION")
+    } else {
+        install_root.join("VERSION")
+    }
+}
+
+/// 读取安装目录里记录的版本。
 pub fn installed_version(install_root: &Path) -> Option<String> {
-    let raw = fs::read_to_string(install_root.join("VERSION")).ok()?;
+    let raw = fs::read_to_string(version_marker_path(install_root)).ok()?;
     let version = raw.trim();
     (!version.is_empty()).then(|| version.to_string())
 }
@@ -383,11 +473,9 @@ pub fn install_extracted_directory(
         .ok_or(UpdateError::UnknownInstallLocation)?;
     fs::create_dir_all(parent)?;
     let backup = parent.join(format!("Muxterm.backup-{}", install_stamp()));
-    let binary = extracted.join("muxterm");
-    if !binary.is_file() {
-        let _ = fs::remove_dir_all(extracted);
-        return Err(UpdateError::MissingBinary("muxterm".into()));
-    }
+    let binary_name = platform::executable_name();
+    let binary = find_extracted_binary(extracted, binary_name)
+        .ok_or_else(|| UpdateError::MissingBinary(binary_name.into()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -426,7 +514,7 @@ pub fn install_extracted_directory(
 
     Ok(InstallOutcome {
         version: version.to_string(),
-        path: install_root.join("muxterm"),
+        path: install_root.join(binary_name),
         backup: had_old.then_some(backup),
     })
 }
@@ -478,6 +566,8 @@ fn install_stamp() -> String {
 pub enum InstallTarget {
     /// Linux 单文件替换：目标可执行文件路径。
     LinuxBinary(PathBuf),
+    /// Windows 单文件替换：目标 `.exe` 路径。
+    WindowsExe(PathBuf),
     /// macOS `.app` 目录：DMG 挂载后整包替换。
     MacOsApp(PathBuf),
 }
@@ -502,6 +592,12 @@ pub fn current_install_target() -> Result<InstallTarget, UpdateError> {
         {
             return Ok(InstallTarget::MacOsApp(target));
         }
+        if target
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        {
+            return Ok(InstallTarget::WindowsExe(target));
+        }
         if target.is_file() {
             return Ok(InstallTarget::LinuxBinary(target));
         }
@@ -520,6 +616,9 @@ pub fn current_install_target() -> Result<InstallTarget, UpdateError> {
     }
     if cfg!(target_os = "linux") {
         return Ok(InstallTarget::LinuxBinary(exe));
+    }
+    if cfg!(target_os = "windows") {
+        return Ok(InstallTarget::WindowsExe(exe));
     }
     Err(UpdateError::UnsupportedPlatform)
 }
@@ -577,8 +676,20 @@ pub fn download_and_install(
                 backup: Some(backup),
             }
         }
+        (BundleKind::WindowsZip, InstallTarget::WindowsExe(path)) => {
+            let extracted = staging.join("muxterm.extracted");
+            extract_zip_archive(&archive, &extracted)?;
+            let binary = find_extracted_binary(&extracted, platform::executable_name())
+                .ok_or_else(|| UpdateError::MissingBinary(platform::executable_name().into()))?;
+            let backup = replace_file(&binary, &path)?;
+            InstallOutcome {
+                version: version.to_string(),
+                path,
+                backup: Some(backup),
+            }
+        }
         (BundleKind::MacOsDmg, InstallTarget::MacOsApp(app)) => {
-            let installed = install_macos_dmg(&archive, &app)?;
+            let installed = install_macos_dmg(&archive, &app, version)?;
             InstallOutcome {
                 version: version.to_string(),
                 path: installed,
@@ -598,8 +709,131 @@ pub fn download_and_install(
 
 /// macOS：挂载 DMG，把里面的 `Muxterm.app` 替换到目标位置。
 #[cfg(target_os = "macos")]
-fn install_macos_dmg(dmg: &Path, target_app: &Path) -> Result<PathBuf, UpdateError> {
-    let mount = std::env::temp_dir().join(format!("muxterm-dmg-{}", std::process::id()));
+fn install_macos_dmg(dmg: &Path, target_app: &Path, version: &str) -> Result<PathBuf, UpdateError> {
+    with_mounted_dmg(dmg, |mount| {
+        let source = mount.join("Muxterm.app");
+        if !source.is_dir() {
+            return Err(UpdateError::MissingBinary("Muxterm.app".into()));
+        }
+        let staging_app = target_app.with_extension("app.new");
+        let _ = fs::remove_dir_all(&staging_app);
+        copy_dir_recursive(&source, &staging_app)?;
+        write_version_marker(&staging_app, version)?;
+        let backup = target_app.with_extension("app.backup");
+        let _ = fs::remove_dir_all(&backup);
+        let had_old = target_app.exists();
+        if had_old {
+            fs::rename(target_app, &backup)?;
+        }
+        match fs::rename(&staging_app, target_app) {
+            Ok(()) => {
+                let _ = fs::write(target_app.join(BACKUP_FILE), backup.display().to_string());
+                Ok(target_app.to_path_buf())
+            }
+            Err(error) => {
+                if had_old {
+                    let _ = fs::rename(&backup, target_app);
+                }
+                Err(UpdateError::Io(error))
+            }
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_macos_dmg(
+    _dmg: &Path,
+    _target_app: &Path,
+    _version: &str,
+) -> Result<PathBuf, UpdateError> {
+    Err(UpdateError::UnsupportedPlatform)
+}
+
+/// 版本切换：把 DMG 里的 app 装进 `install_root`（一个 `.app` 目录），
+/// 保留旧 bundle 以便重启失败时回滚。
+#[cfg(target_os = "macos")]
+pub fn install_macos_version(
+    dmg: &Path,
+    install_root: &Path,
+    version: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    let parent = install_root
+        .parent()
+        .ok_or(UpdateError::UnknownInstallLocation)?;
+    fs::create_dir_all(parent)?;
+    let staging = install_staging_path(install_root)?;
+    let result = with_mounted_dmg(dmg, |mount| {
+        let source = mount.join("Muxterm.app");
+        if !source.is_dir() {
+            return Err(UpdateError::MissingBinary("Muxterm.app".into()));
+        }
+        copy_dir_recursive(&source, &staging)?;
+        write_version_marker(&staging, version)
+    });
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error);
+    }
+
+    let backup = parent.join(format!("Muxterm.app.backup-{}", install_stamp()));
+    let had_old = install_root.exists();
+    if had_old {
+        if let Err(error) = fs::rename(install_root, &backup) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(UpdateError::Io(error));
+        }
+    }
+    let rollback = |error: UpdateError| -> UpdateError {
+        let _ = fs::remove_dir_all(&staging);
+        if had_old {
+            let _ = fs::rename(&backup, install_root);
+        }
+        error
+    };
+    if let Err(error) = fs::rename(&staging, install_root) {
+        return Err(rollback(UpdateError::Io(error)));
+    }
+    if let Err(error) = write_version_marker(install_root, version) {
+        let _ = fs::remove_dir_all(install_root);
+        return Err(rollback(error));
+    }
+    write_backup_marker(install_root, had_old.then_some(backup.as_path()));
+    Ok(InstallOutcome {
+        version: version.to_string(),
+        path: install_root.join("Contents").join("MacOS").join("Muxterm"),
+        backup: had_old.then_some(backup),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn install_macos_version(
+    _dmg: &Path,
+    _install_root: &Path,
+    _version: &str,
+) -> Result<InstallOutcome, UpdateError> {
+    Err(UpdateError::UnsupportedPlatform)
+}
+
+fn write_version_marker(app: &Path, version: &str) -> Result<(), UpdateError> {
+    let marker = version_marker_path(app);
+    if let Some(parent) = marker.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(marker, format!("{version}\n"))?;
+    Ok(())
+}
+
+/// 挂载 → 执行 → 一定卸载；卸载失败只记日志，不覆盖主错误。
+#[cfg(target_os = "macos")]
+fn with_mounted_dmg<T>(
+    dmg: &Path,
+    work: impl FnOnce(&Path) -> Result<T, UpdateError>,
+) -> Result<T, UpdateError> {
+    let mount = std::env::temp_dir().join(format!(
+        "muxterm-dmg-{}-{}",
+        std::process::id(),
+        install_stamp()
+    ));
     let _ = fs::remove_dir_all(&mount);
     fs::create_dir_all(&mount)?;
 
@@ -609,48 +843,20 @@ fn install_macos_dmg(dmg: &Path, target_app: &Path) -> Result<PathBuf, UpdateErr
         .arg(dmg)
         .output()?;
     if !attach.status.success() {
+        let _ = fs::remove_dir_all(&mount);
         return Err(UpdateError::Command(format!(
             "hdiutil attach 失败: {}",
             String::from_utf8_lossy(&attach.stderr).trim()
         )));
     }
 
-    let result = (|| -> Result<PathBuf, UpdateError> {
-        let source = mount.join("Muxterm.app");
-        if !source.is_dir() {
-            return Err(UpdateError::MissingBinary("Muxterm.app".into()));
-        }
-        let staging_app = target_app.with_extension("app.new");
-        let _ = fs::remove_dir_all(&staging_app);
-        copy_dir_recursive(&source, &staging_app)?;
-        let backup = target_app.with_extension("app.backup");
-        let _ = fs::remove_dir_all(&backup);
-        let had_old = target_app.exists();
-        if had_old {
-            fs::rename(target_app, &backup)?;
-        }
-        match fs::rename(&staging_app, target_app) {
-            Ok(()) => Ok(target_app.to_path_buf()),
-            Err(error) => {
-                if had_old {
-                    let _ = fs::rename(&backup, target_app);
-                }
-                Err(UpdateError::Io(error))
-            }
-        }
-    })();
-
+    let result = work(&mount);
     let _ = std::process::Command::new("hdiutil")
         .args(["detach", "-force"])
         .arg(&mount)
         .output();
     let _ = fs::remove_dir_all(&mount);
     result
-}
-
-#[cfg(not(target_os = "macos"))]
-fn install_macos_dmg(_dmg: &Path, _target_app: &Path) -> Result<PathBuf, UpdateError> {
-    Err(UpdateError::UnsupportedPlatform)
 }
 
 /// 递归复制目录（用于 DMG 内的 .app 包）。
@@ -777,7 +983,11 @@ mod tests {
             bundle_kind("muxterm-gtk-linux-x86_64.tar.gz").unwrap(),
             BundleKind::LinuxTarGz
         );
-        assert!(bundle_kind("muxterm.zip").is_err());
+        assert_eq!(
+            bundle_kind("muxterm-windows-x86_64-v2.0.0.zip").unwrap(),
+            BundleKind::WindowsZip
+        );
+        assert!(bundle_kind("muxterm.7z").is_err());
     }
 
     #[test]
@@ -1121,6 +1331,54 @@ mod tests {
             Some(value) => std::env::set_var(INSTALL_TARGET_ENV, value),
             None => std::env::remove_var(INSTALL_TARGET_ENV),
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extracts_windows_zip_packages() {
+        let dir = temp_dir("extract-zip");
+        let archive = dir.join("muxterm-windows-x86_64-v2.0.0.zip");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer.start_file("muxterm.exe", options).unwrap();
+            writer.write_all(b"windows-binary").unwrap();
+            writer.start_file("README.txt", options).unwrap();
+            writer.write_all(b"readme").unwrap();
+            writer.finish().unwrap();
+        }
+        let destination = dir.join("out");
+        extract_archive(&archive, &destination).unwrap();
+        assert_eq!(
+            fs::read(destination.join("muxterm.exe")).unwrap(),
+            b"windows-binary"
+        );
+        assert_eq!(
+            find_extracted_binary(&destination, "muxterm.exe"),
+            Some(destination.join("muxterm.exe"))
+        );
+        assert!(find_extracted_binary(&destination, "muxterm").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_entries_cannot_escape_the_destination() {
+        let dir = temp_dir("zip-escape");
+        let archive = dir.join("evil.zip");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("../escaped", options).unwrap();
+            writer.write_all(b"bad").unwrap();
+            writer.finish().unwrap();
+        }
+        let destination = dir.join("out");
+        let error = extract_archive(&archive, &destination).unwrap_err();
+        assert!(matches!(error, UpdateError::Archive(_)));
+        assert!(!dir.join("escaped").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

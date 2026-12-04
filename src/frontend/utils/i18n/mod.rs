@@ -554,6 +554,7 @@ define_text_keys! {
     VersionPublishedAt => "version_published_at",
     VersionInstall => "version_install",
     VersionRefresh => "version_refresh",
+    VersionForceRefresh => "version_force_refresh",
     VersionLoading => "version_loading",
     VersionEmpty => "version_empty",
     VersionNoAsset => "version_no_asset",

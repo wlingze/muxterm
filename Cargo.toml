@@ -50,6 +50,7 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 semver = "1"
 tar = "0.4"
 flate2 = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 sha2 = "0.11"
 hex = "0.4"
 # PTY：Unix 走 openpty，Windows 走 ConPTY。三平台共用同一套

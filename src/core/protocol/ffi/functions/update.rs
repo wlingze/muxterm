@@ -154,6 +154,48 @@ pub unsafe extern "C" fn muxterm_version_refresh_json(h: *mut MuxtermHandle) -> 
     .unwrap_or_else(|_| json_error("version refresh panic"))
 }
 
+/// 读取版本列表（异步）：缓存新鲜时不发网络请求。
+///
+/// # Safety
+/// `h` 是有效的 handle。
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_version_refresh_cached_json(h: *mut MuxtermHandle) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() {
+            return json_error("handle 为空");
+        }
+        let handle = &mut *h;
+        let started = handle.version_switcher.start_refresh_cached();
+        json_string(serde_json::json!({
+            "ok": true,
+            "started": started,
+            "status": handle.version_switcher.status_json(),
+        }))
+    }))
+    .unwrap_or_else(|_| json_error("version cached refresh panic"))
+}
+
+/// 强制刷新 GitHub releases 列表（异步）：绕过 TTL 与 ETag。
+///
+/// # Safety
+/// `h` 是有效的 handle。
+#[no_mangle]
+pub unsafe extern "C" fn muxterm_version_refresh_force_json(h: *mut MuxtermHandle) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        if h.is_null() {
+            return json_error("handle 为空");
+        }
+        let handle = &mut *h;
+        let started = handle.version_switcher.start_refresh_force();
+        json_string(serde_json::json!({
+            "ok": true,
+            "started": started,
+            "status": handle.version_switcher.status_json(),
+        }))
+    }))
+    .unwrap_or_else(|_| json_error("version force refresh panic"))
+}
+
 /// 安装指定版本（异步）。`version` 是 release tag，如 `v1.2.3`。
 ///
 /// # Safety
@@ -266,6 +308,8 @@ mod tests {
                 muxterm_version_status_json,
                 muxterm_version_usage_start_json,
                 muxterm_version_refresh_json,
+                muxterm_version_refresh_cached_json,
+                muxterm_version_refresh_force_json,
                 muxterm_version_restart_json,
                 muxterm_version_take_events_json,
             ] {
@@ -293,6 +337,8 @@ mod tests {
             "muxterm_version_status_json",
             "muxterm_version_usage_start_json",
             "muxterm_version_refresh_json",
+            "muxterm_version_refresh_cached_json",
+            "muxterm_version_refresh_force_json",
             "muxterm_version_install_json",
             "muxterm_version_restart_json",
             "muxterm_version_take_events_json",

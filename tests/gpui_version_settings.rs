@@ -70,6 +70,11 @@ fn status(phase: ClientVersionPhase) -> ClientVersionStatus {
                 | ClientVersionPhase::Extracting
                 | ClientVersionPhase::Installing
         ),
+        releases_cached_at: Some(1_767_000_000),
+        releases_stale: false,
+        releases_notice: None,
+        cache_label: Some("缓存于 5 分钟前".into()),
+        token_configured: false,
         releases: vec![
             release("v1.4.0", true, false, true, false),
             release("v1.3.1", false, true, true, false),
