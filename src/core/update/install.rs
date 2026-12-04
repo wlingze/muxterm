@@ -476,6 +476,9 @@ pub fn install_extracted_directory(
     let binary_name = platform::executable_name();
     let binary = find_extracted_binary(extracted, binary_name)
         .ok_or_else(|| UpdateError::MissingBinary(binary_name.into()))?;
+    // Windows 没有 POSIX 权限位；保留这个绑定只在 Unix 分支使用。
+    #[cfg(not(unix))]
+    let _ = &binary;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
