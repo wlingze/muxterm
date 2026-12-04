@@ -415,6 +415,143 @@ jobs:
           path: artifacts/*
           if-no-files-found: error
 
+  # ── macOS Intel app ───────────────────────────────────────────
+  build-macos-intel:
+    name: macOS Intel
+    if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
+    needs: [resolve-version, verify-unified]
+    runs-on: macos-15-intel
+    timeout-minutes: 45
+    env:
+      FS_VERSION: ${{ needs.resolve-version.outputs.fs_version }}
+      MUXTERM_BUILD_VERSION: ${{ needs.resolve-version.outputs.version }}
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      MACOSX_DEPLOYMENT_TARGET: '13.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          brew list tmux >/dev/null 2>&1 || brew install tmux
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/
+            target
+          key: release-macos-intel-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Run platform tests (macos)
+        run: bash scripts/test.sh run platform
+
+      - name: Build macOS app (GPUI)
+        run: ./scripts/build-gpui-macos.sh --release
+
+      - name: Verify binary and app dependencies
+        run: |
+          set -euo pipefail
+          APP=build/macos/Muxterm.app
+          # GPUI bundle 的可执行是 launcher 脚本，真正的 Mach-O 在 Resources 下
+          # （LaunchServices 不能给 CFBundleExecutable 传参数，见构建脚本头注释）。
+          LAUNCHER="$APP/Contents/MacOS/Muxterm"
+          BIN="$APP/Contents/Resources/muxterm"
+          test -x "$LAUNCHER"
+          test -x "$BIN"
+          test -f "$APP/Contents/Info.plist"
+          test -d "$APP/Contents/_CodeSignature"
+          plutil -lint "$APP/Contents/Info.plist"
+          codesign --verify --deep --strict --verbose=4 "$APP"
+          file "$BIN" | grep -E 'Mach-O 64-bit.*x86_64'
+          "$BIN" --version
+          DEPS="$(otool -L "$BIN" | tail -n +2)"
+          printf '%s\n' "$DEPS"
+          if [[ "$DEPS" == *libmuxterm.dylib* ]]; then
+            echo "ERROR: release app links libmuxterm.dylib instead of the static archive" >&2
+            exit 1
+          fi
+          if [[ "$DEPS" == *"/Users/runner"* || "$DEPS" == *"/home/runner"* || "$DEPS" == *muxterm-target* ]]; then
+            echo "ERROR: release app contains a build-machine dependency path" >&2
+            exit 1
+          fi
+
+      - name: Package DMG
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts build/macos/dmg-root
+          rm -rf build/macos/dmg-root/Muxterm.app
+          cp -R build/macos/Muxterm.app build/macos/dmg-root/Muxterm.app
+          # Provide the standard drag-to-install shortcut shown next to the app.
+          ln -sfn /Applications build/macos/dmg-root/Applications
+          DMG="artifacts/muxterm-macos-x86_64-${FS_VERSION}.dmg"
+          # GitHub macOS runner 上的 diskimages-helper 偶尔会卡住，hdiutil 报
+          # "Resource temporarily unavailable"(EAGAIN)：create 已成功、镜像可读，
+          # 但 verify 拿不到 helper 去识别格式。这是 runner 瞬时故障（
+          # actions/runner-images#12323 同类），重试即可，不能让它烧掉整次发布。
+          create_dmg() {
+            hdiutil create \
+              -volname Muxterm \
+              -srcfolder build/macos/dmg-root \
+              -ov \
+              -format UDZO \
+              "$DMG"
+          }
+          verify_dmg() {
+            hdiutil verify "$DMG"
+          }
+          retry() {
+            local attempts=3 delay=5
+            for attempt in $(seq 1 "$attempts"); do
+              if "$@"; then
+                return 0
+              fi
+              if [[ "$attempt" == "$attempts" ]]; then
+                echo "命令连续 ${attempts} 次失败: $*" >&2
+                return 1
+              fi
+              echo "第 ${attempt} 次失败，${delay}s 后重试: $*" >&2
+              sleep "$delay"
+            done
+          }
+          retry create_dmg
+          retry verify_dmg
+          # checksum 文件里只留文件名：留在 artifacts/ 目录下生成会把前缀写进
+          # 校验文件，用户下载后 `shasum -c` 会找不到文件。
+          ( cd artifacts && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256" )
+
+      - name: Verify DMG contents
+        run: |
+          set -euo pipefail
+          DMG="artifacts/muxterm-macos-x86_64-${FS_VERSION}.dmg"
+          MOUNT="$RUNNER_TEMP/muxterm-dmg"
+          mkdir -p "$MOUNT"
+          # attach 同样会被卡住的 helper 影响；用与打包步骤一致的有界重试。
+          for attempt in 1 2 3; do
+            if hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG"; then
+              break
+            fi
+            if [[ "$attempt" == 3 ]]; then
+              echo "hdiutil attach 连续 3 次失败" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+          trap 'hdiutil detach "$MOUNT" || true' EXIT
+          test -d "$MOUNT/Muxterm.app"
+          test -x "$MOUNT/Muxterm.app/Contents/MacOS/Muxterm"
+          test -x "$MOUNT/Muxterm.app/Contents/Resources/muxterm"
+          codesign --verify --deep --strict --verbose=4 "$MOUNT/Muxterm.app"
+          test "$(find "$MOUNT" -mindepth 1 -maxdepth 1 -name 'Muxterm.app' | wc -l | tr -d ' ')" = 1
+          # Finder needs an /Applications symlink for drag-to-install.
+          test -L "$MOUNT/Applications"
+          test "$(readlink "$MOUNT/Applications")" = "/Applications"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64
+          path: artifacts/*
+          if-no-files-found: error
+
   # ── Windows GPUI app ────────────────────────────────────────
   # ConPTY 提供本地 shell；本地 Herdr 走命名管道（`\\.\pipe\<name>`）；
   # tmux 在 Windows 上没有可执行文件，tmux（以及远端 Herdr）走 SSH 目标。
@@ -513,8 +650,9 @@ jobs:
         (needs.build-linux-cli.result == 'success' ||
          needs.build-linux.result == 'success' ||
          needs.build-macos.result == 'success' ||
+         needs.build-macos-intel.result == 'success' ||
          needs.build-windows.result == 'success')
-    needs: [resolve-version, verify-unified, build-linux-cli, build-linux, build-macos, build-windows]
+    needs: [resolve-version, verify-unified, build-linux-cli, build-linux, build-macos, build-macos-intel, build-windows]
     permissions:
       contents: write
     runs-on: ubuntu-latest
@@ -537,11 +675,12 @@ jobs:
           mkdir -p dist
           find release-assets -type f -exec cp {} dist/ \;
           ls -la dist/
-          # 发布必须带齐三个桌面产物（macOS / Linux / Windows），缺一个就失败：
-          # 某个平台构建失败时 publish 仍会因 always() 进入这里，不能静默发半个
-          # release。
+          # 发布必须带齐四个桌面产物（macOS arm64 / Intel、Linux、Windows），
+          # 缺一个就失败：某个平台构建失败时 publish 仍会因 always() 进入这里，
+          # 不能静默发半个 release，否则该平台的自更新会停在旧版本。
           for expected in \
             "muxterm-macos-arm64-${FS_VERSION}.dmg" \
+            "muxterm-macos-x86_64-${FS_VERSION}.dmg" \
             "muxterm-linux-x86_64-${FS_VERSION}.tar.gz" \
             "muxterm-windows-x86_64-${FS_VERSION}.zip"; do
             if [ ! -f "dist/$expected" ]; then
@@ -577,6 +716,7 @@ jobs:
             | Platform | Download | Notes |
             |----------|----------|-------|
             | macOS ARM64 (Apple silicon) | [muxterm-macos-arm64.dmg](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-macos-arm64.dmg) | DMG containing `Muxterm.app` (GPUI), macOS 13+ |
+            | macOS x86_64 (Intel) | [muxterm-macos-x86_64.dmg](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-macos-x86_64.dmg) | DMG containing `Muxterm.app` (GPUI), macOS 13+ |
             | Linux x86_64 | [muxterm-linux-x86_64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-linux-x86_64.tar.gz) | GPUI app, needs libxkbcommon / wayland (or X11) / fontconfig / a Vulkan driver / tmux |
             | Windows x86_64 | [muxterm-windows-x86_64.zip](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-windows-x86_64.zip) | GPUI app, Windows 10 1809+ (ConPTY); local Herdr via named pipe, tmux and Herdr over SSH to Linux |
             | Update manifest | [latest.json](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/latest.json) | Machine-readable metadata consumed by the built-in updater |

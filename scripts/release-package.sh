@@ -26,9 +26,11 @@ PRERELEASE="${PRERELEASE:-false}"
 SOURCE_SHA="${SOURCE_SHA:-}"
 
 MACOS_SRC="muxterm-macos-arm64-${FS_VERSION}.dmg"
+MACOS_INTEL_SRC="muxterm-macos-x86_64-${FS_VERSION}.dmg"
 LINUX_SRC="muxterm-linux-x86_64-${FS_VERSION}.tar.gz"
 WINDOWS_SRC="muxterm-windows-x86_64-${FS_VERSION}.zip"
 MACOS_STABLE="muxterm-macos-arm64.dmg"
+MACOS_INTEL_STABLE="muxterm-macos-x86_64.dmg"
 LINUX_STABLE="muxterm-linux-x86_64.tar.gz"
 WINDOWS_STABLE="muxterm-windows-x86_64.zip"
 
@@ -51,31 +53,22 @@ size_of() {
 # 稳定文件名（不含版本号）：更新清单与 /releases/latest/download 直达链接都靠它。
 cp "$DIST/$MACOS_SRC" "$DIST/$MACOS_STABLE"
 cp "$DIST/$MACOS_SRC.sha256" "$DIST/$MACOS_STABLE.sha256"
+cp "$DIST/$MACOS_INTEL_SRC" "$DIST/$MACOS_INTEL_STABLE"
+cp "$DIST/$MACOS_INTEL_SRC.sha256" "$DIST/$MACOS_INTEL_STABLE.sha256"
 cp "$DIST/$LINUX_SRC" "$DIST/$LINUX_STABLE"
 cp "$DIST/$LINUX_SRC.sha256" "$DIST/$LINUX_STABLE.sha256"
-# Windows 也在扫描表里，但当前客户端没有 Windows 自更新目标
-# （`core/update/platform.rs` 返回 None）；缺包时跳过，不阻断 macOS/Linux 发布。
-WINDOWS_JSON=""
-if [[ -f "$DIST/$WINDOWS_SRC" ]]; then
-  cp "$DIST/$WINDOWS_SRC" "$DIST/$WINDOWS_STABLE"
-  if [[ -f "$DIST/$WINDOWS_SRC.sha256" ]]; then
-    cp "$DIST/$WINDOWS_SRC.sha256" "$DIST/$WINDOWS_STABLE.sha256"
-  fi
-  windows_sha="$(sha256_of "$DIST/$WINDOWS_STABLE")"
-  windows_size="$(size_of "$DIST/$WINDOWS_STABLE")"
-  WINDOWS_JSON=",
-    \"windows-x86_64\": {
-      \"name\": \"${WINDOWS_STABLE}\",
-      \"url\": \"${WINDOWS_STABLE}\",
-      \"sha256\": \"${windows_sha}\",
-      \"size\": ${windows_size}
-    }"
-fi
+# Windows 从 2.x 起有自更新目标（`windows-x86_64`）；发布必须带 zip。
+cp "$DIST/$WINDOWS_SRC" "$DIST/$WINDOWS_STABLE"
+cp "$DIST/$WINDOWS_SRC.sha256" "$DIST/$WINDOWS_STABLE.sha256"
 
 macos_sha="$(sha256_of "$DIST/$MACOS_STABLE")"
+macos_intel_sha="$(sha256_of "$DIST/$MACOS_INTEL_STABLE")"
 linux_sha="$(sha256_of "$DIST/$LINUX_STABLE")"
+windows_sha="$(sha256_of "$DIST/$WINDOWS_STABLE")"
 macos_size="$(size_of "$DIST/$MACOS_STABLE")"
+macos_intel_size="$(size_of "$DIST/$MACOS_INTEL_STABLE")"
 linux_size="$(size_of "$DIST/$LINUX_STABLE")"
+windows_size="$(size_of "$DIST/$WINDOWS_STABLE")"
 prerelease_json=false
 [[ "$PRERELEASE" == "true" ]] && prerelease_json=true
 
@@ -94,12 +87,24 @@ cat > "$DIST/latest.json" <<EOF
       "sha256": "${macos_sha}",
       "size": ${macos_size}
     },
+    "macos-x86_64": {
+      "name": "${MACOS_INTEL_STABLE}",
+      "url": "${MACOS_INTEL_STABLE}",
+      "sha256": "${macos_intel_sha}",
+      "size": ${macos_intel_size}
+    },
     "linux-gui-x86_64": {
       "name": "${LINUX_STABLE}",
       "url": "${LINUX_STABLE}",
       "sha256": "${linux_sha}",
       "size": ${linux_size}
-    }${WINDOWS_JSON}
+    },
+    "windows-x86_64": {
+      "name": "${WINDOWS_STABLE}",
+      "url": "${WINDOWS_STABLE}",
+      "sha256": "${windows_sha}",
+      "size": ${windows_size}
+    }
   }
 }
 EOF

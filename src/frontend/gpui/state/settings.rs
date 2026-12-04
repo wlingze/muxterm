@@ -394,10 +394,22 @@ impl GpuiApp {
         }) {
             return;
         }
-        self.refresh_versions(cx);
+        let Some(pump) = self.pump.as_ref() else {
+            self.version_error = Some("Core is not connected".into());
+            cx.notify();
+            return;
+        };
+        match pump.client().version_refresh_cached() {
+            Ok(status) => {
+                self.apply_version_status(status);
+                self.version_error = None;
+            }
+            Err(error) => self.version_error = Some(error.to_string()),
+        }
+        cx.notify();
     }
 
-    /// 用户点「刷新」：重新拉 GitHub releases。
+    /// 用户点「刷新」：绕过 TTL 并带 ETag 重新拉 GitHub releases。
     pub fn refresh_versions(&mut self, cx: &mut Context<Self>) {
         let Some(pump) = self.pump.as_ref() else {
             self.version_error = Some("Core is not connected".into());
@@ -405,6 +417,23 @@ impl GpuiApp {
             return;
         };
         match pump.client().version_refresh() {
+            Ok(status) => {
+                self.apply_version_status(status);
+                self.version_error = None;
+            }
+            Err(error) => self.version_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
+    /// 用户点「强制刷新」：绕过 TTL 与 ETag，完整拉取。
+    pub fn force_refresh_versions(&mut self, cx: &mut Context<Self>) {
+        let Some(pump) = self.pump.as_ref() else {
+            self.version_error = Some("Core is not connected".into());
+            cx.notify();
+            return;
+        };
+        match pump.client().version_refresh_force() {
             Ok(status) => {
                 self.apply_version_status(status);
                 self.version_error = None;

@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn status_reports_an_absolute_download_url_for_relative_manifest_entries() {
-        // 只有两个正式发布平台有资产；其余平台（如 Linux ARM 开发容器）
+        // 只有正式发布平台有资产；其余平台（如 Linux ARM 开发容器）
         // 本就不该给出下载链接，直接跳过。
         let Some(key) = crate::update::platform::current_asset_key() else {
             return;
@@ -620,11 +620,17 @@ mod tests {
             crate::update::platform::MACOS_ARM64 => {
                 ("muxterm-macos-arm64.dmg", "muxterm-macos-arm64.dmg")
             }
+            crate::update::platform::MACOS_X86_64 => {
+                ("muxterm-macos-x86_64.dmg", "muxterm-macos-x86_64.dmg")
+            }
+            crate::update::platform::WINDOWS_X86_64 => {
+                ("muxterm-windows-x86_64.zip", "muxterm-windows-x86_64.zip")
+            }
             crate::update::platform::LINUX_GUI_X86_64 => (
                 "muxterm-gtk-linux-x86_64.tar.gz",
                 "muxterm-gtk-linux-x86_64.tar.gz",
             ),
-            other => panic!("测试只覆盖两个正式发布平台，实际 key={other}"),
+            other => panic!("实际 key={other}"),
         };
         let manifest_json = format!(
             r#"{{"version":"v9.9.9","assets":{{"{key}":{{"name":"{name}","url":"{url}","sha256":"aa"}}}}}}"#

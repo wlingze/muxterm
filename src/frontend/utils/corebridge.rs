@@ -675,13 +675,23 @@ pub struct ClientVersionStatus {
     #[serde(default)]
     pub releases: Vec<ClientReleaseInfo>,
     #[serde(default)]
+    pub releases_cached_at: Option<i64>,
+    #[serde(default)]
+    pub releases_stale: bool,
+    #[serde(default)]
+    pub releases_notice: Option<String>,
+    #[serde(default)]
+    pub cache_label: Option<String>,
+    #[serde(default)]
+    pub token_configured: bool,
+    #[serde(default)]
     pub usage: Vec<ClientVersionUsage>,
 }
 
 impl Default for ClientVersionStatus {
     fn default() -> Self {
         Self {
-            supported: cfg!(all(target_os = "linux", target_arch = "x86_64")),
+            supported: crate::update::platform::current_spec().is_some(),
             current_version: crate::update::BUILD_VERSION.to_string(),
             installed_version: None,
             latest_version: None,
@@ -693,6 +703,11 @@ impl Default for ClientVersionStatus {
             restart_command: None,
             busy: false,
             releases: Vec::new(),
+            releases_cached_at: None,
+            releases_stale: false,
+            releases_notice: None,
+            cache_label: None,
+            token_configured: false,
             usage: Vec::new(),
         }
     }
@@ -1905,10 +1920,26 @@ impl CoreBridge {
         Ok(serde_json::from_value(value["status"].clone())?)
     }
 
-    /// 刷新 GitHub releases 列表（异步）。
+    /// 刷新 GitHub releases 列表（异步）：绕过 TTL，带 ETag 条件请求。
     pub fn version_refresh(&self) -> anyhow::Result<ClientVersionStatus> {
         let value = Self::discovery_json(|| unsafe {
             ffi::muxterm_version_refresh_json(self.handle.as_ptr())
+        })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 读取版本列表（异步）：缓存新鲜时不发网络请求。
+    pub fn version_refresh_cached(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_refresh_cached_json(self.handle.as_ptr())
+        })?;
+        Ok(serde_json::from_value(value["status"].clone())?)
+    }
+
+    /// 强制刷新 GitHub releases 列表（异步）：绕过缓存与 ETag。
+    pub fn version_refresh_force(&self) -> anyhow::Result<ClientVersionStatus> {
+        let value = Self::discovery_json(|| unsafe {
+            ffi::muxterm_version_refresh_force_json(self.handle.as_ptr())
         })?;
         Ok(serde_json::from_value(value["status"].clone())?)
     }

@@ -28,6 +28,16 @@ pub(super) fn version_section(
         .and_then(|status| status.latest_version.clone())
         .unwrap_or_default();
     let supported = status.map(|status| status.supported).unwrap_or(true);
+    let cache_notice = status.and_then(|status| {
+        match (
+            status.releases_notice.as_deref(),
+            status.cache_label.as_deref(),
+        ) {
+            (Some(notice), Some(label)) => Some(format!("{notice} · {label}")),
+            (notice, label) => notice.or(label).map(str::to_string),
+        }
+    });
+    let cache_stale = status.is_some_and(|status| status.releases_stale);
 
     let header = div()
         .flex()
@@ -67,17 +77,42 @@ pub(super) fn version_section(
                             .text_color(theme.danger)
                             .child(tr(TextKey::VersionUnsupported)),
                     )
-                }),
+                })
+                .children(cache_notice.map(|notice| {
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(if cache_stale {
+                            theme.warning
+                        } else {
+                            theme.muted
+                        })
+                        .child(notice)
+                })),
         )
-        .child(plain_button(
-            "settings-version-refresh",
-            tr(TextKey::VersionRefresh),
-            false,
-            !busy,
-            theme,
-            cx,
-            |app, cx| app.refresh_versions(cx),
-        ));
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(plain_button(
+                    "settings-version-refresh",
+                    tr(TextKey::VersionRefresh),
+                    false,
+                    !busy,
+                    theme,
+                    cx,
+                    |app, cx| app.refresh_versions(cx),
+                ))
+                .child(plain_button(
+                    "settings-version-refresh-force",
+                    tr(TextKey::VersionForceRefresh),
+                    false,
+                    !busy,
+                    theme,
+                    cx,
+                    |app, cx| app.force_refresh_versions(cx),
+                )),
+        );
 
     let rows = status
         .map(|status| release_rows(status, selected.as_deref(), theme, cx))
