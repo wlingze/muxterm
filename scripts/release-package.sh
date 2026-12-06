@@ -29,10 +29,12 @@ MACOS_SRC="muxterm-macos-arm64-${FS_VERSION}.dmg"
 MACOS_INTEL_SRC="muxterm-macos-x86_64-${FS_VERSION}.dmg"
 LINUX_SRC="muxterm-linux-x86_64-${FS_VERSION}.tar.gz"
 WINDOWS_SRC="muxterm-windows-x86_64-${FS_VERSION}.zip"
+WINDOWS_SETUP_SRC="muxterm-windows-x86_64-setup-${FS_VERSION}.exe"
 MACOS_STABLE="muxterm-macos-arm64.dmg"
 MACOS_INTEL_STABLE="muxterm-macos-x86_64.dmg"
 LINUX_STABLE="muxterm-linux-x86_64.tar.gz"
 WINDOWS_STABLE="muxterm-windows-x86_64.zip"
+WINDOWS_SETUP_STABLE="muxterm-windows-x86_64-setup.exe"
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -60,6 +62,14 @@ cp "$DIST/$LINUX_SRC.sha256" "$DIST/$LINUX_STABLE.sha256"
 # Windows 从 2.x 起有自更新目标（`windows-x86_64`）；发布必须带 zip。
 cp "$DIST/$WINDOWS_SRC" "$DIST/$WINDOWS_STABLE"
 cp "$DIST/$WINDOWS_SRC.sha256" "$DIST/$WINDOWS_STABLE.sha256"
+# Windows 安装包（Inno Setup）走稳定文件名；缺失时 warn，由发布 job 的
+# expected 列表决定是否阻断（本地 alpha 只跑部分平台时可没有安装包）。
+if [ -f "$DIST/$WINDOWS_SETUP_SRC" ]; then
+  cp "$DIST/$WINDOWS_SETUP_SRC" "$DIST/$WINDOWS_SETUP_STABLE"
+  sha256_of "$DIST/$WINDOWS_SETUP_STABLE" > "$DIST/$WINDOWS_SETUP_STABLE.sha256"
+else
+  echo "WARN: 未找到 $WINDOWS_SETUP_SRC，本次发布不含 Windows 安装包" >&2
+fi
 
 macos_sha="$(sha256_of "$DIST/$MACOS_STABLE")"
 macos_intel_sha="$(sha256_of "$DIST/$MACOS_INTEL_STABLE")"
