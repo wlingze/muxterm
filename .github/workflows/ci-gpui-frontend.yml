@@ -29,6 +29,8 @@ on:
       - "scripts/build-gpui-macos.sh"
       - "scripts/build-gpui-linux.sh"
       - "scripts/build-gpui-windows.sh"
+      - "scripts/build-installer-windows.sh"
+      - "installer/**"
       - "scripts/build-common.sh"
       - "scripts/test.sh"
       - "scripts/ci/**"
@@ -201,6 +203,17 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           powershell -NoProfile -Command "Compress-Archive -Path 'build/windows/*' -DestinationPath 'dist/muxterm-windows-x86_64.zip' -Force"
+
+      - name: Build Windows installer (Inno Setup)
+        if: matrix.name == 'windows'
+        run: ./scripts/build-installer-windows.sh
+
+      - name: Stage Windows installer
+        if: matrix.name == 'windows'
+        run: |
+          set -euo pipefail
+          cp build/windows/muxterm-windows-x86_64-setup.exe dist/
+          cp build/windows/muxterm-windows-x86_64-setup.exe.sha256 dist/
 
       - name: Upload platform artifact
         uses: actions/upload-artifact@v4
