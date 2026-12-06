@@ -801,7 +801,7 @@ impl TmuxClient {
             .tmux_bin
             .clone()
             .unwrap_or_else(crate::executable::resolve_tmux_binary);
-        let mut cmd = tokio::process::Command::new(&bin);
+        let mut cmd = crate::os::tokio_command(&bin);
         let argv = build_argv(&config);
         for a in &argv {
             cmd.arg(a);

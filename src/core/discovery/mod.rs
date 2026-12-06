@@ -36,7 +36,7 @@ pub struct FsEntry {
 /// 执行 `tmux -L <socket> list-sessions -F '...'`，解析 TSV 输出。
 /// 不建立 tmux -CC 控制连接，只是一次性 exec。
 pub fn list_local_tmux_sessions(socket: Option<&str>) -> Vec<TmuxSessionInfo> {
-    let mut cmd = std::process::Command::new(crate::executable::resolve_tmux_binary());
+    let mut cmd = crate::os::command(crate::executable::resolve_tmux_binary());
     if let Some(s) = socket {
         cmd.args(["-L", s]);
     }
@@ -62,7 +62,7 @@ pub fn create_local_tmux_session(
     session: &str,
     directory: &str,
 ) -> anyhow::Result<()> {
-    let mut cmd = std::process::Command::new(crate::executable::resolve_tmux_binary());
+    let mut cmd = crate::os::command(crate::executable::resolve_tmux_binary());
     if let Some(socket) = socket {
         cmd.args(["-L", socket]);
     }
@@ -115,10 +115,9 @@ fn run_ssh_discovery_command(
     timeout: std::time::Duration,
 ) -> anyhow::Result<(i32, String)> {
     // 短命令：ssh Command + stdout，禁止 PTY（-tt 会灌 MOTD/提示符）。
-    use std::process::Command;
     use std::time::Instant;
 
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::os::command(program);
     cmd.args(args);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

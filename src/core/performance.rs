@@ -245,7 +245,7 @@ fn capture() -> std::io::Result<()> {
         if sequence >= 3 {
             let _ = std::fs::remove_file(dir.join(format!("sample-{}.txt", sequence - 3)));
         }
-        let mut child = Command::new("/usr/bin/sample")
+        let mut child = crate::os::command("/usr/bin/sample")
             .args([
                 std::process::id().to_string(),
                 "1".into(),

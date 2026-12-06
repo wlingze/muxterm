@@ -49,12 +49,8 @@ pub fn terminate_process(pid: i32, how: Terminate) -> std::io::Result<()> {
 /// 子进程等价于关闭 pane，先 graceful 再 fallback 反而会留下半死的 shell。
 #[cfg(windows)]
 pub fn terminate_process(pid: i32, _how: Terminate) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    /// `CREATE_NO_WINDOW`：不要让 taskkill 闪一个黑框。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("taskkill")
+    let output = command("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()?;
     if output.status.success() {
         return Ok(());
@@ -130,6 +126,43 @@ pub fn paste_dir() -> PathBuf {
     }
 }
 
+/// Windows：创建子进程时不要分配控制台窗口的标志。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// 创建外部命令的唯一入口。
+///
+/// Windows 上 GUI 子系统进程没有控制台；直接 `Command::new` 启动 ssh、
+/// powershell 等 console 程序会让系统给子进程新分配一个黑色窗口。所有生产
+/// 代码都经由这里构造命令，统一加 `CREATE_NO_WINDOW`。Unix 上是原样返回。
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new(program)
+    }
+}
+
+/// [`command`] 的 tokio 版本（异步子进程同样不能弹窗）。
+pub fn tokio_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    #[cfg(windows)]
+    {
+        let mut command = tokio::process::Command::new(program);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        tokio::process::Command::new(program)
+    }
+}
+
 /// 默认 shell：Unix `$SHELL` → `/bin/sh`；Windows `%COMSPEC%` → `cmd.exe`。
 pub fn default_shell() -> String {
     #[cfg(windows)]
@@ -163,9 +196,9 @@ pub fn has_gui_session() -> bool {
 
 /// 没有子命令时默认开窗口吗？
 ///
-/// - Windows：默认开窗口。双击 exe 时系统会给 console 子系统的进程新分配一个
-///   控制台，所以 `is_terminal()` 在这里恒为 true，分辨不出「双击」和「cmd 里跑」；
-///   而 Windows 本来也没有 tmux，TUI 只是备用前端（`muxterm tui`）。
+/// - Windows：默认开窗口。发布版是 GUI 子系统，双击不会分配控制台；
+///   Windows 本来也没有 tmux，TUI 只是备用前端（`muxterm tui`）。
+///   从终端启动时 `attach_console` 会按需补上标准句柄，这里仍然直接开窗口。
 /// - Linux：双击/桌面启动没有终端（`is_terminal()` 为 false）才开窗口，
 ///   终端里敲 `muxterm` 仍然是 TUI。
 /// - macOS：`.app` 自己会传 `gui`，命令行保持 TUI。
@@ -185,8 +218,199 @@ pub fn prefers_gui_when_no_subcommand() -> bool {
     }
 }
 
-/// 断开控制台（Windows）。双击 console 子系统的 exe 时系统会分配一个黑框，
-/// 转去开窗口前后要把它收掉，否则窗口旁边一直挂着控制台。
+/// 连接父进程控制台（Windows GUI 子系统）。
+///
+/// exe 用 GUI 子系统发布，双击时不会弹黑框；但从 cmd/PowerShell 启动时
+/// 也拿不到标准句柄，`--version`、CLI 子命令和 TUI 会没有输出/输入。这里
+/// 只在当前进程没有控制台、且 stdout/stderr 没有被重定向时连接父控制台。
+/// 管道/文件重定向保持原样，不会把输出抢回控制台。
+#[cfg(windows)]
+pub fn attach_console() {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const ATTACH_PARENT_PROCESS: Dword = 0xFFFF_FFFF;
+    const STD_INPUT_HANDLE: Dword = -10i32 as Dword;
+    const STD_OUTPUT_HANDLE: Dword = -11i32 as Dword;
+    const STD_ERROR_HANDLE: Dword = -12i32 as Dword;
+    const GENERIC_READ: Dword = 0x8000_0000;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const FILE_SHARE_READ: Dword = 0x0000_0001;
+    const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+    const OPEN_EXISTING: Dword = 3;
+    const FILE_TYPE_UNKNOWN: Dword = 0;
+    const FILE_TYPE_DISK: Dword = 1;
+    const FILE_TYPE_PIPE: Dword = 3;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: Dword) -> Bool;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: Dword,
+            share_mode: Dword,
+            security_attributes: *const c_void,
+            creation_disposition: Dword,
+            flags_and_attributes: Dword,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetConsoleMode(console_handle: Handle, mode: *mut Dword) -> Bool;
+        fn GetFileType(file: Handle) -> Dword;
+        fn GetStdHandle(std_handle: Dword) -> Handle;
+        fn SetStdHandle(std_handle: Dword, handle: Handle) -> Bool;
+    }
+
+    fn is_console(handle: Handle) -> bool {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut mode = 0u32;
+        // SAFETY: handle 来自 GetStdHandle；函数只读 handle 并写 mode。
+        unsafe { GetConsoleMode(handle, &mut mode) != 0 }
+    }
+
+    fn is_missing(handle: Handle) -> bool {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return true;
+        }
+        // SAFETY: handle 来自 GetStdHandle；GetFileType 只读 handle。
+        unsafe { GetFileType(handle) == FILE_TYPE_UNKNOWN }
+    }
+
+    fn is_redirected(handle: Handle) -> bool {
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        // SAFETY: handle 来自 GetStdHandle；GetFileType 只读 handle。
+        matches!(
+            unsafe { GetFileType(handle) },
+            FILE_TYPE_DISK | FILE_TYPE_PIPE
+        )
+    }
+
+    let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if is_console(stdout) || is_console(stderr) || is_redirected(stdout) || is_redirected(stderr) {
+        return;
+    }
+    // SAFETY: ATTACH_PARENT_PROCESS 不需要额外参数；没有父控制台时失败，
+    // 这正是双击启动的预期结果。
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+
+    let open = |name: &str| -> Handle {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: wide 以 NUL 结尾；句柄只在本进程生命周期内使用。
+        unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            )
+        }
+    };
+
+    let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if is_missing(stdin) {
+        let handle = open("CONIN$");
+        if !is_missing(handle) {
+            unsafe { SetStdHandle(STD_INPUT_HANDLE, handle) };
+        }
+    }
+    let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+    if is_missing(stdout) {
+        let handle = open("CONOUT$");
+        if !is_missing(handle) {
+            unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) };
+        }
+    }
+    let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if is_missing(stderr) {
+        let handle = open("CONOUT$");
+        if !is_missing(handle) {
+            unsafe { SetStdHandle(STD_ERROR_HANDLE, handle) };
+        }
+    }
+}
+
+/// 非 Windows：没有需要连接的控制台。
+#[cfg(not(windows))]
+pub fn attach_console() {}
+
+/// 启动失败时报告错误。
+///
+/// GUI 子系统双击启动没有 stderr；只写 eprintln 用户什么都看不到。
+/// Windows 上只有 stderr 不可用时才弹 MessageBox，命令行/重定向保持文本输出。
+pub fn report_fatal_error(message: &str) {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::io::Write;
+        use std::ptr;
+
+        type Handle = *mut c_void;
+        type Dword = u32;
+        const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+        const STD_ERROR_HANDLE: Dword = -12i32 as Dword;
+        const FILE_TYPE_UNKNOWN: Dword = 0;
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetFileType(file: Handle) -> Dword;
+            fn GetStdHandle(std_handle: Dword) -> Handle;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBoxW(
+                window: Handle,
+                text: *const u16,
+                caption: *const u16,
+                box_type: u32,
+            ) -> i32;
+        }
+
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+        let usable = !stderr.is_null()
+            && stderr != INVALID_HANDLE_VALUE
+            && unsafe { GetFileType(stderr) } != FILE_TYPE_UNKNOWN;
+        if usable {
+            let _ = writeln!(std::io::stderr(), "{message}");
+            return;
+        }
+
+        let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+        let caption: Vec<u16> = "Muxterm".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: 两个字符串都以 NUL 结尾，窗口句柄用 null（无父窗口）。
+        unsafe {
+            MessageBoxW(
+                ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
+}
+
+/// 断开控制台（Windows）。从 cmd/PowerShell 启动后转去开窗口时收掉连接，
+/// 否则窗口旁边一直挂着控制台。双击启动本来就没有控制台，这里是空操作。
 pub fn detach_console() {
     #[cfg(windows)]
     {
@@ -243,7 +467,7 @@ pub fn local_port_snapshot() -> std::io::Result<LocalPortSnapshot> {
 /// 跑一个只读命令，返回 stdout。命令不存在或非零退出都算错误。
 #[cfg(unix)]
 fn run_quiet(program: &str, args: &[&str]) -> std::io::Result<String> {
-    let output = std::process::Command::new(program).args(args).output()?;
+    let output = command(program).args(args).output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
             "{program} exited with {}: {}",
@@ -299,13 +523,7 @@ fn windows_port_snapshot() -> std::io::Result<LocalPortSnapshot> {
 
 #[cfg(windows)]
 fn run_quiet_windows(program: &str, args: &[&str]) -> std::io::Result<String> {
-    use std::os::windows::process::CommandExt;
-    /// `CREATE_NO_WINDOW`：不要在用户屏幕上闪控制台窗口。
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new(program)
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
+    let output = command(program).args(args).output()?;
     if !output.status.success() {
         return Err(std::io::Error::other(format!(
             "{program} exited with {}",

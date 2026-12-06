@@ -2,7 +2,6 @@
 
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::Path;
-use std::process::Command;
 
 use crate::transport::{TransportError, TransportResult};
 
@@ -77,7 +76,7 @@ pub(crate) fn resolve_browser_host(alias: &str, config: Option<&Path>) -> Transp
         return Err(TransportError::message("SSH target alias is empty"));
     }
     // 由系统 OpenSSH 处理 Include / Match / HostName；不要另写一套连接语义。
-    let mut command = Command::new("ssh");
+    let mut command = crate::os::command("ssh");
     command.arg("-G");
     if let Some(config) = config {
         command.arg("-F").arg(config);

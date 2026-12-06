@@ -4,7 +4,7 @@
 //! `TargetConnection::open_channel(UnixSocket)`，不再直接启动该 forward。
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,7 @@ pub fn start_herdr_ssh_forward(
     let remote_client = client_socket_path_from_api(remote_api);
     let _ = std::fs::remove_file(&local_api);
     let _ = std::fs::remove_file(&local_client);
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::os::command("ssh");
     cmd.args([
         "-nNT",
         "-o",

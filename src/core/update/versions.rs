@@ -139,7 +139,7 @@ pub struct ProcessLauncher;
 
 impl RestartLauncher for ProcessLauncher {
     fn launch(&self, command: &RestartCommand) -> Result<(), ReleaseError> {
-        std::process::Command::new(&command.program)
+        crate::os::command(&command.program)
             .args(&command.args)
             .spawn()
             .map(|_| ())

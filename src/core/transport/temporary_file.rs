@@ -101,7 +101,7 @@ fn ssh_run(
         .enable_all()
         .build()?;
     runtime.block_on(async {
-        let mut child = tokio::process::Command::new(program)
+        let mut child = crate::os::tokio_command(program)
             .args(args)
             .stdin(if stdin_bytes.is_some() {
                 Stdio::piped()

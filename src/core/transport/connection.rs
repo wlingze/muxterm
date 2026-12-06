@@ -6,8 +6,6 @@ use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(any(windows, test))]
-use std::process::Command;
 #[cfg(windows)]
 use std::process::{Child, Stdio};
 use std::sync::Arc;
@@ -167,7 +165,7 @@ impl TargetConnection for Connect {
                 );
             }
             let remote_command = build_remote_exec_command(&argv, None, &env)?;
-            let mut command = std::process::Command::new("ssh");
+            let mut command = crate::os::command("ssh");
             command.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
             if let Some(config) = std::env::var_os("MUXTERM_SSH_CONFIG_PATH") {
                 command.arg("-F").arg(config);
@@ -175,7 +173,7 @@ impl TargetConnection for Connect {
             command.arg(&self.target).arg("--").arg(remote_command);
             command
         } else {
-            let mut command = std::process::Command::new(program);
+            let mut command = crate::os::command(program);
             command.args(&argv[1..]);
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
@@ -259,7 +257,7 @@ impl SshTcpPortForward {
             let local_port = listener.local_addr()?.port();
             drop(listener);
 
-            let mut command = std::process::Command::new("ssh");
+            let mut command = crate::os::command("ssh");
             command.args([
                 "-nNT",
                 "-o",
@@ -751,7 +749,7 @@ impl SshTcpSocketForward {
         remote_path: &str,
         port: u16,
     ) -> anyhow::Result<(std::net::TcpStream, Self)> {
-        let mut command = Command::new("ssh");
+        let mut command = crate::os::command("ssh");
         // Windows 没有 control master，别传 ControlMaster/ControlPath。
         command.args([
             "-nNT",
@@ -826,7 +824,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ssh_forward_failure_preserves_stderr_and_exit_status() {
-        let mut command = Command::new("sh");
+        let mut command = crate::os::command("sh");
         command.args(["-c", "printf 'forward bind failed' >&2; exit 42"]);
         let error = SshUnixSocketForward::start_command(
             "test-alias",

@@ -90,7 +90,7 @@ fn local_herdr_socket_for(session: &str) -> String {
 ///
 /// 只在 Windows 上调用；Herdr 未运行或输出不可解析时返回 None，由调用方兜底。
 fn herdr_status_socket(session: &str) -> Option<String> {
-    let mut command = std::process::Command::new("herdr");
+    let mut command = crate::os::command("herdr");
     if !session.is_empty() && session != "default" {
         command.arg("--session").arg(session);
     }
