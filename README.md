@@ -94,6 +94,7 @@ GTK4 前端（历史实现）另需 `libgtk-4-dev libvte-2.91-gtk4-dev libssl-de
 | `muxterm-macos-arm64.dmg` | macOS ARM64 | DMG containing `Muxterm.app`（GPUI） | macOS 13+ |
 | `muxterm-linux-x86_64.tar.gz` | Linux x86_64 | GPUI app + `.desktop` + 图标 | glibc, libxkbcommon, libwayland-client（或 libX11）, fontconfig, Vulkan 驱动, tmux |
 | `muxterm-windows-x86_64.zip` | Windows x86_64 | `muxterm.exe` + 图标 | Windows 10 1809+（ConPTY）/ 11；本地 shell 走 ConPTY，远程走 SSH |
+| `muxterm-windows-x86_64-setup.exe` | Windows x86_64 | Inno Setup 安装包（自选目录、卸载清理） | 同上；默认按用户安装，可选管理员模式 |
 
 每个产物附带 `.sha256` 校验文件；Release 同时发布 `latest.json`（内置更新读取的清单）。
 资产文件名同时保留带版本号的一份（如 `muxterm-macos-arm64-v1.2.3.dmg`）。
@@ -103,6 +104,11 @@ GTK4 前端（历史实现）另需 `libgtk-4-dev libvte-2.91-gtk4-dev libssl-de
 - macOS ARM64：[`muxterm-macos-arm64.dmg`](https://github.com/wlingze/muxterm/releases/latest/download/muxterm-macos-arm64.dmg)
 - Linux x86_64：[`muxterm-linux-x86_64.tar.gz`](https://github.com/wlingze/muxterm/releases/latest/download/muxterm-linux-x86_64.tar.gz)
 - Windows x86_64：[`muxterm-windows-x86_64.zip`](https://github.com/wlingze/muxterm/releases/latest/download/muxterm-windows-x86_64.zip)
+- Windows 安装包：[`muxterm-windows-x86_64-setup.exe`](https://github.com/wlingze/muxterm/releases/latest/download/muxterm-windows-x86_64-setup.exe)
+
+Windows 发布版是 GUI 子系统程序：双击不弹控制台；所有子进程（ssh、tmux、
+herdr、更新器等）以 `CREATE_NO_WINDOW` 启动。从终端运行 CLI/TUI 时按需连接
+父控制台，详见 [`docs/WINDOWS-INSTALL.md`](docs/WINDOWS-INSTALL.md)。
 
 macOS 发布包使用 ad-hoc 签名，未经过 Apple 公证；首次启动若被 Gatekeeper 拦截，
 请在 **系统设置 → 隐私与安全性** 允许该应用。Linux 包在 ubuntu-latest 上构建；
@@ -147,6 +153,7 @@ workflow 注入，本地构建回退 `Cargo.toml` 版本号。
 | `scripts/build-gpui-macos.sh [--release]` | macOS GPUI `Muxterm.app`（发布前端） |
 | `scripts/build-gpui-linux.sh [--release]` | Linux GPUI 二进制 + `.desktop` + 图标 |
 | `scripts/build-gpui-windows.sh [--release]` | Windows GPUI `muxterm.exe`（Git Bash） |
+| `scripts/build-installer-windows.sh` | Windows 安装包 `muxterm-windows-x86_64-setup.exe`（Inno Setup 6.3+） |
 | `scripts/build-linux.sh [--release]` | Linux GTK4 桌面前端（历史实现） |
 | `scripts/build-tui.sh [--release]` | 纯终端 TUI（CI / 无头，跨平台） |
 | `scripts/build-cli.sh [--release]` | C ABI 库 + CLI 二进制 |

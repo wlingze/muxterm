@@ -747,6 +747,8 @@ Project / discovery 行用 Core 记账的 attach 频率排序（`attach-history.
 # Windows（Git Bash / MSYS）
 ./scripts/build-gpui-windows.sh --release
 ./build/windows/muxterm.exe gpui
+# 安装包（Inno Setup 6.3+，默认输出到 build/windows/）
+./scripts/build-installer-windows.sh
 ```
 
 三平台统一门禁（不依赖 tmux / herdr，可在任意平台跑）：
@@ -778,10 +780,10 @@ GPUI 的 CI 分两段：先跑一次**统一测试**，通过后**并行**跑三
 | `gpui-unified` | `ubuntu-latest` | `setup-gpui-linux.sh` → `run gpui-cross`（统一门禁） |
 | `gpui-platform (macos)` | `macos-latest` | `run platform` + `run gpui`（完整套件）→ `build-gpui-macos.sh` → `.app` zip |
 | `gpui-platform (linux)` | `ubuntu-latest` | `run platform` + `run gpui-cross` → `build-gpui-linux.sh` → tar.gz |
-| `gpui-platform (windows)` | `windows-latest` | `run platform` + `run gpui-cross` → `build-gpui-windows.sh` → zip |
+| `gpui-platform (windows)` | `windows-latest` | `run platform` + `run gpui-cross` → `build-gpui-windows.sh` → `build-installer-windows.sh` → zip + setup.exe |
 | `release / Linux GPUI` | `ubuntu-latest` | `muxterm-linux-x86_64-<ver>.tar.gz`（bin + `.desktop` + PNG + README + sha256） |
 | `release / macOS ARM` | `macos-latest` | `muxterm-macos-arm64-<ver>.dmg`（内含 GPUI `Muxterm.app`） |
-| `release / Windows GPUI` | `windows-latest` | `muxterm-windows-x86_64-<ver>.zip`（exe + PNG + README + sha256） |
+| `release / Windows GPUI` | `windows-latest` | `muxterm-windows-x86_64-<ver>.zip`（exe + PNG + README + sha256）+ `muxterm-windows-x86_64-setup.exe`（Inno Setup） |
 
 `release.yml` 与 CI 同一形状：`resolve-version` → `verify-unified`
 （`run gpui-cross`）→ 三个平台 job 并行（各自先跑 `run platform`，再构建产物）→
