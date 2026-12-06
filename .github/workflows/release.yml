@@ -593,6 +593,15 @@ jobs:
           powershell -NoProfile -Command \
             "(Get-Item build/windows/muxterm.exe).Length"
 
+      - name: Build Windows installer (Inno Setup)
+        run: ./scripts/build-installer-windows.sh
+
+      - name: Verify installer
+        run: |
+          set -euo pipefail
+          test -f "build/windows/muxterm-windows-x86_64-setup-${FS_VERSION}.exe"
+          test -f "build/windows/muxterm-windows-x86_64-setup-${FS_VERSION}.exe.sha256"
+
       - name: Package
         run: |
           set -euo pipefail
@@ -629,6 +638,8 @@ jobs:
             "Compress-Archive -Path 'staging/*' -DestinationPath 'artifacts/${ARCHIVE_NAME}'"
           # 同上：校验文件里不能带 artifacts/ 前缀。
           ( cd artifacts && sha256sum "${ARCHIVE_NAME}" > "${ARCHIVE_NAME}.sha256" )
+          cp "build/windows/muxterm-windows-x86_64-setup-${FS_VERSION}.exe" artifacts/
+          cp "build/windows/muxterm-windows-x86_64-setup-${FS_VERSION}.exe.sha256" artifacts/
 
       - uses: actions/upload-artifact@v4
         with:
@@ -682,7 +693,8 @@ jobs:
             "muxterm-macos-arm64-${FS_VERSION}.dmg" \
             "muxterm-macos-x86_64-${FS_VERSION}.dmg" \
             "muxterm-linux-x86_64-${FS_VERSION}.tar.gz" \
-            "muxterm-windows-x86_64-${FS_VERSION}.zip"; do
+            "muxterm-windows-x86_64-${FS_VERSION}.zip" \
+            "muxterm-windows-x86_64-setup-${FS_VERSION}.exe"; do
             if [ ! -f "dist/$expected" ]; then
               echo "ERROR: 缺少发布产物 $expected" >&2
               exit 1
@@ -719,6 +731,7 @@ jobs:
             | macOS x86_64 (Intel) | [muxterm-macos-x86_64.dmg](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-macos-x86_64.dmg) | DMG containing `Muxterm.app` (GPUI), macOS 13+ |
             | Linux x86_64 | [muxterm-linux-x86_64.tar.gz](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-linux-x86_64.tar.gz) | GPUI app, needs libxkbcommon / wayland (or X11) / fontconfig / a Vulkan driver / tmux |
             | Windows x86_64 | [muxterm-windows-x86_64.zip](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-windows-x86_64.zip) | GPUI app, Windows 10 1809+ (ConPTY); local Herdr via named pipe, tmux and Herdr over SSH to Linux |
+            | Windows x86_64 installer | [muxterm-windows-x86_64-setup.exe](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/muxterm-windows-x86_64-setup.exe) | Inno Setup installer; selectable install directory; per-user by default, optional elevation; uninstaller cleans app files and offers to remove config/cache |
             | Update manifest | [latest.json](https://github.com/${{ github.repository }}/releases/download/${{ needs.resolve-version.outputs.version }}/latest.json) | Machine-readable metadata consumed by the built-in updater |
 
             Channel: `${{ needs.resolve-version.outputs.channel }}`（stable / beta / prerelease）.
