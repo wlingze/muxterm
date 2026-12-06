@@ -8,7 +8,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::process::Command;
 
 /// 查询目标：本地 tmux 或 SSH 远程 tmux。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -92,14 +91,14 @@ impl StatusSnapshot {
 /// 执行一条只读 tmux 命令并返回 stdout。
 pub fn run_tmux(cfg: &StatusQueryConfig, args: &[&str]) -> Result<String> {
     let output = if let Some(alias) = &cfg.ssh_alias {
-        let mut cmd = Command::new("ssh");
+        let mut cmd = crate::os::command("ssh");
         cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]);
         cmd.arg(alias);
         cmd.arg("--");
         cmd.arg(build_remote_tmux_command(cfg, args));
         cmd.output()
     } else {
-        let mut cmd = Command::new("tmux");
+        let mut cmd = crate::os::command("tmux");
         if let Some(sock) = &cfg.socket {
             cmd.args(["-L", sock]);
         }
@@ -532,10 +531,10 @@ status-justify centre
     #[test]
     fn fetch_snapshot_reads_real_tmux() {
         let socket = format!("muxterm-test-status-{}", std::process::id());
-        let _ = Command::new("tmux")
+        let _ = crate::os::command("tmux")
             .args(["-L", &socket, "kill-server"])
             .output();
-        let started = Command::new("tmux")
+        let started = crate::os::command("tmux")
             .args(["-L", &socket, "new-session", "-d", "-s", "foo", "sleep 30"])
             .status();
         if started.is_err() {
@@ -551,7 +550,7 @@ status-justify centre
         assert!(snap.position == "top" || snap.position == "bottom");
         assert!(!snap.windows.is_empty());
         // session 级自定义颜色必须覆盖 global 默认（green → black）。
-        let _ = Command::new("tmux")
+        let _ = crate::os::command("tmux")
             .args([
                 "-L",
                 &socket,
@@ -568,7 +567,7 @@ status-justify centre
             "session 级 status-style 应生效: {}",
             snap_custom.status_style
         );
-        let _ = Command::new("tmux")
+        let _ = crate::os::command("tmux")
             .args(["-L", &socket, "kill-server"])
             .output();
     }

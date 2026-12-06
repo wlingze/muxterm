@@ -46,7 +46,7 @@ struct ForwardProcess {
 /// 生产入口：扫描 `/tmp`，使用真实 `ps` 与进程存活判断。
 pub(crate) fn sweep_orphans(root: &Path) -> SweepReport {
     let uid = unsafe { libc::getuid() };
-    let ps_output = match std::process::Command::new("ps")
+    let ps_output = match crate::os::command("ps")
         .args(["-ww", "-axo", "uid=,pid=,ppid=,stat=,comm=,args="])
         .output()
     {
@@ -339,7 +339,7 @@ fn is_zombie(pid: u32) -> bool {
 
 #[cfg(target_os = "macos")]
 fn is_zombie(pid: u32) -> bool {
-    std::process::Command::new("ps")
+    crate::os::command("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .output()
         .ok()

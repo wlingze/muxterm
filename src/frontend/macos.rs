@@ -36,7 +36,7 @@ pub fn launch_app_bundle(
         if !binary.exists() {
             anyhow::bail!("Muxterm.app 缺少可执行文件: {}", binary.display());
         }
-        let mut cmd = std::process::Command::new(&binary);
+        let mut cmd = crate::os::command(&binary);
         if debug {
             cmd.arg("--debug");
         }
@@ -61,7 +61,7 @@ pub fn launch_app_bundle(
         return Ok(());
     }
 
-    let mut cmd = std::process::Command::new("/usr/bin/open");
+    let mut cmd = crate::os::command("/usr/bin/open");
     match &app_path {
         Some(p) => {
             cmd.arg(p);

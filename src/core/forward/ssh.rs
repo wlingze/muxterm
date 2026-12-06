@@ -100,7 +100,7 @@ pub(crate) struct SshUnixSocketForward {
 
 impl SshUnixSocketForward {
     pub(crate) fn start(alias: &str, remote_path: &Path) -> Result<Self> {
-        Self::start_command(alias, remote_path, Command::new("ssh"))
+        Self::start_command(alias, remote_path, crate::os::command("ssh"))
     }
 
     /// 测试入口：允许注入假的 ssh 命令。参数仍按真实 ssh 的参数拼装。
@@ -145,7 +145,7 @@ impl SshUnixSocketForward {
     #[cfg(test)]
     pub(crate) fn start_test_forward(remote_path: &Path) -> Result<Self> {
         Self::spawn_with("test-alias", remote_path, |local_path| {
-            let mut command = Command::new("sh");
+            let mut command = crate::os::command("sh");
             command.arg0(FORWARD_PROCESS_TAG);
             command.args(["-c", "printf ready > \"$1\"; exec sleep 60", "muxterm-sshd"]);
             command.arg(local_path);

@@ -166,7 +166,7 @@ pub(super) fn show(
         let alias = alias.clone();
         std::thread::spawn(move || {
             let args = ssh_probe_args(&alias, 2);
-            let status = std::process::Command::new("ssh")
+            let status = crate::os::command("ssh")
                 .args(&args)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

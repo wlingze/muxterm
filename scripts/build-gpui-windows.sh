@@ -43,4 +43,10 @@ else
 fi
 
 echo "==> done: $OUT_DIR/muxterm.exe"
-"$OUT_DIR/muxterm.exe" --version || true
+echo "==> smoke: --version"
+VERSION_OUT="$("$OUT_DIR/muxterm.exe" --version)"
+printf '%s\n' "$VERSION_OUT"
+if [[ -z "$VERSION_OUT" ]]; then
+  echo "ERROR: muxterm.exe --version 没有输出（GUI 子系统的控制台连接失败？）" >&2
+  exit 1
+fi

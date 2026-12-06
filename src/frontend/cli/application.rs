@@ -352,7 +352,6 @@ pub fn run() -> anyhow::Result<()> {
     {
         #[cfg(feature = "gpui")]
         {
-            crate::os::detach_console();
             return run_gpui_inner(cli.socket, cli.session);
         }
     }
@@ -443,6 +442,9 @@ fn run_tui_inner(socket: Option<String>, session: Option<String>) -> anyhow::Res
 fn run_gpui_inner(socket: Option<String>, session: Option<String>) -> anyhow::Result<()> {
     #[cfg(feature = "gpui")]
     {
+        // 从终端启动时 `main` 可能连上了父控制台；开窗前断开，别让窗口旁边
+        // 一直挂着控制台。双击启动没有控制台，这里是空操作。
+        crate::os::detach_console();
         tracing::info!(target = "muxterm", "muxterm 启动（GPUI）");
         if let Some(ref name) = session {
             if socket.is_none() {

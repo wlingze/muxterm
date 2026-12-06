@@ -5,7 +5,6 @@
 //! 层，与 `ssh … tmux list-sessions` 同类，不是 Runtime）。
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::projects::{TargetRuntime, TargetTransport};
@@ -230,7 +229,7 @@ pub(crate) fn discover_local_herdr_namespaces(config_dir: Option<&Path>) -> Vec<
 /// 端点字符串原样返回：Unix 是 socket 路径，Windows 是命名管道名（或
 /// `\\.\pipe\...`），连接侧由 [`crate::ipc::endpoint_from_raw`] 解释。
 fn herdr_session_list_running() -> Vec<(String, String)> {
-    let output = std::process::Command::new("herdr")
+    let output = crate::os::command("herdr")
         .args(["session", "list", "--json"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -475,7 +474,7 @@ fn ssh_run(
     remote_cmd: &str,
     timeout: Duration,
 ) -> Option<String> {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = crate::os::command("ssh");
     cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=2"]);
     if let Some(cfg) = ssh_config_path {
         cmd.args(["-F", cfg]);

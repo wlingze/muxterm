@@ -840,7 +840,7 @@ fn with_mounted_dmg<T>(
     let _ = fs::remove_dir_all(&mount);
     fs::create_dir_all(&mount)?;
 
-    let attach = std::process::Command::new("hdiutil")
+    let attach = crate::os::command("hdiutil")
         .args(["attach", "-nobrowse", "-readonly", "-mountpoint"])
         .arg(&mount)
         .arg(dmg)
@@ -854,7 +854,7 @@ fn with_mounted_dmg<T>(
     }
 
     let result = work(&mount);
-    let _ = std::process::Command::new("hdiutil")
+    let _ = crate::os::command("hdiutil")
         .args(["detach", "-force"])
         .arg(&mount)
         .output();

@@ -364,7 +364,7 @@ fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
 
 #[cfg(not(target_os = "linux"))]
 fn ps_column(pid: u32, column: &str) -> Option<String> {
-    let output = std::process::Command::new("ps")
+    let output = crate::os::command("ps")
         .args(["-ww", "-o", &format!("{column}="), "-p", &pid.to_string()])
         .output()
         .ok()?;
