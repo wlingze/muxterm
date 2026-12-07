@@ -568,6 +568,14 @@ impl ClientUpdateStatus {
     pub fn needs_restart(&self) -> bool {
         self.restart_required || self.phase == ClientUpdatePhase::Installed
     }
+
+    /// 后台任务（检查 / 安装）是否正在进行：轮询要跑密一点。
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.phase,
+            ClientUpdatePhase::Checking | ClientUpdatePhase::Installing
+        )
+    }
 }
 
 /// 设置页版本切换阶段。
