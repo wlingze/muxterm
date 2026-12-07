@@ -302,6 +302,12 @@ pub struct GpuiApp {
     pub(crate) settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest,
     /// 设置页「版本」区块：Core 汇报的列表 / 进度 / 错误。
     pub(crate) version_status: Option<crate::frontend::utils::corebridge::ClientVersionStatus>,
+    /// 更新状态快照（自动检查的触发点就是它被轮询）。
+    pub(crate) update_status: Option<crate::frontend::utils::corebridge::ClientUpdateStatus>,
+    /// 上次轮询更新状态的时间。
+    update_polled_at: Option<std::time::Instant>,
+    /// 用户点过「Check for Updates…」，结果落地时要写进浮层。
+    update_requested: bool,
     pub(crate) version_selected: Option<String>,
     pub(crate) version_error: Option<String>,
     pub(crate) version_restart_deferred: bool,
@@ -492,6 +498,9 @@ impl GpuiApp {
             settings_open: false,
             settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest::default(),
             version_status: None,
+            update_status: None,
+            update_polled_at: None,
+            update_requested: false,
             version_selected: None,
             version_error: None,
             version_restart_deferred: false,
@@ -1037,6 +1046,8 @@ impl GpuiApp {
         clock.stage("attention");
         dirty |= self.refresh_ports_if_due();
         clock.stage("ports");
+        dirty |= self.poll_updates_if_due();
+        clock.stage("updates");
         dirty |= self.poll_image_paste();
         if self.settings_open {
             dirty |= self.poll_versions();
@@ -1507,6 +1518,9 @@ impl GpuiApp {
             settings_open: false,
             settings_manifest: crate::frontend::gpui::model::settings::SettingsManifest::default(),
             version_status: None,
+            update_status: None,
+            update_polled_at: None,
+            update_requested: false,
             version_selected: None,
             version_error: None,
             version_restart_deferred: false,
@@ -2472,34 +2486,65 @@ impl GpuiApp {
         let Some(pump) = self.pump.as_ref() else {
             return false;
         };
-        let message = match pump.client().update_check() {
-            Ok(status) => {
-                use crate::frontend::utils::corebridge::ClientUpdatePhase;
-                match status.phase {
-                    ClientUpdatePhase::Available => match status.version {
-                        Some(version) => format!("Update available: {version}"),
-                        None => "Update available".to_string(),
-                    },
-                    ClientUpdatePhase::UpToDate => {
-                        format!("Muxterm {} is up to date", status.current_version)
-                    }
-                    ClientUpdatePhase::Installed => {
-                        "Update installed; restart to apply".to_string()
-                    }
-                    ClientUpdatePhase::Failed => status
-                        .message
-                        .unwrap_or_else(|| "Update check failed".to_string()),
-                    _ => status
-                        .message
-                        .unwrap_or_else(|| "Update check finished".to_string()),
-                }
-            }
+        // 检查是异步的：这里只发起请求，结果由 `poll_updates_if_due` 采纳。
+        // 连点被 Core 合并时（`started=false`）也照样打开浮层，让用户看到
+        // 上一次的结果而不是「点了没反应」。
+        let started = pump.client().update_check();
+        let message = match started {
+            Ok(status) => update_message(&status),
             Err(error) => format!("Update check failed: {error}"),
         };
+        self.update_requested = true;
+        // 下一拍立刻读一次状态，别等 60 秒的轮询间隔。
+        self.update_polled_at = None;
         self.info = Some(crate::frontend::utils::corebridge::ClientBuildInfo::load());
         self.info_status = Some(message);
         cx.notify();
         true
+    }
+
+    /// 后台轮询更新状态（检查慢时 100ms，空闲 60 秒）。
+    ///
+    /// 自动检查由 Core 的 `maybe_auto_check` 驱动，触发点就是这次 poll：
+    /// 没有轮询，`[update] auto_check` 永远是死的。
+    pub fn poll_updates_if_due(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let busy = self
+            .update_status
+            .as_ref()
+            .is_some_and(|status| status.is_busy());
+        let interval = if busy {
+            std::time::Duration::from_millis(100)
+        } else {
+            std::time::Duration::from_secs(60)
+        };
+        if self
+            .update_polled_at
+            .is_some_and(|last| now.duration_since(last) < interval)
+        {
+            return false;
+        }
+        let Some(pump) = self.pump.as_ref() else {
+            return false;
+        };
+        self.update_polled_at = Some(now);
+        let previous = self.update_status.clone();
+        let status = match pump.client().update_status() {
+            Ok(status) => status,
+            Err(error) => {
+                tracing::debug!(target = "muxterm::update", %error, "更新状态轮询失败");
+                return false;
+            }
+        };
+        let changed = previous.as_ref() != Some(&status);
+        let was_checking = previous.as_ref().is_some_and(|status| status.is_busy());
+        self.update_status = Some(status.clone());
+        // 用户点过菜单：结果落地时把消息写进浮层。
+        if changed && was_checking && self.update_requested {
+            self.update_requested = false;
+            self.info_status = Some(update_message(&status));
+        }
+        changed
     }
 
     /// Cmd-C / Edit → Copy：把选区写进系统剪贴板。
@@ -6044,6 +6089,29 @@ pub(crate) fn theme_from_snapshot(
         fallback: Vec::new(),
     });
     Theme::from_config(snapshot.resolved_theme.as_ref(), &font)
+}
+
+/// 更新状态 → 浮层里的一行可读结果。
+fn update_message(status: &crate::frontend::utils::corebridge::ClientUpdateStatus) -> String {
+    use crate::frontend::utils::corebridge::ClientUpdatePhase;
+    match status.phase {
+        ClientUpdatePhase::Available => match status.version.clone() {
+            Some(version) => format!("Update available: {version}"),
+            None => "Update available".to_string(),
+        },
+        ClientUpdatePhase::UpToDate => {
+            format!("Muxterm {} is up to date", status.current_version)
+        }
+        ClientUpdatePhase::Installed => "Update installed; restart to apply".to_string(),
+        ClientUpdatePhase::Failed => status
+            .message
+            .clone()
+            .unwrap_or_else(|| "Update check failed".to_string()),
+        _ => status
+            .message
+            .clone()
+            .unwrap_or_else(|| "Update check finished".to_string()),
+    }
 }
 
 /// 从 `TextSystem` 量出真实的等宽格子尺寸。
