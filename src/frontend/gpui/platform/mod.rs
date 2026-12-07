@@ -29,8 +29,10 @@ pub mod macos_keys;
 /// 诊断：导出本进程所有线程的当前状态（卡顿现场取样）。
 ///
 /// Linux 读 `/proc/self/task/*`：线程名、调度状态、内核等待点（wchan）
-/// 和当前系统调用。主线程卡在 `read`/`poll`/`futex` 时能从日志看出来。
-/// 其它平台返回空，调用方只记耗时。
+/// 和当前系统调用。macOS 走 `proc_pidinfo`：先列线程，再逐个读
+/// `proc_threadinfo`（线程名、运行状态、睡眠时间、CPU 占用）。两者都能在
+/// 主线程卡住时给出「谁在等」；没有这层，macOS 上的卡顿日志只有一行心跳，
+/// 现场无法复现也排不掉。其它平台返回空，调用方只记耗时。
 pub fn thread_states() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
@@ -60,10 +62,83 @@ pub fn thread_states() -> Vec<String> {
         }
         rows
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_thread_states()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
+}
+
+/// `sys/proc_info.h` 的 `PROC_PIDLISTTHREADS`（libc 没导出）。
+#[cfg(target_os = "macos")]
+const PROC_PIDLISTTHREADS: libc::c_int = 6;
+
+/// `sys/proc_info.h` 的线程运行状态。
+#[cfg(target_os = "macos")]
+fn thread_run_state(state: i32) -> &'static str {
+    match state {
+        1 => "running",
+        2 => "stopped",
+        3 => "waiting",
+        4 => "uninterruptible",
+        5 => "halted",
+        _ => "?",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_thread_states() -> Vec<String> {
+    let pid = std::process::id() as libc::c_int;
+    let mut tids = vec![0u64; 512];
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDLISTTHREADS,
+            0,
+            tids.as_mut_ptr() as *mut libc::c_void,
+            (tids.len() * std::mem::size_of::<u64>()) as libc::c_int,
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    let count = (written as usize / std::mem::size_of::<u64>()).min(tids.len());
+    tids.truncate(count);
+
+    let mut rows = Vec::with_capacity(tids.len());
+    for tid in tids {
+        let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTHREADINFO,
+                tid,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        if read < size {
+            continue;
+        }
+        let name = info
+            .pth_name
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .map(|byte| *byte as u8 as char)
+            .collect::<String>();
+        rows.push(format!(
+            "tid={tid} comm={name} state={} sleep_s={} cpu_permille={} priority={}",
+            thread_run_state(info.pth_run_state),
+            info.pth_sleep_time,
+            info.pth_cpu_usage,
+            info.pth_curpri,
+        ));
+    }
+    rows
 }
 
 /// 仅主终端的真实窗口调用；不能用 NSApp.keyWindow（Apply 时它是设置窗口）。
@@ -591,6 +666,24 @@ mod tests {
             assert!(label.contains(primary_label()), "实际: {label}");
         }
         assert_eq!(format_shortcut(&[], "T"), "T");
+    }
+
+    /// 卡顿现场取样必须在每个平台都拿得到东西：macOS 曾经返回空，
+    /// 用户日志里只有一行「pump stalled」，没有任何线程状态可查。
+    #[test]
+    fn thread_states_are_available_on_supported_platforms() {
+        let rows = thread_states();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            eprintln!("thread_states: {} 行", rows.len());
+            for row in rows.iter().take(3) {
+                eprintln!("  {row}");
+            }
+            assert!(!rows.is_empty(), "至少要能列出本进程的线程");
+            assert!(
+                rows.iter().any(|row| row.starts_with("tid=")),
+                "每行必须带线程 id: {rows:?}"
+            );
+        }
     }
 
     #[test]
