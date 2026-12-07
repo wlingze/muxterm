@@ -20,6 +20,12 @@ use crate::workspace::WorkspacePool;
 use crate::workspace::WorkspaceSpec;
 use crate::workspace::{TemplateRegistry, WorkspaceTemplate};
 
+/// 启动路径（`muxterm_new_connect`）等到打开完成的上限。
+///
+/// 这个调用发生在 gpui 建窗口之前：没有上限时，一个卡住的 PTY/子进程
+/// 能吃掉整个启动（macOS 表现为 Dock 图标在跳、窗口永远不出现）。
+const LEGACY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 use super::super::callbacks::FfiCallbacks;
 use super::support::{cstr_opt, json_string, MuxtermHandle};
 
@@ -176,9 +182,27 @@ fn legacy_new_handle(
         legacy.scrollback_lines,
         move |_| Ok(runtime),
     );
-    let Ok(workspace) = rt.block_on(fut) else {
-        return ptr::null_mut();
-    };
+    // 启动路径在 gpui 主线程上同步等：没有超时就是一个永远不出现的窗口。
+    // 超时后返回空 handle，前端弹可读错误而不是「双击没反应」。
+    let workspace =
+        match rt.block_on(async { tokio::time::timeout(LEGACY_CONNECT_TIMEOUT, fut).await }) {
+            Ok(Ok(workspace)) => workspace,
+            Ok(Err(error)) => {
+                tracing::error!(
+                    target = "muxterm::ffi",
+                    "legacy workspace connect failed: {error:#}"
+                );
+                return ptr::null_mut();
+            }
+            Err(_) => {
+                tracing::error!(
+                    target = "muxterm::ffi",
+                    timeout_ms = LEGACY_CONNECT_TIMEOUT.as_millis() as u64,
+                    "legacy workspace connect timed out；启动路径不能无限等 PTY/子进程"
+                );
+                return ptr::null_mut();
+            }
+        };
     if let Some((cols, rows)) = legacy.client_size {
         let _ = workspace.execute(Task::ResizeClient { cols, rows });
     }
