@@ -220,7 +220,7 @@ fn report_excerpt(report: &str) -> String {
 fn capture() -> std::io::Result<()> {
     use std::io::Read;
     use std::os::unix::fs::DirBuilderExt;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     use std::sync::OnceLock;
     use std::time::{SystemTime, UNIX_EPOCH};
     static DIRECTORY: OnceLock<std::path::PathBuf> = OnceLock::new();

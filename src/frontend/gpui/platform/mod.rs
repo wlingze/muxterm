@@ -124,6 +124,53 @@ pub const fn os() -> DesktopOs {
 
 /// 窗口标题栏配置。
 ///
+/// 启动失败时给用户看的可见提示。
+///
+/// macOS 的 `.app` 由 LaunchServices 启动，stderr 被丢弃：没有弹窗时用户
+/// 只会看到「双击没反应 / 一进来就卡住」。这里在退出前弹一个可读错误框，
+/// 同时仍然写一行日志（`--log-file` 里能查）。
+///
+/// 只有致命启动失败才走这里，不是通用弹窗接口。
+#[allow(unexpected_cfgs)] // objc 的宏内部引用 `cargo-clippy` cfg（见文件头）
+pub fn report_startup_failure(message: &str) {
+    tracing::error!(target = "muxterm", "启动失败: {message}");
+    #[cfg(target_os = "macos")]
+    {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+
+        /// Rust `&str` → `NSString`（+0 之后由 alert 持有）。
+        unsafe fn nsstring(text: &str) -> *mut Object {
+            let raw = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+            let allocated: *mut Object = msg_send![class!(NSString), alloc];
+            msg_send![allocated, initWithUTF8String: raw.as_ptr()]
+        }
+
+        // SAFETY: 全部是 AppKit 的常规同步调用，字符串参数都以 NUL 结尾。
+        unsafe {
+            // 没有这一步 `NSAlert` 也拿不到运行环境（`main` 还没进 gpui）。
+            let _app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let alert: *mut Object = msg_send![class!(NSAlert), new];
+            if !alert.is_null() {
+                let title = nsstring("Muxterm 启动失败");
+                let detail = nsstring(message);
+                let _: () = msg_send![alert, setMessageText: title];
+                let _: () = msg_send![alert, setInformativeText: detail];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: nsstring("退出")];
+                let _: () = msg_send![alert, runModal];
+                let _: () = msg_send![alert, release];
+                let _: () = msg_send![title, release];
+                let _: () = msg_send![detail, release];
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
+}
+
 /// macOS：`appears_transparent: true` 让 gpui 用
 /// `NSFullSizeContentView + titlebarAppearsTransparent + titleVisibility=hidden`，
 /// 系统只剩三个 traffic lights 浮在内容上，标题文字由前端自绘（见

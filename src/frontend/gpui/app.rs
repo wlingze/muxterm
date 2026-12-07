@@ -21,7 +21,17 @@ use crate::frontend::gpui::chrome::status_bar::STATUS_BAR_HEIGHT;
 /// 进入 gpui 前端。
 pub fn run(socket: Option<String>, session: Option<String>) -> anyhow::Result<()> {
     let connect_socket = socket.clone();
-    let client = connect(socket, session)?;
+    // 打开 Workspace 会 spawn PTY / 子进程，Core 侧有 20s 上限；失败时
+    // 这里必须给出可见提示，否则 macOS 上双击就只是「没反应」。
+    let client = match connect(socket, session) {
+        Ok(client) => client,
+        Err(error) => {
+            crate::frontend::gpui::platform::report_startup_failure(&format!(
+                "无法打开终端会话：{error:#}\n\n检查 `[pane] default_command` / `$SHELL` 是否可执行。"
+            ));
+            return Err(error);
+        }
+    };
     if let Err(error) = client.version_usage_start() {
         tracing::warn!(target = "muxterm", "版本使用记录启动失败: {error}");
     }
