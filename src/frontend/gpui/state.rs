@@ -51,6 +51,49 @@ const SLOW_STAGE_MS: u64 = 200;
 /// 心跳停超过这个值就认为 UI 线程卡住。
 const STALL_AFTER_MS: u64 = 3_000;
 
+/// 一拍内各阶段的耗时。
+///
+/// 只在某个阶段超过 [`SLOW_STAGE_MS`] 时把「阶段名 + 毫秒」记进日志：
+/// 只记总时长查不到是谁慢，`sample` 又只有真机复现时才有。
+#[derive(Debug, Default)]
+struct StageClock {
+    last: Option<std::time::Instant>,
+    slow: Vec<(&'static str, u64)>,
+}
+
+impl StageClock {
+    fn new() -> Self {
+        Self {
+            last: Some(std::time::Instant::now()),
+            slow: Vec::new(),
+        }
+    }
+
+    /// 记一段：`stage("poll")` 表示「从上次记到现在」是 `poll` 的耗时。
+    fn stage(&mut self, name: &'static str) {
+        let now = std::time::Instant::now();
+        let elapsed = self
+            .last
+            .map(|last| now.saturating_duration_since(last))
+            .unwrap_or_default();
+        self.last = Some(now);
+        let ms = elapsed.as_millis() as u64;
+        if ms >= SLOW_STAGE_MS {
+            self.slow.push((name, ms));
+        }
+    }
+
+    /// 把慢阶段写进日志；没慢阶段时什么都不做。
+    fn report(self) {
+        if self.slow.is_empty() {
+            return;
+        }
+        for (stage, ms) in self.slow {
+            tracing::warn!(target = "muxterm::pump", stage, ms, "pump stage slow");
+        }
+    }
+}
+
 /// 一个已打开 pane 的常驻 Surface key。
 type SurfaceKey = (String, u32);
 
@@ -921,24 +964,21 @@ impl GpuiApp {
     pub fn pump_once(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
         let mut settings_result = None;
+        let mut clock = StageClock::new();
         if let Some(pump) = self.pump.as_ref() {
-            let poll_started = std::time::Instant::now();
             let events = pump.poll_into_with_events(&mut self.store);
-            let poll_ms = poll_started.elapsed().as_millis() as u64;
+            clock.stage("poll");
             dirty |= events.iter().any(|event| event.event.is_topology());
             // `commands` 与 `pump` 是不同字段，借用互不冲突。
-            let flush_started = std::time::Instant::now();
             let report = self.commands.flush(pump.client());
-            let flush_ms = flush_started.elapsed().as_millis() as u64;
-            if poll_ms >= SLOW_STAGE_MS || flush_ms >= SLOW_STAGE_MS {
-                tracing::warn!(
+            clock.stage("flush");
+            if !self.commands.is_empty() || report.deferred > 0 {
+                tracing::trace!(
                     target = "muxterm::pump",
-                    poll_ms,
-                    flush_ms,
                     commands = report.codes.len(),
                     deferred = report.deferred,
                     events = events.len(),
-                    "pump stage slow"
+                    "pump stage trace"
                 );
             }
             if !self.commands.is_empty() {
@@ -984,22 +1024,31 @@ impl GpuiApp {
         }
         dirty |= self.reconcile_closed_panes();
         dirty |= self.reconcile_workspace_lifecycle(cx);
+        clock.stage("reconcile");
         dirty |= self.poll_panel_operations(cx);
         dirty |= self.adopt_opened_project_identities();
         dirty |= self.drop_tombstoned_workspaces(cx);
+        clock.stage("panel");
         dirty |= self.apply_pending_config();
+        clock.stage("config");
         dirty |= self.refresh_status_snapshot_if_due();
+        clock.stage("status");
         dirty |= self.refresh_attention_if_due();
+        clock.stage("attention");
         dirty |= self.refresh_ports_if_due();
+        clock.stage("ports");
         dirty |= self.poll_image_paste();
         if self.settings_open {
             dirty |= self.poll_versions();
         }
+        clock.stage("versions");
         // 焦点跟着 Core 的 active pane 走：切 tab、分屏、Cmd-[ / Cmd-] 之后
         // 键盘输入必须落在屏幕上真正活动的那个 pane 里，否则用户看到的是
         // 「切了 / 分了但光标不见了、打字没反应」。
         dirty |= self.sync_focused_pane();
+        clock.stage("focus");
         dirty |= self.drain_render_events();
+        clock.stage("render-events");
         // OSC 52：pane 里的 pi 之类应用把「选中即复制」发成转义序列。
         // 每拍扫一遍全部 Surface：应用写完剪贴板后可能不再输出，不能等
         // 它的下一条事件才处理。隐藏 tab 也照收（切回来就是最新）。
@@ -1011,9 +1060,12 @@ impl GpuiApp {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
         }
         self.poll_session_clipboard(cx);
+        clock.stage("clipboard");
         self.qwerty_labels = !cx.keyboard_layout().id().to_lowercase().contains("colemak");
         self.sync_native_shortcuts();
         self.sync_menu_state();
+        clock.stage("menu");
+        clock.report();
         let _ = cx;
         dirty
     }
@@ -6056,7 +6108,8 @@ fn start_pump_watchdog() {
                 tracing::warn!(
                     target = "muxterm::pump",
                     stalled_ms = now.saturating_sub(beat),
-                    "pump stalled: UI thread is not making progress"
+                    pid = std::process::id(),
+                    "pump stalled: UI thread is not making progress；要全栈就去跑 `sample <pid> 3 -file /tmp/muxterm-stall.txt`"
                 );
                 for row in crate::frontend::gpui::platform::thread_states() {
                     tracing::warn!(target = "muxterm::pump", thread = %row, "pump stalled thread state");
