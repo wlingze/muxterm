@@ -1382,6 +1382,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// tar.gz 安装布局（`<root>/muxterm` + `VERSION`）是 Linux 的产物：
+    /// macOS 走 DMG 的 `.app` bundle，`restart_command` 找的是
+    /// `Contents/MacOS/Muxterm`。这些断言只在非 macOS 上成立。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn installs_selected_version_and_reports_progress() {
         let root = temp_root("install");
@@ -1423,7 +1427,7 @@ mod tests {
     fn checksum_mismatch_keeps_the_current_install() {
         let root = temp_root("checksum");
         std::fs::write(root.join("muxterm"), b"old").unwrap();
-        std::fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        crate::update::install::write_version_marker(&root, "v1.0.0").unwrap();
         let mut transport = FakeTransport::new("v2.0.0", b"new");
         transport.checksum = "00".repeat(32);
         let mut service = service(
@@ -1455,11 +1459,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// tar.gz 安装布局（`<root>/muxterm` + `VERSION`）是 Linux 的产物：
+    /// macOS 走 DMG 的 `.app` bundle，`restart_command` 找的是
+    /// `Contents/MacOS/Muxterm`。这些断言只在非 macOS 上成立。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn restart_failure_rolls_back_to_the_previous_version() {
         let root = temp_root("restart");
         std::fs::write(root.join("muxterm"), b"old").unwrap();
-        std::fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        crate::update::install::write_version_marker(&root, "v1.0.0").unwrap();
         let transport = Arc::new(FakeTransport::new("v2.0.0", b"new"));
         let launcher = Arc::new(FakeLauncher {
             fail: true,
@@ -1488,11 +1496,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// tar.gz 安装布局（`<root>/muxterm` + `VERSION`）是 Linux 的产物：
+    /// macOS 走 DMG 的 `.app` bundle，`restart_command` 找的是
+    /// `Contents/MacOS/Muxterm`。这些断言只在非 macOS 上成立。
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn restart_failure_after_reopen_uses_the_persisted_backup() {
         let root = temp_root("restart-reopen");
         std::fs::write(root.join("muxterm"), b"old").unwrap();
-        std::fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        crate::update::install::write_version_marker(&root, "v1.0.0").unwrap();
         let transport = Arc::new(FakeTransport::new("v2.0.0", b"new"));
         let mut service = service(
             transport,
