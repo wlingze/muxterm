@@ -85,14 +85,172 @@ enum PaneProcess {
     },
 }
 
+/// pane 写端的落地点：本地 PTY 的 master 写端，或 SSH/传输层的字节 channel。
+trait PaneSink: Send {
+    fn write_chunk(&mut self, data: &[u8]) -> std::io::Result<()>;
+    /// 传输层 channel 的 resize 必须在写线程上做（读线程可能正持有 channel 锁）。
+    fn resize_pty(&mut self, _cols: u16, _rows: u16) -> bool {
+        true
+    }
+}
+
+struct LocalSink {
+    writer: Box<dyn Write + Send>,
+}
+
+impl PaneSink for LocalSink {
+    fn write_chunk(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.writer.write_all(data)?;
+        self.writer.flush()
+    }
+}
+
+struct ChannelSink {
+    channel: Arc<Mutex<Box<dyn ByteChannel>>>,
+}
+
+impl PaneSink for ChannelSink {
+    fn write_chunk(&mut self, data: &[u8]) -> std::io::Result<()> {
+        let mut channel = self
+            .channel
+            .lock()
+            .map_err(|_| std::io::Error::other("channel lock poisoned"))?;
+        let mut written = 0;
+        while written < data.len() {
+            let size = channel
+                .write(&data[written..])
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if size == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "target channel write returned zero",
+                ));
+            }
+            written += size;
+        }
+        Ok(())
+    }
+
+    fn resize_pty(&mut self, cols: u16, rows: u16) -> bool {
+        self.channel
+            .lock()
+            .map(|mut channel| channel.resize(cols, rows).is_ok())
+            .unwrap_or(false)
+    }
+}
+
+/// 写入命令：与 resize 共用一个队列，保证「先写后 resize」的顺序不变。
+enum WriteCommand {
+    Bytes(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// 一个 pane 的写端：调用方只入队，真正的 `write(2)` 在专用线程上。
+///
+/// 旧实现是 `thread::spawn(..).join()`，等于在调用线程（gpui 主线程，经 FFI）
+/// 上同步等 `write(2)`。pane 里的 TUI 进入 raw 模式后不再读 stdin，tty 输入
+/// 队列一满就永远等下去 —— 整个窗口无响应，只能杀进程。
+struct PaneWriter {
+    tx: std::sync::mpsc::SyncSender<WriteCommand>,
+    /// 已入队但还没写完的字节数；用来给「不读 stdin 的程序」设上限。
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    /// 已经因为队列满丢过数据（只记一次 WARN，避免刷屏）。
+    dropped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PaneWriter {
+    /// 单 pane 允许积压的上限。超过说明对端根本没在读，丢掉比卡死好。
+    const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+    /// 队列消息上限（每条是按键/粘贴块）。
+    const MAX_QUEUED_CHUNKS: usize = 1_024;
+
+    fn spawn(thread_name: &str, sink: Box<dyn PaneSink>) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<WriteCommand>(Self::MAX_QUEUED_CHUNKS);
+        let queued = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_queued = Arc::clone(&queued);
+        let spawned = std::thread::Builder::new()
+            .name(thread_name.to_string())
+            .spawn(move || {
+                let mut sink = sink;
+                while let Ok(command) = rx.recv() {
+                    match command {
+                        WriteCommand::Bytes(data) => {
+                            let result = sink.write_chunk(&data);
+                            worker_queued
+                                .fetch_sub(data.len(), std::sync::atomic::Ordering::AcqRel);
+                            if let Err(error) = result {
+                                tracing::warn!(
+                                    target = "muxterm::shell",
+                                    %error,
+                                    "pane 写入失败，写线程退出"
+                                );
+                                break;
+                            }
+                        }
+                        WriteCommand::Resize { cols, rows } => {
+                            let _ = sink.resize_pty(cols, rows);
+                        }
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(target = "muxterm::shell", %error, "pane 写线程启动失败");
+        }
+        Self {
+            tx,
+            queued,
+            dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// 入队一块输入。返回 `false` 表示这块被丢弃（对端不读、队列满了）。
+    fn try_write(&self, data: Vec<u8>) -> bool {
+        let len = data.len();
+        let queued = self
+            .queued
+            .fetch_add(len, std::sync::atomic::Ordering::AcqRel)
+            + len;
+        if queued > Self::MAX_QUEUED_BYTES {
+            self.queued
+                .fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
+            self.note_dropped();
+            return false;
+        }
+        if self.tx.try_send(WriteCommand::Bytes(data)).is_err() {
+            self.queued
+                .fetch_sub(len, std::sync::atomic::Ordering::AcqRel);
+            self.note_dropped();
+            return false;
+        }
+        true
+    }
+
+    /// 入队一次 resize。transport channel 的 resize 会阻塞读线程的锁，不能在主线程做。
+    fn try_resize(&self, cols: u16, rows: u16) -> bool {
+        self.tx
+            .try_send(WriteCommand::Resize { cols, rows })
+            .is_ok()
+    }
+
+    fn note_dropped(&self) {
+        if !self.dropped.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            tracing::warn!(
+                target = "muxterm::shell",
+                limit_bytes = Self::MAX_QUEUED_BYTES,
+                "pane 输入积压超过上限：对端没有在读 stdin，丢弃本次输入"
+            );
+        }
+    }
+}
+
 /// 一个 shell pane 的运行时状态。
 struct LocalPane {
     info: PaneInfo,
     process: PaneProcess,
     /// 累积输出字节流。
     output: Vec<u8>,
-    /// 本地 PTY 写端；SSH 直接写入 transport。
-    writer: Option<Arc<Mutex<Box<dyn Write + Send>>>>,
+    /// 写端：入队即返回，绝不在调用线程上等 `write(2)`。
+    writer: Option<PaneWriter>,
     /// pid（用于进程名查询，标题更新）。
     pid: u32,
     // pane 关闭即取消后台采样，不在 UI/poll 路径执行 ps。
@@ -577,7 +735,10 @@ impl ShellRuntime {
                 child,
             },
             output: Vec::new(),
-            writer: Some(Arc::new(Mutex::new(writer))),
+            writer: Some(PaneWriter::spawn(
+                "muxterm-local-pty-write",
+                Box::new(LocalSink { writer }),
+            )),
             pid,
             _process_watch: Some(process_watch),
         };
@@ -668,9 +829,14 @@ impl ShellRuntime {
                 cols,
                 rows,
             },
-            process: PaneProcess::Channel { channel },
+            process: PaneProcess::Channel {
+                channel: Arc::clone(&channel),
+            },
             output: Vec::new(),
-            writer: None,
+            writer: Some(PaneWriter::spawn(
+                "muxterm-target-channel-write",
+                Box::new(ChannelSink { channel }),
+            )),
             pid: 0,
             _process_watch: process_watch,
         });
@@ -927,42 +1093,17 @@ impl ShellRuntime {
     }
 
     /// 把字节写入 pane 的 pty。
-    fn write_to_pane(&mut self, pane: PaneId, data: &[u8]) -> bool {
-        let Some(p) = self.panes.iter_mut().find(|p| p.info.id == pane) else {
+    ///
+    /// 只入队，调用线程（FFI / gpui 主线程）不做 `write(2)`：pane 里的程序
+    /// 进入 raw 模式后不读 stdin 时，同步写会永远等下去。
+    fn write_to_pane(&mut self, _pane: PaneId, data: &[u8]) -> bool {
+        let Some(p) = self.panes.iter_mut().find(|p| p.info.id == _pane) else {
             return false;
         };
-        if let PaneProcess::Channel { channel } = &p.process {
-            let channel = Arc::clone(channel);
-            let data = data.to_vec();
-            let result = std::thread::spawn(move || {
-                let mut channel = channel.lock().unwrap();
-                let mut written = 0;
-                while written < data.len() {
-                    let size = channel.write(&data[written..])?;
-                    if size == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "target channel write returned zero",
-                        ));
-                    }
-                    written += size;
-                }
-                Ok::<(), std::io::Error>(())
-            })
-            .join();
-            return matches!(result, Ok(Ok(())));
-        }
-        let Some(writer) = p.writer.clone() else {
+        let Some(writer) = p.writer.as_ref() else {
             return false;
         };
-        // 同步写：写量小，用阻塞线程池写避免阻塞 async
-        let data = data.to_vec();
-        let result = std::thread::spawn(move || {
-            let mut w = writer.lock().unwrap();
-            w.write_all(&data)
-        })
-        .join();
-        matches!(result, Ok(Ok(())))
+        writer.try_write(data.to_vec())
     }
 
     /// resize 某个 pane 的 pty + 更新 info。
@@ -979,10 +1120,12 @@ impl ShellRuntime {
                     pixel_height: 0,
                 })
                 .is_ok(),
-            PaneProcess::Channel { channel } => channel
-                .lock()
-                .map(|mut channel| channel.resize(cols, rows).is_ok())
-                .unwrap_or(false),
+            // 传输层 channel 的 resize 要和写共用一个队列：读线程可能正持有
+            // channel 锁，在主线程 lock 会跟着一起卡住。
+            PaneProcess::Channel { .. } => p
+                .writer
+                .as_ref()
+                .is_some_and(|writer| writer.try_resize(cols.max(1), rows.max(1))),
         };
         if !resized {
             return false;
@@ -1740,7 +1883,12 @@ mod tests {
             "connect may emit an empty PaneSnapshot baseline, but must not reclassify topology onto the render lane: {:?}",
             batch.render
         );
-        assert!(batch.signals.is_empty());
+        // 进程观察线程可能已经采到 `sleep 60` 的命令名并发出一条状态栏订阅；
+        // 那是信号 lane 的正常内容，不属于「拓扑被重新分类到别的 lane」。
+        assert!(batch.signals.iter().all(|signal| matches!(
+            signal,
+            crate::runtime::RuntimeSignal::StatusBarSubscription { .. }
+        )));
         b.shutdown().await.unwrap();
     }
 
@@ -2006,6 +2154,61 @@ mod tests {
             })
             .unwrap();
         assert_eq!(outcome, TaskOutcome::Done);
+    }
+
+    /// 回归（macOS 一进来就卡住）：pane 子进程根本不读 stdin 时，写 PTY
+    /// **不能**在调用线程上等。
+    ///
+    /// 子进程先 `stty -echo -icanon`（模拟 pi / opencode 这类 TUI 应用的 raw
+    /// 模式），然后 `sleep 60` 不再读 stdin。tty 输入队列（macOS 约 1 KiB）
+    /// 很快填满；旧的实现 `thread::spawn(..).join()` 会把 FFI 调用方
+    /// （gpui 主线程）永久挂在 `write(2)` 上 —— 整个窗口无响应。
+    #[tokio::test]
+    async fn write_to_pane_never_blocks_when_the_child_stops_reading() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "muxterm-test-shell-write-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("pane.sh");
+        // raw 模式 + 关闭回显：没有读者就不能靠 tty 回显排空。
+        std::fs::write(&script, "#!/bin/sh\nstty -echo -icanon\nsleep 60\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut b = ShellRuntime::new(&format!("/bin/sh {}", script.display()), "/tmp");
+        b.connect().await.unwrap();
+        let pane = b.active_pane_id().unwrap();
+        let started = std::time::Instant::now();
+        let outcome = b
+            .execute(&Task::WriteRaw {
+                target: pane,
+                data: vec![b'x'; 4 * 1024 * 1024],
+            })
+            .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!("write 4MiB took {elapsed:?}");
+        assert_eq!(outcome, TaskOutcome::Done);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "写 PTY 必须在调用线程上立即返回，实际阻塞了 {elapsed:?}"
+        );
+        // 后续写入也必须照常快速返回（队列满时丢弃并计数，不能排队等死）。
+        let started = std::time::Instant::now();
+        let _ = b.execute(&Task::WriteRaw {
+            target: pane,
+            data: vec![b'y'; 4 * 1024 * 1024],
+        });
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(500),
+            "第二次写入也不能阻塞"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
