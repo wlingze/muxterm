@@ -486,9 +486,9 @@ pub fn install_extracted_directory(
         permissions.set_mode(0o755);
         fs::set_permissions(&binary, permissions)?;
     }
-    if let Err(error) = fs::write(extracted.join("VERSION"), format!("{version}\n")) {
+    if let Err(error) = write_version_marker(extracted, version) {
         let _ = fs::remove_dir_all(extracted);
-        return Err(UpdateError::Io(error));
+        return Err(error);
     }
 
     let had_old = install_root.exists();
@@ -509,9 +509,9 @@ pub fn install_extracted_directory(
         return Err(rollback(UpdateError::Io(error)));
     }
     // 版本标记写入失败也视为安装失败：否则 UI 会显示新版本、磁盘上却没有标记。
-    if let Err(error) = fs::write(install_root.join("VERSION"), format!("{version}\n")) {
+    if let Err(error) = write_version_marker(install_root, version) {
         let _ = fs::remove_dir_all(install_root);
-        return Err(rollback(UpdateError::Io(error)));
+        return Err(rollback(error));
     }
     write_backup_marker(install_root, had_old.then_some(backup.as_path()));
 
@@ -817,7 +817,12 @@ pub fn install_macos_version(
     Err(UpdateError::UnsupportedPlatform)
 }
 
-fn write_version_marker(app: &Path, version: &str) -> Result<(), UpdateError> {
+/// 写入安装目录里的版本标记。
+///
+/// macOS 的标记在 `Contents/Resources/VERSION`（`version_marker_path`）：
+/// 写死 `install_root/VERSION` 会让 `installed_version` 永远读不到 ——
+/// 安装成功但「重启后仍是旧版本」，回滚也找不到版本号。
+pub(crate) fn write_version_marker(app: &Path, version: &str) -> Result<(), UpdateError> {
     let marker = version_marker_path(app);
     if let Some(parent) = marker.parent() {
         fs::create_dir_all(parent)?;
@@ -1102,7 +1107,11 @@ mod tests {
             seen_url: std::sync::Mutex<Option<String>>,
         }
         impl UpdateTransport for LocalTransport {
-            fn fetch_manifest(&self, _url: &str) -> Result<Manifest, UpdateError> {
+            fn fetch_manifest(
+                &self,
+                _url: &str,
+                _etag: Option<&str>,
+            ) -> Result<super::super::service::ManifestFetch, UpdateError> {
                 unreachable!("本测试不请求清单")
             }
             fn download(
@@ -1221,7 +1230,7 @@ mod tests {
         let root = dir.join("Applications").join("Muxterm");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("muxterm"), b"old-binary").unwrap();
-        fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        write_version_marker(&root, "v1.0.0").unwrap();
         let archive = release_archive(&dir, "v2.tar.gz", b"new-binary", true);
 
         let outcome = install_linux_directory(&archive, &root, "v2.0.0").unwrap();
@@ -1265,7 +1274,7 @@ mod tests {
         let root = dir.join("Applications").join("Muxterm");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("muxterm"), b"old-binary").unwrap();
-        fs::write(root.join("VERSION"), b"v1.0.0\n").unwrap();
+        write_version_marker(&root, "v1.0.0").unwrap();
         let archive = release_archive(&dir, "v2.tar.gz", b"new-binary", true);
         let outcome = install_linux_directory(&archive, &root, "v2.0.0").unwrap();
         let backup = outcome.backup.unwrap();

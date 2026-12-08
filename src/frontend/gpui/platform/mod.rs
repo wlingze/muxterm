@@ -29,8 +29,10 @@ pub mod macos_keys;
 /// 诊断：导出本进程所有线程的当前状态（卡顿现场取样）。
 ///
 /// Linux 读 `/proc/self/task/*`：线程名、调度状态、内核等待点（wchan）
-/// 和当前系统调用。主线程卡在 `read`/`poll`/`futex` 时能从日志看出来。
-/// 其它平台返回空，调用方只记耗时。
+/// 和当前系统调用。macOS 走 `proc_pidinfo`：先列线程，再逐个读
+/// `proc_threadinfo`（线程名、运行状态、睡眠时间、CPU 占用）。两者都能在
+/// 主线程卡住时给出「谁在等」；没有这层，macOS 上的卡顿日志只有一行心跳，
+/// 现场无法复现也排不掉。其它平台返回空，调用方只记耗时。
 pub fn thread_states() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
@@ -60,10 +62,83 @@ pub fn thread_states() -> Vec<String> {
         }
         rows
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_thread_states()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
+}
+
+/// `sys/proc_info.h` 的 `PROC_PIDLISTTHREADS`（libc 没导出）。
+#[cfg(target_os = "macos")]
+const PROC_PIDLISTTHREADS: libc::c_int = 6;
+
+/// `sys/proc_info.h` 的线程运行状态。
+#[cfg(target_os = "macos")]
+fn thread_run_state(state: i32) -> &'static str {
+    match state {
+        1 => "running",
+        2 => "stopped",
+        3 => "waiting",
+        4 => "uninterruptible",
+        5 => "halted",
+        _ => "?",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_thread_states() -> Vec<String> {
+    let pid = std::process::id() as libc::c_int;
+    let mut tids = vec![0u64; 512];
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            PROC_PIDLISTTHREADS,
+            0,
+            tids.as_mut_ptr() as *mut libc::c_void,
+            (tids.len() * std::mem::size_of::<u64>()) as libc::c_int,
+        )
+    };
+    if written <= 0 {
+        return Vec::new();
+    }
+    let count = (written as usize / std::mem::size_of::<u64>()).min(tids.len());
+    tids.truncate(count);
+
+    let mut rows = Vec::with_capacity(tids.len());
+    for tid in tids {
+        let mut info: libc::proc_threadinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_threadinfo>() as libc::c_int;
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTHREADINFO,
+                tid,
+                &mut info as *mut _ as *mut libc::c_void,
+                size,
+            )
+        };
+        if read < size {
+            continue;
+        }
+        let name = info
+            .pth_name
+            .iter()
+            .take_while(|byte| **byte != 0)
+            .map(|byte| *byte as u8 as char)
+            .collect::<String>();
+        rows.push(format!(
+            "tid={tid} comm={name} state={} sleep_s={} cpu_permille={} priority={}",
+            thread_run_state(info.pth_run_state),
+            info.pth_sleep_time,
+            info.pth_cpu_usage,
+            info.pth_curpri,
+        ));
+    }
+    rows
 }
 
 /// 仅主终端的真实窗口调用；不能用 NSApp.keyWindow（Apply 时它是设置窗口）。
@@ -124,6 +199,53 @@ pub const fn os() -> DesktopOs {
 
 /// 窗口标题栏配置。
 ///
+/// 启动失败时给用户看的可见提示。
+///
+/// macOS 的 `.app` 由 LaunchServices 启动，stderr 被丢弃：没有弹窗时用户
+/// 只会看到「双击没反应 / 一进来就卡住」。这里在退出前弹一个可读错误框，
+/// 同时仍然写一行日志（`--log-file` 里能查）。
+///
+/// 只有致命启动失败才走这里，不是通用弹窗接口。
+#[allow(unexpected_cfgs)] // objc 的宏内部引用 `cargo-clippy` cfg（见文件头）
+pub fn report_startup_failure(message: &str) {
+    tracing::error!(target = "muxterm", "启动失败: {message}");
+    #[cfg(target_os = "macos")]
+    {
+        use objc::runtime::Object;
+        use objc::{class, msg_send, sel, sel_impl};
+
+        /// Rust `&str` → `NSString`（+0 之后由 alert 持有）。
+        unsafe fn nsstring(text: &str) -> *mut Object {
+            let raw = std::ffi::CString::new(text.replace('\0', "")).unwrap_or_default();
+            let allocated: *mut Object = msg_send![class!(NSString), alloc];
+            msg_send![allocated, initWithUTF8String: raw.as_ptr()]
+        }
+
+        // SAFETY: 全部是 AppKit 的常规同步调用，字符串参数都以 NUL 结尾。
+        unsafe {
+            // 没有这一步 `NSAlert` 也拿不到运行环境（`main` 还没进 gpui）。
+            let _app: *mut Object = msg_send![class!(NSApplication), sharedApplication];
+            let alert: *mut Object = msg_send![class!(NSAlert), new];
+            if !alert.is_null() {
+                let title = nsstring("Muxterm 启动失败");
+                let detail = nsstring(message);
+                let _: () = msg_send![alert, setMessageText: title];
+                let _: () = msg_send![alert, setInformativeText: detail];
+                let _: *mut Object = msg_send![alert, addButtonWithTitle: nsstring("退出")];
+                let _: () = msg_send![alert, runModal];
+                let _: () = msg_send![alert, release];
+                let _: () = msg_send![title, release];
+                let _: () = msg_send![detail, release];
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "{message}");
+    }
+}
+
 /// macOS：`appears_transparent: true` 让 gpui 用
 /// `NSFullSizeContentView + titlebarAppearsTransparent + titleVisibility=hidden`，
 /// 系统只剩三个 traffic lights 浮在内容上，标题文字由前端自绘（见
@@ -544,6 +666,24 @@ mod tests {
             assert!(label.contains(primary_label()), "实际: {label}");
         }
         assert_eq!(format_shortcut(&[], "T"), "T");
+    }
+
+    /// 卡顿现场取样必须在每个平台都拿得到东西：macOS 曾经返回空，
+    /// 用户日志里只有一行「pump stalled」，没有任何线程状态可查。
+    #[test]
+    fn thread_states_are_available_on_supported_platforms() {
+        let rows = thread_states();
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            eprintln!("thread_states: {} 行", rows.len());
+            for row in rows.iter().take(3) {
+                eprintln!("  {row}");
+            }
+            assert!(!rows.is_empty(), "至少要能列出本进程的线程");
+            assert!(
+                rows.iter().any(|row| row.starts_with("tid=")),
+                "每行必须带线程 id: {rows:?}"
+            );
+        }
     }
 
     #[test]
