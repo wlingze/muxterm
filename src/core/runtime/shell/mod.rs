@@ -2163,6 +2163,10 @@ mod tests {
     /// 模式），然后 `sleep 60` 不再读 stdin。tty 输入队列（macOS 约 1 KiB）
     /// 很快填满；旧的实现 `thread::spawn(..).join()` 会把 FFI 调用方
     /// （gpui 主线程）永久挂在 `write(2)` 上 —— 整个窗口无响应。
+    ///
+    /// 只在 Unix 上跑：脚本用 `/bin/sh` + `stty`，权限位也来自
+    /// `PermissionsExt`；Windows 的 ConPTY 写路径由 `platform` 套件覆盖。
+    #[cfg(unix)]
     #[tokio::test]
     async fn write_to_pane_never_blocks_when_the_child_stops_reading() {
         use std::os::unix::fs::PermissionsExt;
