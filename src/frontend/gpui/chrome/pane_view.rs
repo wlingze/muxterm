@@ -528,7 +528,7 @@ impl GpuiApp {
                             pane_id,
                             delta_y,
                             precise,
-                            shift: event.modifiers.shift,
+                            modifiers: mouse_modifiers(&event.modifiers),
                             col,
                             row,
                         },

@@ -119,6 +119,8 @@ pub(super) fn refresh_workspace_layout(s: &mut UiState, wid: &WorkspaceId, seed_
                                         crate::frontend::utils::corebridge::ClientTask::ScrollPane {
                                             pane_id,
                                             lines,
+                                            position: None,
+                                            modifiers: 0,
                                         },
                                 },
                             );

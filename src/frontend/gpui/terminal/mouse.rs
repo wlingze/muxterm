@@ -109,6 +109,13 @@ impl MouseModifiers {
     pub fn bits(self) -> u16 {
         u16::from(self.shift) * 4 + u16::from(self.alt) * 8 + u16::from(self.control) * 16
     }
+
+    /// Herdr `AttachScroll` / Crossterm 的修饰键位（Shift=1 / Control=2 / Alt=4）。
+    ///
+    /// 这与 SGR 鼠标协议的 4/8/16 位不同，不能直接用 `bits()`。
+    pub fn scroll_bits(self) -> u8 {
+        u8::from(self.shift) | (u8::from(self.control) << 1) | (u8::from(self.alt) << 2)
+    }
 }
 
 /// 把一次指针事件编码成要写进 pane 的字节。
@@ -421,6 +428,26 @@ mod tests {
             }
             .bits(),
             20
+        );
+        // Herdr AttachScroll 用 Crossterm 顺序：Shift=1 / Control=2 / Alt=4。
+        assert_eq!(MouseModifiers::default().scroll_bits(), 0);
+        assert_eq!(
+            MouseModifiers {
+                shift: true,
+                alt: false,
+                control: true,
+            }
+            .scroll_bits(),
+            3
+        );
+        assert_eq!(
+            MouseModifiers {
+                shift: false,
+                alt: true,
+                control: true,
+            }
+            .scroll_bits(),
+            6
         );
         assert_eq!(
             encode_with_modifiers(

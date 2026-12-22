@@ -105,8 +105,8 @@ pub struct WheelInput {
     pub delta_y: f32,
     /// 触控板给的像素级 delta 需要先攒整格。
     pub precise: bool,
-    /// Shift 绕过应用鼠标，落回本地历史。
-    pub shift: bool,
+    /// 修饰键：Shift 绕过应用鼠标，Control / Alt 随 `AttachScroll` 送给服务端。
+    pub modifiers: MouseModifiers,
     pub col: usize,
     pub row: usize,
 }
@@ -4981,7 +4981,7 @@ impl GpuiApp {
             pane_id,
             delta_y,
             precise,
-            shift,
+            modifiers,
             col,
             row,
         } = wheel;
@@ -5002,10 +5002,19 @@ impl GpuiApp {
             return;
         };
         let grid = surface.grid();
+        let mouse_reporting = grid.mouse_mode() != crate::frontend::gpui::terminal::MouseMode::Off;
+        let alternate_screen = grid.alternate_screen();
+        // 指针格子必须限在 pane 内（与 Swift 相同），再交给 Herdr 路由。
+        let pointer = (
+            col.min(grid.cols().saturating_sub(1))
+                .min(u16::MAX as usize) as u16,
+            row.min(grid.rows().saturating_sub(1))
+                .min(u16::MAX as usize) as u16,
+        );
         let outcome = wheel_outcome(
-            grid.mouse_mode() != crate::frontend::gpui::terminal::MouseMode::Off,
-            shift,
-            grid.alternate_screen(),
+            mouse_reporting,
+            modifiers.shift,
+            alternate_screen,
             has_server_scroll,
             lines,
         );
@@ -5020,6 +5029,8 @@ impl GpuiApp {
                     task: crate::frontend::utils::corebridge::ClientTask::ScrollPane {
                         pane_id,
                         lines: count,
+                        position: Some(pointer),
+                        modifiers: modifiers.scroll_bits(),
                     },
                 });
                 self.note_input_sent();

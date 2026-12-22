@@ -168,9 +168,15 @@ SGR 属性不是只解析、不画：绘制 run 的 key 是「颜色 + 字体变
 
 `has_server_scroll` 取 `support()` 里的 `ServerScroll` 能力（`GpuiApp::workspace_supports`
 懒加载 Core 的 provider 元数据），**不按 runtime 名字分支**。命中时发
-`ClientTask::ScrollPane { pane_id, lines }` 交给 Runtime：Herdr 的历史在服务端，前端
-本来就没有可滚的 scrollback。tmux / shell 没有这个能力，继续走 `Surface::scroll_offset`
-的本地历史（tmux 的 attach 历史由 Core `PaneHistory` 回填）。
+`ClientTask::ScrollPane { pane_id, lines, position, modifiers }` 交给 Runtime：Herdr 的
+历史在服务端，前端本来就没有可滚的 scrollback。tmux / shell 没有这个能力，继续走
+`Surface::scroll_offset` 的本地历史（tmux 的 attach 历史由 Core `PaneHistory` 回填）。
+
+Herdr 的滚轮必须带指针格子与 Crossterm 修饰位（Shift=1 / Control=2 / Alt=4）：
+GPUI 把 pane 内 0-based `(col, row)`（夹在 pane 尺寸内）写进 `ClientTask::ScrollPane`，
+FFI 用 `CTask.name = "column,row,modifiers"` 传给 Core，最终进入 `AttachScroll`。
+缺了 `position` / `modifiers` 时 Herdr 无法把滚轮分流给要求鼠标报告的 TUI（如分页器/
+`git lg`），只能退回历史滚动；Swift 在 `1a2893f8` 已修，GPUI 当时漏了这条链路。
 
 ### 5.2 宽字符与选词
 
