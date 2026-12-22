@@ -21,7 +21,9 @@
 - 卸载器自动删除安装的文件、快捷方式和注册表中的卸载项；`[Code]` 可以
   额外询问是否删除用户配置/缓存。
 - `windows-latest` runner 预装 Inno Setup（当前镜像为 6.7.1），CI 不需要
-  额外下载；本地可用 `winget install JRSoftware.InnoSetup`。
+  额外下载；本地可用 `winget install JRSoftware.InnoSetup`。简体中文语言文件
+  `installer/windows/ChineseSimplified.isl` 随仓库提供，不依赖 runner 自带的
+  语言包。
 
 MSI/WiX 的优点是组策略分发和更严格的组件引用计数，但需要额外维护 WiX
 工程与 ICE 校验；当前只有一个 exe，收益不足。NSIS 也能做同样的事，但

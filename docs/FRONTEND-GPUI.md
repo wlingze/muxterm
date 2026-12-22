@@ -747,7 +747,7 @@ Project / discovery 行用 Core 记账的 attach 频率排序（`attach-history.
 # Windows（Git Bash / MSYS）
 ./scripts/build-gpui-windows.sh --release
 ./build/windows/muxterm.exe gpui
-# 安装包（Inno Setup 6.3+，默认输出到 build/windows/）
+# 安装包（Inno Setup 6.5+，默认输出到 build/windows/）
 ./scripts/build-installer-windows.sh
 ```
 

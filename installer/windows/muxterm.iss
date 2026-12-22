@@ -9,8 +9,8 @@
 ; 构建：bash scripts/build-installer-windows.sh
 ; 直接编译：ISCC.exe /DAppVersion=2.0.0 /DInputDir=..\..\build\windows muxterm.iss
 
-#if VER < EncodeVer(6, 3, 0, 0)
-  #error Inno Setup 6.3 or newer is required (x64compatible)
+#if VER < EncodeVer(6, 5, 0, 0)
+  #error Inno Setup 6.5 or newer is required (x64compatible, bundled ChineseSimplified.isl)
 #endif
 
 #ifndef AppVersion
@@ -71,7 +71,8 @@ SetupLogging=yes
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
-Name: "chinesesimp"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 随仓库提供，避免 CI runner 的 Inno 安装缺少 Languages\ChineseSimplified.isl。
+Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
