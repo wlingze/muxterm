@@ -249,6 +249,7 @@ fn a_late_machine_result_keeps_the_selected_row(cx: &mut TestAppContext) {
 fn the_wheel_reaches_a_server_scroll_runtime(cx: &mut TestAppContext) {
     use muxterm::frontend::command_queue::ClientCommand;
     use muxterm::frontend::gpui::state::WheelInput;
+    use muxterm::frontend::gpui::terminal::mouse::MouseModifiers;
     use muxterm::frontend::utils::corebridge::{ClientRuntimeInfo, ClientTask};
 
     const WORKSPACE: &str = "remote@@ryzen@herdr@wH";
@@ -267,9 +268,13 @@ fn the_wheel_reaches_a_server_scroll_runtime(cx: &mut TestAppContext) {
                     pane_id: 10,
                     delta_y: 3.0,
                     precise: false,
-                    shift: false,
-                    col: 0,
-                    row: 0,
+                    modifiers: MouseModifiers {
+                        shift: true,
+                        alt: false,
+                        control: true,
+                    },
+                    col: 12,
+                    row: 5,
                 },
                 cx,
             );
@@ -282,11 +287,13 @@ fn the_wheel_reaches_a_server_scroll_runtime(cx: &mut TestAppContext) {
             ClientCommand::Task {
                 task: ClientTask::ScrollPane {
                     pane_id: 10,
-                    lines: 3
+                    lines: 3,
+                    position: Some((12, 5)),
+                    modifiers,
                 },
                 ..
-            }
+            } if *modifiers == 3
         )),
-        "服务端持历史的 pane 必须收到 ScrollPane：{commands:?}"
+        "服务端持历史的 pane 必须收到带指针格子与 Crossterm 修饰位的 ScrollPane：{commands:?}"
     );
 }

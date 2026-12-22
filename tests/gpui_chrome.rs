@@ -2125,7 +2125,7 @@ fn wheel_over_a_pane_scrolls_its_history(cx: &mut TestAppContext) {
                     pane_id: 10,
                     delta_y: 2.0,
                     precise: false,
-                    shift: false,
+                    modifiers: Default::default(),
                     col: 0,
                     row: 0,
                 },

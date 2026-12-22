@@ -1522,21 +1522,53 @@ pub struct FsEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientTask {
     NewTab,
-    SwitchTab { tab_id: u32 },
-    ClosePane { pane_id: u32 },
-    CloseTab { tab_id: u32 },
-    SplitPane { pane_id: u32, horizontal: bool },
+    SwitchTab {
+        tab_id: u32,
+    },
+    ClosePane {
+        pane_id: u32,
+    },
+    CloseTab {
+        tab_id: u32,
+    },
+    SplitPane {
+        pane_id: u32,
+        horizontal: bool,
+    },
     NextPane,
     PreviousPane,
-    SwitchPane { pane_id: u32 },
-    TogglePaneFullscreen { pane_id: u32 },
-    BreakPane { pane_id: u32 },
-    JoinPane { pane_id: u32, tab_id: u32 },
-    SwapPane { a: u32, b: u32 },
-    CycleLayout { tab_id: u32 },
+    SwitchPane {
+        pane_id: u32,
+    },
+    TogglePaneFullscreen {
+        pane_id: u32,
+    },
+    BreakPane {
+        pane_id: u32,
+    },
+    JoinPane {
+        pane_id: u32,
+        tab_id: u32,
+    },
+    SwapPane {
+        a: u32,
+        b: u32,
+    },
+    CycleLayout {
+        tab_id: u32,
+    },
     RefreshTabs,
-    RequestPaneSnapshot { pane_id: u32 },
-    ScrollPane { pane_id: u32, lines: i32 },
+    RequestPaneSnapshot {
+        pane_id: u32,
+    },
+    ScrollPane {
+        pane_id: u32,
+        lines: i32,
+        /// pane 内 0-based 格子位置（Herdr 路由应用鼠标/方向键需要）。
+        position: Option<(u16, u16)>,
+        /// Crossterm 修饰位：Shift=1 / Control=2 / Alt=4。
+        modifiers: u8,
+    },
     Detach,
     Shutdown,
 }
@@ -2037,7 +2069,9 @@ impl CoreBridge {
     pub fn execute_workspace_task(&self, workspace_id: &str, task: ClientTask) -> i32 {
         let workspace_id = cstring(workspace_id);
         let raw = task_to_ffi(task);
-        unsafe { ffi::muxterm_execute_workspace(self.handle.as_ptr(), workspace_id.as_ptr(), &raw) }
+        unsafe {
+            ffi::muxterm_execute_workspace(self.handle.as_ptr(), workspace_id.as_ptr(), &raw.raw)
+        }
     }
 
     /// Create a tab with an optional frontend-provided name.
@@ -3450,7 +3484,22 @@ unsafe fn clone_layout(node: &CLayoutNode) -> ClientLayout {
     }
 }
 
-fn task_to_ffi(task: ClientTask) -> CTask {
+/// CTask 额外携带的 borrowed string：`CTask.name` 指向它，必须活到 execute 返回。
+struct FfiTask {
+    raw: CTask,
+    _payload: Option<CString>,
+}
+
+impl std::ops::Deref for FfiTask {
+    type Target = CTask;
+
+    fn deref(&self) -> &CTask {
+        &self.raw
+    }
+}
+
+fn task_to_ffi(task: ClientTask) -> FfiTask {
+    let mut payload: Option<CString> = None;
     let (type_, target_pane, target_tab, dir) = match task {
         ClientTask::NewTab => (ffi::TASK_NEW_TAB, 0, 0, 0),
         ClientTask::SwitchTab { tab_id } => (ffi::TASK_SWITCH_TAB, 0, tab_id, 0),
@@ -3483,21 +3532,36 @@ fn task_to_ffi(task: ClientTask) -> CTask {
         ClientTask::RequestPaneSnapshot { pane_id } => {
             (ffi::TASK_REQUEST_PANE_SNAPSHOT, pane_id, 0, 0)
         }
-        ClientTask::ScrollPane { pane_id, lines } => (
-            ffi::TASK_SCROLL_PANE,
+        ClientTask::ScrollPane {
             pane_id,
-            lines.unsigned_abs().min(u16::MAX as u32),
-            u32::from(lines < 0),
-        ),
+            lines,
+            position,
+            modifiers,
+        } => {
+            // Core 的 CTask ABI 用 name 字符串传滚动指针：`column,row,modifiers`。
+            if let Some((column, row)) = position {
+                payload = CString::new(format!("{column},{row},{}", modifiers & 0b111)).ok();
+            }
+            (
+                ffi::TASK_SCROLL_PANE,
+                pane_id,
+                lines.unsigned_abs().min(u16::MAX as u32),
+                u32::from(lines < 0),
+            )
+        }
         ClientTask::Detach => (ffi::TASK_DETACH, 0, 0, 0),
         ClientTask::Shutdown => (ffi::TASK_SHUTDOWN, 0, 0, 0),
     };
-    CTask {
-        type_,
-        target_pane,
-        target_tab,
-        dir,
-        name: ptr::null(),
+    let name = payload.as_ref().map_or(ptr::null(), |value| value.as_ptr());
+    FfiTask {
+        raw: CTask {
+            type_,
+            target_pane,
+            target_tab,
+            dir,
+            name,
+        },
+        _payload: payload,
     }
 }
 
@@ -3809,12 +3873,35 @@ mod tests {
     #[test]
     fn frontend_scroll_preserves_direction_and_clamps_line_count() {
         for lines in [3, -3, 0, i32::MIN, i32::MAX] {
-            let task = task_to_ffi(ClientTask::ScrollPane { pane_id: 14, lines });
+            let task = task_to_ffi(ClientTask::ScrollPane {
+                pane_id: 14,
+                lines,
+                position: None,
+                modifiers: 0,
+            });
             assert_eq!(task.type_, ffi::TASK_SCROLL_PANE);
             assert_eq!(task.target_pane, 14);
             assert_eq!(task.target_tab, lines.unsigned_abs().min(u16::MAX as u32));
             assert_eq!(task.dir, u32::from(lines < 0));
+            assert!(task.name.is_null(), "没指针位置时不能编出假格子");
         }
+    }
+
+    /// Core 的 scrolling ABI 用 `column,row,modifiers` 字符串传指针：
+    /// GPUI 的滚轮必须把格子与 Crossterm 修饰位带过来（Herdr 路由应用输入靠它）。
+    #[test]
+    fn frontend_scroll_encodes_pointer_cell_and_modifiers_for_core() {
+        let task = task_to_ffi(ClientTask::ScrollPane {
+            pane_id: 14,
+            lines: 3,
+            position: Some((37, 12)),
+            modifiers: 5,
+        });
+        assert_eq!(task.type_, ffi::TASK_SCROLL_PANE);
+        let name = unsafe { CStr::from_ptr(task.name) }
+            .to_str()
+            .expect("scroll location utf8");
+        assert_eq!(name, "37,12,5");
     }
 
     #[test]
