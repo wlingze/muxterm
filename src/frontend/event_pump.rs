@@ -76,11 +76,22 @@ impl EventPump {
     /// events for activity/control adapters that still need the same batch.
     pub fn poll_into_with_events(&self, store: &mut ViewStore) -> Vec<ClientWorkspaceEvent> {
         let events = self.poll();
+        // 拓扑事件一批可能几十条（PaneResized/PaneTitleChanged 风暴）。每条都
+        // 拉一次完整 workspace 拓扑= 1 + tabs*2 次 FFI 调用；44 个 pane 的
+        // workspace 会把一次 poll 拖到几百毫秒。按 workspace 去重，每批只
+        // 重建一次。
+        let mut dirty_workspaces: Vec<&str> = Vec::new();
         for event in &events {
-            if event.event.is_topology() {
-                self.refresh_workspace(store, &event.workspace_id);
+            if event.event.is_topology() && !dirty_workspaces.contains(&event.workspace_id.as_str())
+            {
+                dirty_workspaces.push(&event.workspace_id);
             }
+        }
+        for event in &events {
             Self::apply_workspace_event(store, event.clone());
+        }
+        for workspace_id in dirty_workspaces {
+            self.refresh_workspace(store, workspace_id);
         }
         for event in self.poll_activity() {
             store.apply_activity_event(event);
