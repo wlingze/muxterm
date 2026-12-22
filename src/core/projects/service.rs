@@ -317,6 +317,7 @@ impl ProjectsService {
             },
             intent,
             template: template_override.map(|template| template.to_string()),
+            namespace: None,
             activate: true,
         };
         let resolved = catalog.resolve_open_request(connections, &request, self.list_projects())?;
@@ -362,6 +363,7 @@ impl ProjectsService {
             },
             intent,
             template: template_override.map(|template| template.to_string()),
+            namespace: None,
             activate: true,
         };
         let resolved = catalog.resolve_open_request(connections, &request, self.list_projects())?;

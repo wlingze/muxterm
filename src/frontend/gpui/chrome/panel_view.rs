@@ -93,7 +93,10 @@ impl ActionMenu {
             // Swift `.search(line)` 只有 Jump。
             PanelRow::Search(_) => vec![RowAction::Jump],
             // Swift 里 .open / .back / .status 这类行没有行内动作。
-            PanelRow::Action(_) | PanelRow::Heading { .. } | PanelRow::Status(_) => vec![],
+            PanelRow::Action(_)
+            | PanelRow::Heading { .. }
+            | PanelRow::Status(_)
+            | PanelRow::Namespace { .. } => vec![],
         };
         let terms: Vec<_> = self
             .query
@@ -149,6 +152,11 @@ pub enum PanelRow {
         config: TargetConfig,
         saved: bool,
     },
+    /// 多个运行中的 Herdr namespace：选中后带 `namespace` 重试同一个打开请求。
+    Namespace {
+        name: String,
+        socket: Option<String>,
+    },
 }
 
 impl PanelRow {
@@ -182,6 +190,7 @@ impl PanelRow {
                 }
             }
             PanelRow::Existing { title, .. } => title.clone(),
+            PanelRow::Namespace { name, .. } => name.clone(),
         }
     }
 
@@ -200,6 +209,7 @@ impl PanelRow {
             PanelRow::Attention { detail, .. } => Some(detail.clone()),
             PanelRow::Search(_) => None,
             PanelRow::Existing { detail, .. } => Some(detail.clone()),
+            PanelRow::Namespace { socket, .. } => socket.clone(),
         }
     }
 
@@ -450,6 +460,14 @@ impl PanelState {
                 PanelRow::Action(Action::Back),
                 PanelRow::Action(Action::Create),
             ],
+            PickerStage::Namespace { choices, .. } => {
+                let mut rows = vec![PanelRow::Action(Action::Back)];
+                rows.extend(choices.iter().cloned().map(|choice| PanelRow::Namespace {
+                    name: choice.name,
+                    socket: choice.socket,
+                }));
+                rows
+            }
         };
         if let Some(error) = &self.picker.error {
             result.push(PanelRow::Status(error.clone()));
@@ -1209,5 +1227,42 @@ mod tests {
         assert_eq!(scope_for(PanelTab::Workspaces), SearchScope::Workspace);
         assert_eq!(scope_for(PanelTab::Attention), SearchScope::Pane);
         assert_eq!(scope_for(PanelTab::Search), SearchScope::All);
+    }
+
+    /// 多个运行中的 Herdr namespace：面板列出可选项（name + socket），
+    /// 默认落点必须在选项上而不是 Back。
+    #[test]
+    fn namespace_stage_rows_list_the_running_namespaces() {
+        use crate::frontend::gpui::model::workspace_picker::{NamespaceOption, PickerStage};
+
+        let mut state = PanelState::default();
+        state.picker.navigate(PickerStage::Namespace {
+            title: "ga-ssa-scan".into(),
+            choices: vec![
+                NamespaceOption {
+                    name: "default".into(),
+                    socket: Some("/home/wlz/.config/herdr/herdr.sock".into()),
+                },
+                NamespaceOption {
+                    name: "dsh-ga-main-compare".into(),
+                    socket: Some(
+                        "/home/wlz/.config/herdr/sessions/dsh-ga-main-compare/herdr.sock".into(),
+                    ),
+                },
+            ],
+        });
+        let rows = state.rows(&[], None, None, &MachineInventory::default());
+        assert_eq!(
+            rows.iter().map(PanelRow::title).collect::<Vec<_>>(),
+            ["‹ Back", "default", "dsh-ga-main-compare"]
+        );
+        assert_eq!(
+            rows[1].detail().as_deref(),
+            Some("/home/wlz/.config/herdr/herdr.sock")
+        );
+        assert!(
+            rows[1].is_selectable(),
+            "namespace 候选必须是可选行：{rows:?}"
+        );
     }
 }

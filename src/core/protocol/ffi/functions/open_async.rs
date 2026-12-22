@@ -10,7 +10,7 @@ use crate::protocol::candidate::{CandidateRef, OpenRequest};
 use crate::transport::ConnectionRegistry;
 use crate::workspace::Workspace;
 
-use super::support::{json_error, json_string, MuxtermHandle};
+use super::support::{json_error, json_open_error, json_string, MuxtermHandle};
 
 enum Opened {
     Existing(Box<ResolvedTarget>),
@@ -197,7 +197,9 @@ pub unsafe extern "C" fn muxterm_open_poll_json(
         handle.connections.merge(received.0);
         let opened = match received.1 {
             Ok(opened) => opened,
-            Err(error) => return json_error(format!("{error:#}")),
+            // Resolver 失败（namespace 选择 / 没有运行中的 Herdr / 同名歧义）
+            // 保留结构化错误信封：前端要按 code 与 namespaces 渲染选择列表。
+            Err(error) => return json_open_error(&error),
         };
         let resolved = match &opened {
             Opened::Existing(resolved) => resolved.as_ref(),
@@ -281,6 +283,55 @@ mod tests {
         assert!(
             !message.contains("already pending"),
             "stale pending 必须先丢掉再处理新请求：{message}"
+        );
+        unsafe { muxterm_free(h) };
+    }
+
+    /// Resolver 的 namespace 选择错误必须带结构化候选，不能只剩一句
+    /// 拼出来的文案：GPUI 靠 `namespaces` 渲染选择列表，再把选中的 name
+    /// 放进 OpenRequest 重试。
+    #[test]
+    fn open_poll_preserves_structured_namespace_choices() {
+        let h = muxterm_catalog_new();
+        assert!(!h.is_null());
+        let (sender, receiver) = mpsc::channel::<(ConnectionRegistry, anyhow::Result<Opened>)>();
+        let error = anyhow::Error::new(crate::catalog::ResolveError::NamespaceChoiceRequired {
+            identity: "17:herdr-provisional|3:ssh|5:ryzen".into(),
+            candidates: vec![
+                crate::catalog::NamespaceChoice {
+                    name: "default".into(),
+                    socket: Some("/home/wlz/.config/herdr/herdr.sock".into()),
+                },
+                crate::catalog::NamespaceChoice {
+                    name: "dsh-ga-main-compare".into(),
+                    socket: Some(
+                        "/home/wlz/.config/herdr/sessions/dsh-ga-main-compare/herdr.sock".into(),
+                    ),
+                },
+            ],
+        });
+        sender
+            .send((ConnectionRegistry::new(), Err(error)))
+            .expect("pending open result");
+        unsafe {
+            (*h).pending_open = Some(PendingOpen {
+                receiver,
+                request: None,
+                started_at: Instant::now(),
+            });
+        }
+
+        let result = value(unsafe { muxterm_open_poll_json(h, false) });
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["error"]["code"], "namespace_choice_required");
+        assert_eq!(result["error"]["namespaces"][0]["name"], "default");
+        assert_eq!(
+            result["error"]["namespaces"][0]["socket"],
+            "/home/wlz/.config/herdr/herdr.sock"
+        );
+        assert_eq!(
+            result["error"]["namespaces"][1]["name"],
+            "dsh-ga-main-compare"
         );
         unsafe { muxterm_free(h) };
     }

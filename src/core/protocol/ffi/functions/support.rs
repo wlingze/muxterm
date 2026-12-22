@@ -36,13 +36,25 @@ pub(crate) fn json_error(error: impl std::fmt::Display) -> *mut c_char {
 }
 
 pub(crate) fn json_resolve_error(error: &crate::catalog::ResolveError) -> *mut c_char {
+    let mut payload = serde_json::json!({
+        "code": error.code(),
+        "stage": error.stage().to_string(),
+        "message": error.to_string(),
+    });
+    // namespace 选择必须带结构化候选（name + socket），不能只靠显示文案：
+    // 前端据此渲染选择列表并在重试时把选中的 name 传回 OpenRequest。
+    if let Some(choices) = error.namespace_choices() {
+        payload["namespaces"] = serde_json::json!(choices
+            .iter()
+            .map(|choice| serde_json::json!({
+                "name": choice.name,
+                "socket": choice.socket,
+            }))
+            .collect::<Vec<_>>());
+    }
     json_string(serde_json::json!({
         "ok": false,
-        "error": {
-            "code": error.code(),
-            "stage": error.stage().to_string(),
-            "message": error.to_string(),
-        },
+        "error": payload,
     }))
 }
 

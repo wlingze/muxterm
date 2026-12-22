@@ -630,6 +630,7 @@ impl QuickConnectEntry {
             candidate: self.candidate_ref(),
             intent,
             template: None,
+            namespace: None,
             activate: true,
         }
     }

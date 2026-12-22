@@ -167,6 +167,7 @@ impl ExistingEntry {
             },
             intent: ClientOpenIntent::AttachOnly,
             template: None,
+            namespace: None,
             activate: true,
         }
     }

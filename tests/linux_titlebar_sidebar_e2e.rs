@@ -694,6 +694,7 @@ fn asynchronous_open_has_navigable_loading_page() {
             },
             intent: ClientOpenIntent::AttachOnly,
             template: None,
+            namespace: None,
             activate: true,
         };
         app.test_start_open(request.clone());

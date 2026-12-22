@@ -842,6 +842,9 @@ pub struct ClientOpenRequest {
     pub intent: ClientOpenIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// 用户在 namespace 选择列表里明确选中的 Herdr named session。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default = "default_activate")]
     pub activate: bool,
 }
@@ -4041,6 +4044,7 @@ mod tests {
             },
             intent: ClientOpenIntent::AttachOnly,
             template: None,
+            namespace: None,
             activate: false,
         };
         let encoded = serde_json::to_value(&request).expect("open request should encode");

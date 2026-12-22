@@ -675,6 +675,12 @@ Project / discovery 行用 Core 记账的 attach 频率排序（`attach-history.
 | `Muxterm Info` | 独立小窗口（`MuxtermInfoWindowController`） | 同内容的前端浮层，Esc 关闭 |
 | 现有 runtime 去重键 | `transport\|runtime\|session\|socket\|workspace_id\|name` | `(transport, target, runtime, session, socket, workspace_id)`：与 Swift 同语义，不按 name 去重（同 session 多个 Herdr workspace 是不同身份） |
 
+Project / worktree 打开时若目标上有多个运行中的 Herdr namespace，Core 返回
+`namespace_choice_required`；面板进入 `PickerStage::Namespace` 列出 `name +
+target-side socket`，选中后用同一 Candidate 加上 `OpenRequest.namespace`
+重试（不会静默落到 `default`）。打开成功后 `adopt_runtime_identity` 把
+session / socket / workspace_id 写回 Project，下次不再询问。
+
 
 ## 8.1 跨平台状态（2026-11-19 更新）
 
