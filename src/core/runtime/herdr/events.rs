@@ -207,6 +207,20 @@ fn nested_id<'a>(value: &'a Value, object: &str, id: &str) -> Option<&'a str> {
     value.get(object)?.get(id)?.as_str()
 }
 
+/// 从 `events.subscribe` 的 error 里取出被拒绝的 pane id。
+///
+/// 协议 19 返回 `{"code":"pane_not_found","message":"pane w4:pBF not found"}`；
+/// 只接受这个 code，避免把别的错误误判成「该丢 scope」。
+fn pane_not_found_id(error: &Value) -> Option<String> {
+    if error.get("code").and_then(Value::as_str) != Some("pane_not_found") {
+        return None;
+    }
+    let message = error.get("message").and_then(Value::as_str)?;
+    let rest = message.strip_prefix("pane ")?;
+    let pane = rest.strip_suffix(" not found")?.trim();
+    (!pane.is_empty()).then(|| pane.to_string())
+}
+
 /// 同一波 topology 事件只打一次 `session.snapshot`。
 ///
 /// test-2026-1010-1103：输入 grok 后 agent/pane 事件挤在一条订阅里。
@@ -365,48 +379,116 @@ impl EventStream {
         pane_ids: &[String],
         tx: Sender<EventStreamEvent>,
     ) -> Result<Self> {
-        let channel = session.open_socket_channel(session.socket_path())?;
-        let mut stream = ChannelIo::with_read_timeout(channel.clone(), Duration::from_secs(5));
+        Self::start_with_resync(session, workspace_id, pane_ids, tx, false)
+    }
 
-        let mut subscriptions = GLOBAL_SUBSCRIPTIONS
-            .iter()
-            .map(|kind| serde_json::json!({ "type": kind }))
-            .collect::<Vec<_>>();
-        subscriptions.extend(pane_ids.iter().map(|pane_id| {
-            serde_json::json!({
-                "type": "pane.agent_status_changed",
-                "pane_id": pane_id,
-            })
-        }));
-        let request = serde_json::json!({
-            "id": format!("muxterm-events-{workspace_id}"),
-            "method": "events.subscribe",
-            "params": { "subscriptions": subscriptions },
-        });
-        stream
-            .write_all((request.to_string() + "\n").as_bytes())
-            .context("写 Herdr events.subscribe 失败")?;
-        stream.flush().ok();
+    /// `resync=true`：订阅建立后先取一次权威 snapshot 再读事件。
+    ///
+    /// 订阅失败期间（SSH EOF、旧 pane scope 被拒）Runtime 可能一直停在旧
+    /// 拓扑：关闭的 pane/tab 不会消失，mutation 也等不到收敛。重连成功时
+    /// 主动补一张快照，把「订阅建立」变成一次确定的拓扑校准。
+    pub fn start_with_resync(
+        session: Arc<HerdrSession>,
+        workspace_id: &str,
+        pane_ids: &[String],
+        tx: Sender<EventStreamEvent>,
+        mut resync: bool,
+    ) -> Result<Self> {
+        // Herdr 对不存在 pane 的 `pane.agent_status_changed` scope 会拒绝
+        // *整条* events.subscribe。一个已关闭的 pane 就足以让事件流永久
+        // 建立不起来（snapshot 也再不会回来）。逐个剔除被拒的 pane scope
+        // 重试：拓扑事件比单个 pane 的 agent 状态重要，缺失的 pane 会让
+        // 下一次快照 prune 掉。
+        let mut pane_ids = pane_ids.to_vec();
+        let (channel, mut reader) = loop {
+            let channel = session.open_socket_channel(session.socket_path())?;
+            let mut stream = ChannelIo::with_read_timeout(channel.clone(), Duration::from_secs(5));
 
-        let mut reader = BufReader::new(stream);
-        let mut ack = String::new();
-        reader
-            .read_line(&mut ack)
-            .context("读取 Herdr events.subscribe ack 失败")?;
-        let ack: Value = serde_json::from_str(&ack)
-            .with_context(|| format!("解析 Herdr events.subscribe ack 失败: {ack}"))?;
-        if let Some(error) = ack.get("error") {
-            bail!("Herdr events.subscribe 失败: {error}");
-        }
-        if ack.get("result").is_none() {
-            bail!("Herdr events.subscribe ack 缺 result: {ack}");
-        }
-        reader.get_mut().clear_read_timeout();
+            let mut subscriptions = GLOBAL_SUBSCRIPTIONS
+                .iter()
+                .map(|kind| serde_json::json!({ "type": kind }))
+                .collect::<Vec<_>>();
+            subscriptions.extend(pane_ids.iter().map(|pane_id| {
+                serde_json::json!({
+                    "type": "pane.agent_status_changed",
+                    "pane_id": pane_id,
+                })
+            }));
+            let request = serde_json::json!({
+                "id": format!("muxterm-events-{workspace_id}"),
+                "method": "events.subscribe",
+                "params": { "subscriptions": subscriptions },
+            });
+            stream
+                .write_all((request.to_string() + "\n").as_bytes())
+                .context("写 Herdr events.subscribe 失败")?;
+            stream.flush().ok();
+
+            let mut reader = BufReader::new(stream);
+            let mut ack = String::new();
+            reader
+                .read_line(&mut ack)
+                .context("读取 Herdr events.subscribe ack 失败")?;
+            let ack: Value = serde_json::from_str(&ack)
+                .with_context(|| format!("解析 Herdr events.subscribe ack 失败: {ack}"))?;
+            if let Some(error) = ack.get("error") {
+                if let Some(missing) = pane_not_found_id(error)
+                    .filter(|missing| pane_ids.iter().any(|pane| pane == missing))
+                {
+                    tracing::warn!(
+                        target = "muxterm::herdr",
+                        workspace = %workspace_id,
+                        pane = %missing,
+                        remaining = pane_ids.len().saturating_sub(1),
+                        "events.subscribe 拒绝已失效 pane；剔除该 scope 后重试"
+                    );
+                    pane_ids.retain(|pane| pane != &missing);
+                    // 被剔掉的 scope 可能对应刚关闭的 pane：订阅成功后再补
+                    // 一张快照，别让旧拓扑一直留到下一次事件。
+                    resync = true;
+                    continue;
+                }
+                bail!("Herdr events.subscribe 失败: {error}");
+            }
+            if ack.get("result").is_none() {
+                bail!("Herdr events.subscribe ack 缺 result: {ack}");
+            }
+            reader.get_mut().clear_read_timeout();
+            break (channel, reader);
+        };
 
         let workspace_id = workspace_id.to_string();
         let dropping = std::sync::Arc::new(AtomicBool::new(false));
         let reader_dropping = std::sync::Arc::clone(&dropping);
         let handle = std::thread::spawn(move || {
+            // 重连先补权威快照：事件只描述「变化」，订阅断档期间的关闭/移动
+            // 不会重放。失败时只提示，不拆刚建立的订阅。
+            if resync && !reader_dropping.load(Ordering::Acquire) {
+                match session.snapshot() {
+                    Ok(snapshot) => {
+                        if tx
+                            .send(EventStreamEvent::Snapshot {
+                                // 拓扑校准不携带改名语义。
+                                cause: HerdrEventKind::PaneClosed,
+                                snapshot,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        if tx
+                            .send(EventStreamEvent::RefreshFailed(format!(
+                                "重连后首次 snapshot 失败: {err:#}"
+                            )))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
             let mut coalesce = SnapshotCoalesce::new(Instant::now());
             loop {
                 if reader_dropping.load(Ordering::Acquire) {
@@ -543,6 +625,152 @@ impl Drop for EventStream {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_not_found_scope_is_parsed_from_the_subscribe_error() {
+        assert_eq!(
+            pane_not_found_id(&serde_json::json!({
+                "code": "pane_not_found",
+                "message": "pane w4:pBF not found"
+            })),
+            Some("w4:pBF".to_string())
+        );
+        assert_eq!(
+            pane_not_found_id(&serde_json::json!({
+                "code": "invalid_params",
+                "message": "pane w4:pBF not found"
+            })),
+            None,
+            "other error codes must not silently drop pane scopes"
+        );
+        assert_eq!(
+            pane_not_found_id(&serde_json::json!({ "code": "pane_not_found" })),
+            None
+        );
+    }
+
+    /// 一个已经关闭的 pane scope 会让整条 events.subscribe 失败。剔除该
+    /// scope 后必须能建立订阅，否则 Runtime 永远等不到 pane.closed 和快照。
+    #[test]
+    fn subscribe_retries_without_a_pane_the_server_rejects() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("muxterm-evtscope-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let read_subscribe = |listener: &UnixListener| {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                (reader, line)
+            };
+            let (mut first, first_line) = read_subscribe(&listener);
+            assert!(
+                first_line.contains("w4:pBF"),
+                "first attempt must include the stale pane: {first_line}"
+            );
+            // 第一次带失效 pane：整条订阅被拒。
+            first
+                .get_mut()
+                .write_all(
+                    b"{\"error\":{\"code\":\"pane_not_found\",\"message\":\"pane w4:pBF not found\"}}\n",
+                )
+                .unwrap();
+            first.get_mut().flush().ok();
+            drop(first);
+
+            let (mut second, second_line) = read_subscribe(&listener);
+            assert!(
+                !second_line.contains("w4:pBF"),
+                "retry must drop the rejected pane scope: {second_line}"
+            );
+            assert!(
+                second_line.contains("w4:p1"),
+                "healthy pane scopes must stay subscribed: {second_line}"
+            );
+            second.get_mut().write_all(b"{\"result\":{}}\n").unwrap();
+            second.get_mut().flush().ok();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let session = std::sync::Arc::new(HerdrSession::new("test", &socket));
+        let (tx, _rx) = mpsc::channel();
+        let stream = EventStream::start(
+            session,
+            "w4",
+            &["w4:pBF".to_string(), "w4:p1".to_string()],
+            tx,
+        )
+        .expect("start must retry without the rejected pane scope");
+        drop(stream);
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 重连后的首个快照是拓扑校准：订阅断档期间的关闭/移动不会被重放。
+    #[test]
+    fn resync_subscription_delivers_an_initial_snapshot() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::mpsc;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("muxterm-evtsync-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let (subscribe, _) = listener.accept().unwrap();
+            let mut subscribe = BufReader::new(subscribe);
+            let mut line = String::new();
+            subscribe.read_line(&mut line).unwrap();
+            assert!(line.contains("events.subscribe"), "{line}");
+            subscribe.get_mut().write_all(b"{\"result\":{}}\n").unwrap();
+            subscribe.get_mut().flush().ok();
+
+            let (snapshot, _) = listener.accept().unwrap();
+            let mut snapshot = BufReader::new(snapshot);
+            line.clear();
+            snapshot.read_line(&mut line).unwrap();
+            assert!(line.contains("session.snapshot"), "{line}");
+            snapshot
+                .get_mut()
+                .write_all(b"{\"result\":{\"snapshot\":{\"version\":\"0.9.5\",\"protocol\":22}}}\n")
+                .unwrap();
+            snapshot.get_mut().flush().ok();
+            std::thread::sleep(Duration::from_millis(100));
+        });
+
+        let session = std::sync::Arc::new(HerdrSession::new("test", &socket));
+        let (tx, rx) = mpsc::channel();
+        let stream = EventStream::start_with_resync(session, "w4", &[], tx, true)
+            .expect("start resynced event stream");
+        let event = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("resync must deliver a snapshot");
+        match event {
+            EventStreamEvent::Snapshot { snapshot, .. } => {
+                assert_eq!(snapshot.protocol, 22);
+                assert_eq!(snapshot.version, "0.9.5");
+            }
+            other => panic!("expected snapshot, got {other:?}"),
+        }
+        drop(stream);
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn every_global_subscription_has_a_known_kind() {

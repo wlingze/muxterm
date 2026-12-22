@@ -681,6 +681,11 @@ pub struct PaneRecord {
     pub agent_session: Option<AgentSessionRecord>,
     pub scroll: Option<PaneScrollRecord>,
     pub revision: u64,
+    /// Herdr 在 server/session restore 后保留的「占位 pane」标记。
+    ///
+    /// 这类 pane 仍在 `pane.list` 里，但没有可 attach 的 terminal；对它
+    /// 开 observe/control 流只会得到 `terminal ... not found`。
+    pub restore_error: Option<String>,
 }
 
 impl PaneRecord {
@@ -707,6 +712,7 @@ impl PaneRecord {
                 .and_then(AgentSessionRecord::from_json),
             scroll: v.get("scroll").and_then(PaneScrollRecord::from_json),
             revision: v.get("revision").and_then(Value::as_u64).unwrap_or(0),
+            restore_error: optional_string(v, "restore_error"),
         })
     }
 }

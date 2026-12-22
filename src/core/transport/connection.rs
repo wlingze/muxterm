@@ -1,7 +1,7 @@
 //! Reusable target connection identity and bounded command adapter.
 
 #[cfg(unix)]
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::transport::local::LocalProcessTransport;
@@ -31,6 +31,16 @@ pub struct Connect {
     target: String,
     #[cfg(unix)]
     unix_forwards: Mutex<HashMap<PathBuf, Weak<SshUnixSocketForward>>>,
+    /// 正在启动中的 forward 路径（single-flight）。
+    ///
+    /// 一次 tab 切换可能同时要开几十条 channel；若每个都自行 spawn
+    /// `ssh -L`，只会有一个成功，其余刚建好就被 Drop（日志里的
+    /// 「连接建立/销毁很频繁」）。同一条路径同时只允许一个 starter，
+    /// 其他调用等它把本地 socket 建好再复用。
+    #[cfg(unix)]
+    unix_forward_starts: Mutex<HashSet<PathBuf>>,
+    #[cfg(unix)]
+    unix_forward_started: Condvar,
 }
 
 impl Connect {
@@ -41,6 +51,10 @@ impl Connect {
             target: target.into(),
             #[cfg(unix)]
             unix_forwards: Mutex::new(HashMap::new()),
+            #[cfg(unix)]
+            unix_forward_starts: Mutex::new(HashSet::new()),
+            #[cfg(unix)]
+            unix_forward_started: Condvar::new(),
         })
     }
 
@@ -369,25 +383,63 @@ impl Drop for SshTcpPortForward {
 /// Windows 走 TCP/命名管道，没有这个注册表。
 #[cfg(unix)]
 fn forward_for_path(
-    forwards: &std::sync::Mutex<std::collections::HashMap<PathBuf, Weak<SshUnixSocketForward>>>,
+    forwards: &Mutex<HashMap<PathBuf, Weak<SshUnixSocketForward>>>,
+    starting: &Mutex<HashSet<PathBuf>>,
+    started: &Condvar,
     remote_path: &Path,
     start: impl FnOnce() -> anyhow::Result<SshUnixSocketForward>,
 ) -> anyhow::Result<Arc<SshUnixSocketForward>> {
-    {
-        let mut guard = forwards
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
-        if let Some(forward) = guard.get(remote_path).and_then(Weak::upgrade) {
-            return Ok(forward);
+    loop {
+        {
+            let mut guard = forwards
+                .lock()
+                .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
+            if let Some(forward) = guard.get(remote_path).and_then(Weak::upgrade) {
+                return Ok(forward);
+            }
+            // 清掉已死的 weak 项，避免远端 socket 路径长期累积。
+            guard.remove(remote_path);
         }
-        // 清掉已死的 weak 项，避免远端 socket 路径长期累积。
-        guard.remove(remote_path);
-        // 交还锁再启动：并发请求各自启动，输的那份 Drop 时杀掉自己的 ssh。
+        let mut guard = starting
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward starter poisoned"))?;
+        if !guard.contains(remote_path) {
+            guard.insert(remote_path.to_path_buf());
+            drop(guard);
+            break;
+        }
+        // 等待别的 starter 时用有限时长轮询：starter 失败/panic 也必须能让
+        // 下一个人接手，不能把整条 forward 路径永久锁死。
+        let _ = started.wait_timeout(guard, Duration::from_secs(7));
     }
-    let forward = Arc::new(start()?);
+
+    // 抢到 starter：启动期间不持注册表锁，也不让同路径的其他人重复 spawn。
+    let displaced = std::panic::catch_unwind(std::panic::AssertUnwindSafe(start));
+    {
+        let mut guard = starting
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward starter poisoned"))?;
+        guard.remove(remote_path);
+        started.notify_all();
+    }
+    let forward = match displaced {
+        Ok(result) => Arc::new(result?),
+        Err(payload) => {
+            return Err(anyhow::anyhow!(
+                "SSH UnixSocket forward starter panicked: {}",
+                payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic")
+            ));
+        }
+    };
     let mut guard = forwards
         .lock()
         .map_err(|_| anyhow::anyhow!("SSH UnixSocket forward registry poisoned"))?;
+    // 正常不会有别人插入（starter 唯一），但保留升级检查以防旧线程
+    // 在 starter 期间塞入一个更新版本的 forward。
     if let Some(existing) = guard.get(remote_path).and_then(Weak::upgrade) {
         return Ok(existing);
     }
@@ -401,9 +453,13 @@ impl Connect {
         &self,
         remote_path: &Path,
     ) -> anyhow::Result<Arc<SshUnixSocketForward>> {
-        forward_for_path(&self.unix_forwards, remote_path, || {
-            SshUnixSocketForward::start(&self.target, remote_path)
-        })
+        forward_for_path(
+            &self.unix_forwards,
+            &self.unix_forward_starts,
+            &self.unix_forward_started,
+            remote_path,
+            || SshUnixSocketForward::start(&self.target, remote_path),
+        )
     }
 
     #[cfg(unix)]
@@ -842,8 +898,10 @@ mod tests {
     #[test]
     fn unix_forward_lives_only_as_long_as_its_channels() {
         let forwards = Mutex::new(std::collections::HashMap::new());
+        let starting = Mutex::new(HashSet::new());
+        let started = Condvar::new();
         let remote = Path::new("/remote/herdr.sock");
-        let first = forward_for_path(&forwards, remote, || {
+        let first = forward_for_path(&forwards, &starting, &started, remote, || {
             SshUnixSocketForward::start_test_forward(remote)
         })
         .expect("first forward");
@@ -851,7 +909,7 @@ mod tests {
         let directory = first.local_path().parent().unwrap().to_path_buf();
         assert!(directory.exists());
 
-        let second = forward_for_path(&forwards, remote, || {
+        let second = forward_for_path(&forwards, &starting, &started, remote, || {
             panic!("缓存命中时不得重复启动 forward")
         })
         .expect("cache hit");
@@ -879,28 +937,32 @@ mod tests {
         );
     }
 
-    /// 启动 forward 时不能拿着注册表锁：慢 forward 会把同一连接上所有
-    /// channel open（包括打开 workspace 的 snapshot）串行堵死。
+    /// 同一条 forward 路径只能有一个 starter。
     ///
-    /// 用「启动闭包先发信号再睡」把并发暴露出来：持锁实现里第二个线程
-    /// 根本进不了闭包，`recv_timeout` 直接超时。
+    /// 一次 tab 切换可能同时开几十条 channel；并发 spawn 会只活一个、其余
+    /// 刚建好就被杀。第二个请求必须等第一个结束（成功复用 / 失败后接手），
+    /// 不能同时再 spawn 一份 ssh。
     #[cfg(unix)]
     #[test]
-    fn forward_start_does_not_hold_the_registry_lock() {
+    fn forward_start_is_single_flight_per_path() {
         use std::sync::{mpsc, Arc, Mutex};
 
         let forwards: Arc<
             Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<SshUnixSocketForward>>>,
         > = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let starting: Arc<Mutex<HashSet<PathBuf>>> = Arc::new(Mutex::new(HashSet::new()));
+        let started = Arc::new(Condvar::new());
         let (first_tx, first_rx) = mpsc::channel();
         let (second_tx, second_rx) = mpsc::channel();
         let path = PathBuf::from("/remote/herdr.sock");
 
         let first = {
             let forwards = Arc::clone(&forwards);
+            let starting = Arc::clone(&starting);
+            let started = Arc::clone(&started);
             let path = path.clone();
             std::thread::spawn(move || {
-                forward_for_path(&forwards, &path, || {
+                forward_for_path(&forwards, &starting, &started, &path, || {
                     let _ = first_tx.send(());
                     std::thread::sleep(std::time::Duration::from_millis(600));
                     Err(anyhow::anyhow!("slow forward"))
@@ -911,20 +973,29 @@ mod tests {
             .recv_timeout(std::time::Duration::from_millis(200))
             .expect("第一个 forward 必须真的开始启动");
 
-        // 第二个请求必须能并发进入自己的启动闭包，而不是排在锁后面。
         let second = {
             let forwards = Arc::clone(&forwards);
+            let starting = Arc::clone(&starting);
+            let started = Arc::clone(&started);
             let path = path.clone();
             std::thread::spawn(move || {
-                forward_for_path(&forwards, &path, || {
+                forward_for_path(&forwards, &starting, &started, &path, || {
                     let _ = second_tx.send(());
                     Err(anyhow::anyhow!("second forward"))
                 })
             })
         };
+        // 第一个还在启动：第二个必须等待，而不是再 spawn 一份 ssh。
+        assert!(
+            second_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_err(),
+            "第二个 forward 不能与第一个并发启动"
+        );
+        // 第一个失败后，等待者接手启动。
         second_rx
-            .recv_timeout(std::time::Duration::from_millis(200))
-            .expect("第二个 forward 必须能并发启动，不能排在上一个的锁后面");
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("第一个失败后第二个必须接手启动");
         assert!(
             second.join().expect("second thread").is_err(),
             "启动失败要如实返回错误"

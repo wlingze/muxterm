@@ -100,6 +100,18 @@ const STREAM_STORM_BACKOFF_MS: [u64; 4] = [1_000, 2_000, 4_000, 8_000];
 /// 单个 start 的兜底上限：worker 既不 Started 也不 Failed 时不能让限流闸门卡死。
 const STREAM_START_WATCHDOG: Duration = Duration::from_secs(20);
 
+/// 事件订阅不可用时的权威拓扑校准周期。
+///
+/// 一次 `session.snapshot` 是一条短连接；3s 的代价远小于「关闭的 pane
+/// 永远留在界面上」。事件订阅正常时不会走这条路径，只在显式请求时刷新。
+const TOPOLOGY_REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+
+/// mutation/probe worker 的兜底上限。
+///
+/// `open_channel` / SSH 转发没有总超时时，一个 worker 可以卡很久；它占着
+/// `mutation_io` 会让后续 split/new-tab 永远排不上队（用户看到「没反应」）。
+const MUTATION_IO_WATCHDOG: Duration = Duration::from_secs(10);
+
 /// Herdr headless/background snapshots use zero-sized rects until a client
 /// provides a viewport. Keep that wire sentinel inside this adapter.
 const DEFAULT_HERDR_COLS: u16 = 80;
@@ -191,6 +203,26 @@ pub struct HerdrRuntime {
     event_stream: Option<EventStream>,
     event_start: Option<(u64, mpsc::Receiver<Result<EventStream>>)>,
     event_restart_pending: bool,
+    /// 事件订阅失败后的重试时间与连续失败数（指数退避，封顶）。
+    ///
+    /// 旧实现失败一次就只等下一次拓扑变化；订阅活在一条死 SSH 通道上时
+    /// 可以永远不恢复，UI 停在旧拓扑（关闭的 pane 不消失、mutation 不收敛）。
+    event_retry_at: Option<Instant>,
+    event_failures: u32,
+    /// 当前订阅建立时刻：活过 5s 才清零连续失败计数，防止「连上即断」
+    /// 每 250ms 重连一次。
+    event_live_since: Option<Instant>,
+    /// 事件流不可用时的周期性权威拓扑校准（`session.snapshot`）。
+    topology_probe: Option<mpsc::Receiver<anyhow::Result<SessionSnapshot>>>,
+    topology_probe_at: Option<Instant>,
+    topology_refresh_at: Option<Instant>,
+    /// 显式请求一次尽快刷新（close 成功、pane_not_found 等）。
+    topology_refresh_due: bool,
+    /// Herdr 明确报告 restore 失败（或 terminal 无法 attach）的 pane。
+    ///
+    /// 这类 pane 在 `pane.list` 里仍然存在，但 `terminal` 流永远开不起来：
+    /// 旧实现会按退避无限重连，每轮都新建 SSH channel。
+    pane_restore_errors: HashMap<PaneId, String>,
     pending_index_seeds: HashMap<PaneId, mpsc::Receiver<Result<Vec<u8>>>>,
     /// pane 根进程 pid（`pane.process_info` 的 shell_pid），端口归属用。
     ///
@@ -221,9 +253,34 @@ pub struct HerdrRuntime {
     /// 通道未排序），晚到会把焦点回退到创建前。短窗口内钉住 settled 焦点，
     /// 直到用户焦点意图或窗口到期。
     focus_pin: Option<FocusPin>,
+    /// 分隔条拖动的写回 worker（export + set_split_ratio 都在后台）。
+    ///
+    /// 两次 SSH RPC 在真机上约 500ms；放在 poll 线程上做会让拖拽松手时
+    /// 整窗冻一拍。请求按 (tab, pane, dir) 合批，只提交最后一次拖动。
+    axis_resize_tx: Option<mpsc::Sender<AxisResizeRequest>>,
+    axis_resize_rx: Option<mpsc::Receiver<AxisResizeResult>>,
+    axis_resize_revision: u64,
     /// Compatibility-only SSH forwarding child for direct test construction.
     /// Production provider paths use TargetConnection-backed channels.
     forward: Option<std::process::Child>,
+}
+
+struct AxisResizeRequest {
+    tab: TabId,
+    herdr_tab: String,
+    herdr_pane: String,
+    dir: SplitDir,
+    size: u16,
+    record: Option<LayoutRecord>,
+    revision: u64,
+}
+
+struct AxisResizeResult {
+    tab: TabId,
+    revision: u64,
+    /// `layout.set_split_ratio` 的原始响应；转换回产品 LayoutNode 放到
+    /// poll 线程做（wire pane → 产品 PaneId 的映射以当时为准）。
+    result: Result<serde_json::Value, String>,
 }
 
 enum MutationIoValue {
@@ -235,6 +292,7 @@ struct PendingMutationIo {
     operation_id: u64,
     generation: u64,
     is_probe: bool,
+    started_at: Instant,
     receiver: mpsc::Receiver<Result<MutationIoValue>>,
 }
 
@@ -457,24 +515,38 @@ impl HerdrRuntime {
     }
 
     fn drain_close_results(&mut self) {
+        let mut settled = false;
         self.pending_closes.retain(|tab, receiver| match receiver.try_recv() {
-            Ok(Ok(())) => false,
+            Ok(Ok(())) => {
+                settled = true;
+                false
+            }
             Ok(Err(error)) => {
-                tracing::warn!(target = "muxterm::herdr", tab = %tab, error = %error, "tab.close 失败");
+                settled = true;
+                tracing::warn!(target = "muxterm::herdr", tab = %tab, error = %format_args!("{error:#}"), "tab.close 失败");
                 false
             }
             Err(mpsc::TryRecvError::Disconnected) => false,
             Err(mpsc::TryRecvError::Empty) => true,
         });
         self.pending_pane_closes.retain(|pane, receiver| match receiver.try_recv() {
-            Ok(Ok(())) => false,
+            Ok(Ok(())) => {
+                settled = true;
+                false
+            }
             Ok(Err(error)) => {
-                tracing::warn!(target = "muxterm::herdr", pane = %pane, error = %error, "pane.close 失败");
+                settled = true;
+                tracing::warn!(target = "muxterm::herdr", pane = %pane, error = %format_args!("{error:#}"), "pane.close 失败");
                 false
             }
             Err(mpsc::TryRecvError::Disconnected) => false,
             Err(mpsc::TryRecvError::Empty) => true,
         });
+        // close 已成功（或失败原因可能是目标已不存在）：立即用 snapshot 校准。
+        // 事件订阅死掉时，这一拍就是「关闭 pane 立即消失」的唯一途径。
+        if settled {
+            self.request_topology_refresh();
+        }
     }
 
     /// 绑定共享 session + 一个 Herdr workspace_id（如 `w1`）。
@@ -525,6 +597,14 @@ impl HerdrRuntime {
             event_stream: None,
             event_start: None,
             event_restart_pending: false,
+            event_retry_at: None,
+            event_failures: 0,
+            event_live_since: None,
+            topology_probe: None,
+            topology_probe_at: None,
+            topology_refresh_at: None,
+            topology_refresh_due: false,
+            pane_restore_errors: HashMap::new(),
             pending_index_seeds: HashMap::new(),
             pane_pids: HashMap::new(),
             pane_pid_probe: None,
@@ -541,6 +621,9 @@ impl HerdrRuntime {
             session_clipboard: None,
             lifecycle_generation: 0,
             focus_pin: None,
+            axis_resize_tx: None,
+            axis_resize_rx: None,
+            axis_resize_revision: 0,
             forward: None,
         }
     }
@@ -651,69 +734,122 @@ impl HerdrRuntime {
         ))
     }
 
-    /// 把「首子树多少格」写回 Herdr 的 split 比例。
+    /// 把「首子树多少格」写回 Herdr 的 split 比例（后台执行）。
     ///
     /// Herdr 的 ratio 是首子树占比，且 `first = round(extent * ratio)`（不额外
-    /// 扣分隔列，实测 120 格 0.3 → 36）。所以：
+    /// 扣分隔列，实测 120 格 0.3 → 36）。写回需要两次 RPC：
     /// 1. `layout.export` 拿权威 BSP 树，按「方向 + first 边缘叶子」定位分隔条；
-    /// 2. 这个节点的格子跨度 = 它所有叶子 rect 的包围盒；
-    /// 3. `ratio = size / extent`，`layout.set_split_ratio` 写回。
-    fn resize_pane_axis(
-        &mut self,
-        tab: TabId,
-        dir: SplitDir,
-        herdr_pane: &str,
-        size: u16,
-    ) -> Result<(), String> {
-        let Some(herdr_tab) = self.tab_to_herdr_tab.get(&tab) else {
-            return Err(format!("tab {tab} 缺 Herdr id"));
+    /// 2. `layout.set_split_ratio` 提交比例。
+    ///
+    /// 两次 RPC 串行在慢 SSH 上约 500ms，不能占着 poll 线程。
+    fn enqueue_axis_resize(&mut self, tab: TabId, dir: SplitDir, herdr_pane: String, size: u16) {
+        let Some(herdr_tab) = self.tab_to_herdr_tab.get(&tab).cloned() else {
+            tracing::warn!(target = "muxterm::herdr", tab = %tab, "resize_axis: tab 缺 Herdr id");
+            return;
         };
-        let exported = self
-            .session
-            .call("layout.export", serde_json::json!({ "tab_id": herdr_tab }))
-            .map_err(|error| format!("Herdr layout.export 失败: {error}"))?;
-        let root = exported
-            .get("layout")
-            .and_then(|layout| layout.get("root"))
-            .ok_or_else(|| "Herdr layout.export 缺 root".to_string())?;
-        let tree = ExportNode::from_json(root)
-            .ok_or_else(|| "Herdr layout.export root 无法解析".to_string())?;
-        let (path, node) = tree
-            .find_split(herdr_pane, dir)
-            .ok_or_else(|| format!("pane {herdr_pane} 所在的 {dir:?} 分隔条不存在"))?;
-
-        let mut leaves = Vec::new();
-        node.collect_leaves(&mut leaves);
-        let extent = self
-            .split_extent_cells(tab, &leaves, dir)
-            .ok_or_else(|| format!("分隔条 {path:?} 的格子跨度未知（布局还没落定）"))?;
-        let extent = extent.max(2);
-        let ratio = (f32::from(size) / f32::from(extent)).clamp(0.05, 0.95);
-        let applied = self
-            .session
-            .call(
-                "layout.set_split_ratio",
-                serde_json::json!({
-                    "tab_id": herdr_tab,
-                    "path": path,
-                    "ratio": ratio,
-                }),
-            )
-            .map_err(|error| format!("Herdr layout.set_split_ratio 失败: {error}"))?;
-
-        // 写回成功后立刻按响应里的权威树更新产品布局。
-        //
-        // 不更新的话 Core 停留在旧比例，前端把预览 override 一丢（切 tab、
-        // 或者下一帧 prune 认为后端已经跟上）就会看到布局回退。
-        if let Some(tree) = applied
-            .get("layout")
-            .and_then(|layout| layout.get("root"))
-            .and_then(ExportNode::from_json)
-            .and_then(|node| node.to_layout_node(&self.herdr_pane_to_pane))
-        {
-            self.apply_ratio_layout(tab, tree);
+        if self.axis_resize_tx.is_none() {
+            let (req_tx, req_rx) = mpsc::channel::<AxisResizeRequest>();
+            let (res_tx, res_rx) = mpsc::channel::<AxisResizeResult>();
+            let session = Arc::clone(&self.session);
+            std::thread::Builder::new()
+                .name("muxterm-axis-resize".into())
+                .spawn(move || {
+                    while let Ok(first) = req_rx.recv() {
+                        // 同一分隔条连续拖动只提交最后一次。
+                        let mut batch: HashMap<(TabId, SplitDir, String), AxisResizeRequest> =
+                            HashMap::new();
+                        for request in std::iter::once(first).chain(req_rx.try_iter()) {
+                            batch.insert(
+                                (request.tab, request.dir, request.herdr_pane.clone()),
+                                request,
+                            );
+                        }
+                        let mut requests: Vec<_> = batch.into_values().collect();
+                        // 同一拍里不同分隔条按提交顺序写回，避免后提交的
+                        // 权威树先到、被旧响应覆盖。
+                        requests.sort_by_key(|request| request.revision);
+                        for request in requests {
+                            let result = resize_pane_axis_blocking(
+                                &session,
+                                request.record.as_ref(),
+                                &request.herdr_tab,
+                                request.dir,
+                                &request.herdr_pane,
+                                request.size,
+                            );
+                            if res_tx
+                                .send(AxisResizeResult {
+                                    tab: request.tab,
+                                    revision: request.revision,
+                                    result,
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                })
+                .ok();
+            self.axis_resize_tx = Some(req_tx);
+            self.axis_resize_rx = Some(res_rx);
         }
-        Ok(())
+        self.axis_resize_revision = self.axis_resize_revision.saturating_add(1);
+        let request = AxisResizeRequest {
+            tab,
+            herdr_tab,
+            herdr_pane,
+            dir,
+            size,
+            record: self.layout_records.get(&tab).cloned(),
+            revision: self.axis_resize_revision,
+        };
+        if self
+            .axis_resize_tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(request).is_ok())
+        {
+            return;
+        }
+        // worker 已退出：这次拖动只能丢掉；下一次拖动会重建 worker。
+        tracing::warn!(
+            target = "muxterm::herdr",
+            tab = %tab,
+            "resize_axis worker 不可用，丢弃本次写回"
+        );
+        self.axis_resize_tx = None;
+        self.axis_resize_rx = None;
+    }
+
+    /// 应用后台写回的权威布局树。
+    fn drain_axis_resize_results(&mut self) {
+        let Some(rx) = self.axis_resize_rx.as_ref() else {
+            return;
+        };
+        let results: Vec<AxisResizeResult> = rx.try_iter().collect();
+        for result in results {
+            match result.result {
+                Ok(applied) => {
+                    if let Some(tree) = applied
+                        .get("layout")
+                        .and_then(|layout| layout.get("root"))
+                        .and_then(ExportNode::from_json)
+                        .and_then(|node| node.to_layout_node(&self.herdr_pane_to_pane))
+                    {
+                        self.apply_ratio_layout(result.tab, tree);
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target = "muxterm::herdr",
+                        tab = %result.tab,
+                        revision = result.revision,
+                        error = %error,
+                        "resize_axis 写回失败"
+                    );
+                }
+            }
+        }
     }
 
     /// 只改树的比例：保留当前 active pane，并让前端收到一次布局事件。
@@ -741,24 +877,7 @@ impl HerdrRuntime {
     /// Herdr 的 ratio 按整个节点算，所以节点跨度必须取**所有**子树叶子：
     /// first 的右边界与 second 的左边界相邻，没有额外分隔列。
     fn split_extent_cells(&self, tab: TabId, leaves: &[&str], dir: SplitDir) -> Option<u16> {
-        let record = self.layout_records.get(&tab)?;
-        let mut start: Option<u16> = None;
-        let mut end: Option<u16> = None;
-        for leaf in leaves {
-            let rect = record
-                .panes
-                .iter()
-                .find(|pane| pane.pane_id == *leaf)
-                .map(|pane| pane.rect)?;
-            let (from, to) = match dir {
-                SplitDir::Horizontal => (rect.x, rect.x.saturating_add(rect.width)),
-                SplitDir::Vertical => (rect.y, rect.y.saturating_add(rect.height)),
-            };
-            start = Some(start.map_or(from, |value| value.min(from)));
-            end = Some(end.map_or(to, |value| value.max(to)));
-        }
-        let extent = end? - start?;
-        (extent > 0).then_some(extent)
+        split_extent_cells_from(self.layout_records.get(&tab)?, leaves, dir)
     }
 
     /// 测试/诊断：当前绑定的 Herdr workspace id。
@@ -899,6 +1018,7 @@ impl HerdrRuntime {
         self.herdr_pane_to_pane.clear();
         self.tab_to_herdr_tab.clear();
         self.pane_to_herdr_pane.clear();
+        self.pane_restore_errors.clear();
 
         for tab in snap
             .tabs
@@ -963,26 +1083,32 @@ impl HerdrRuntime {
                 id,
                 tab,
                 active: false,
-                title: pane
-                    .label
-                    .as_ref()
-                    .or(pane.title.as_ref())
-                    .or(pane.terminal_title_stripped.as_ref())
-                    .or(pane.terminal_title.as_ref())
-                    .cloned()
-                    .or_else(|| {
-                        pane.cwd.as_deref().map(|c| {
-                            c.rsplit('/')
-                                .next()
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("herdr")
-                                .to_string()
+                title: if pane.restore_error.is_some() {
+                    "restore failed".to_string()
+                } else {
+                    pane.label
+                        .as_ref()
+                        .or(pane.title.as_ref())
+                        .or(pane.terminal_title_stripped.as_ref())
+                        .or(pane.terminal_title.as_ref())
+                        .cloned()
+                        .or_else(|| {
+                            pane.cwd.as_deref().map(|c| {
+                                c.rsplit('/')
+                                    .next()
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("herdr")
+                                    .to_string()
+                            })
                         })
-                    })
-                    .unwrap_or_else(|| "herdr".into()),
+                        .unwrap_or_else(|| "herdr".into())
+                },
                 cols,
                 rows,
             });
+            if let Some(reason) = &pane.restore_error {
+                self.pane_restore_errors.insert(id, reason.clone());
+            }
         }
 
         // 拓扑快照可以重建 pane 数组，但不能把 agent 状态当作瞬时字段
@@ -1581,6 +1707,11 @@ impl HerdrRuntime {
     }
 
     fn seed_new_pane_async(&mut self, pane: PaneId, herdr_pane: &str) {
+        // restore 失败的 pane 没有可读屏；`pane.read` 只会返回
+        // pane_not_found，白开一条 channel。
+        if self.pane_restore_errors.contains_key(&pane) {
+            return;
+        }
         if self.pending_index_seeds.contains_key(&pane) {
             return;
         }
@@ -1602,16 +1733,18 @@ impl HerdrRuntime {
         if self.pane_pid_probe.is_some() {
             return;
         }
-        // 大多数时候 shell pid 不变；5s 一次足够了，且不在 UI 线程上跑 IPC。
+        // 大多数时候 shell pid 不变；这是端口归属的辅助信息，30s 一次
+        // 足够。旧值 5s 会在几十个 pane 的 workspace 里不断开新 RPC。
         if self
             .pane_pid_probe_at
-            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(5))
+            .is_some_and(|at| now.duration_since(at) < Duration::from_secs(30))
         {
             return;
         }
         let targets: Vec<(PaneId, String)> = self
             .panes
             .iter()
+            .filter(|pane| !self.pane_restore_errors.contains_key(&pane.id))
             .filter_map(|pane| {
                 self.pane_to_herdr_pane
                     .get(&pane.id)
@@ -1719,22 +1852,32 @@ impl HerdrRuntime {
             .as_ref()
             .cloned()
             .ok_or_else(|| anyhow!("Herdr event channel 未启动"))?;
-        let pane_ids = self
-            .panes
-            .iter()
-            .filter_map(|pane| self.pane_to_herdr_pane.get(&pane.id).cloned())
-            .collect::<Vec<_>>();
+        let pane_ids = self.attachable_herdr_panes();
         self.event_stream = Some(EventStream::start(
             Arc::clone(&self.session),
             &self.workspace_id,
             &pane_ids,
             tx,
         )?);
+        self.event_live_since = Some(Instant::now());
         Ok(())
+    }
+
+    /// 事件订阅只需要还能 attach 的 pane scope。
+    ///
+    /// restore 失败的 pane 仍在 `pane.list` 里，但对它做
+    /// `pane.agent_status_changed` scope 只会拖死整条订阅。
+    fn attachable_herdr_panes(&self) -> Vec<String> {
+        self.panes
+            .iter()
+            .filter(|pane| !self.pane_restore_errors.contains_key(&pane.id))
+            .filter_map(|pane| self.pane_to_herdr_pane.get(&pane.id).cloned())
+            .collect()
     }
 
     fn restart_event_stream(&mut self) {
         self.event_restart_pending = true;
+        self.event_retry_at = None;
         self.start_pending_event_subscription();
     }
 
@@ -1748,16 +1891,20 @@ impl HerdrRuntime {
         self.event_restart_pending = false;
         let session = Arc::clone(&self.session);
         let workspace = self.workspace_id.clone();
-        let panes: Vec<_> = self
-            .panes
-            .iter()
-            .filter_map(|p| self.pane_to_herdr_pane.get(&p.id).cloned())
-            .collect();
+        let panes = self.attachable_herdr_panes();
         let (result_tx, rx) = mpsc::channel();
         self.event_start = Some((self.lifecycle_generation, rx));
         std::thread::spawn(move || {
-            let _ = result_tx.send(EventStream::start(session, &workspace, &panes, tx));
+            let _ = result_tx.send(EventStream::start_with_resync(
+                session, &workspace, &panes, tx, true,
+            ));
         });
+    }
+
+    /// 事件订阅失败后的指数退避：250ms → 500ms → … → 10s。
+    fn event_retry_delay(failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(6);
+        Duration::from_millis(250u64.saturating_mul(1u64 << shift)).min(Duration::from_secs(10))
     }
 
     fn drain_event_start(&mut self) {
@@ -1775,10 +1922,116 @@ impl HerdrRuntime {
         self.event_start = None;
         if current {
             match result {
-                Ok(stream) => self.event_stream = Some(stream),
-                Err(error) => tracing::warn!(%error, "重建 Herdr event subscription 失败"),
+                Ok(stream) => {
+                    self.event_stream = Some(stream);
+                    self.event_retry_at = None;
+                    self.event_live_since = Some(Instant::now());
+                }
+                Err(error) => {
+                    self.event_failures = self.event_failures.saturating_add(1);
+                    let delay = Self::event_retry_delay(self.event_failures);
+                    self.event_retry_at = Some(Instant::now() + delay);
+                    self.event_restart_pending = true;
+                    // 订阅不通时事件流不会再来拓扑变化：主动用 snapshot 校准，
+                    // 否则一个已关闭的 pane 就能把 UI 永久钉在旧状态。
+                    self.request_topology_refresh();
+                    tracing::warn!(
+                        target = "muxterm::herdr",
+                        workspace = %self.workspace_id,
+                        failures = self.event_failures,
+                        retry_ms = delay.as_millis() as u64,
+                        error = %format_args!("{error:#}"),
+                        "重建 Herdr event subscription 失败（将退避重试）"
+                    );
+                }
             }
-            self.start_pending_event_subscription();
+            // 成功时不立刻重新订阅（已有活的流）；失败时交给
+            // maybe_retry_event_subscription 在退避到期后重试。
+            if self.event_retry_at.is_none() {
+                self.start_pending_event_subscription();
+            }
+        }
+    }
+
+    /// 退避到期后重新建立事件订阅。
+    fn maybe_retry_event_subscription(&mut self, now: Instant) {
+        if self.event_stream.is_some() || self.event_start.is_some() || !self.event_restart_pending
+        {
+            return;
+        }
+        if self.event_retry_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.event_retry_at = None;
+        self.start_pending_event_subscription();
+    }
+
+    fn request_topology_refresh(&mut self) {
+        self.topology_refresh_due = true;
+    }
+
+    /// 事件流不可用（或显式请求）时，用权威 snapshot 校准拓扑。
+    ///
+    /// 订阅死亡后没有 pane.closed/tab.closed 可听；周期性快照是让
+    /// 「本端已关闭、远端早已删掉」的 pane 消失的唯一可靠途径。
+    fn maybe_refresh_topology(&mut self, now: Instant) {
+        if self.status != BackendStatus::Connected {
+            return;
+        }
+        if self.topology_probe.is_some() {
+            // worker 卡在 channel open 上也必须能重新发一轮，否则一次网络
+            // 抖动就把拓扑刷新永久堵死。
+            if self
+                .topology_probe_at
+                .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(10))
+            {
+                self.topology_probe = None;
+            } else {
+                return;
+            }
+        }
+        let periodic = self.event_stream.is_none()
+            && self.event_start.is_none()
+            && self.topology_refresh_at.is_none_or(|at| now >= at);
+        if !self.topology_refresh_due && !periodic {
+            return;
+        }
+        self.topology_refresh_due = false;
+        self.topology_refresh_at = Some(now + TOPOLOGY_REFRESH_INTERVAL);
+        let session = Arc::clone(&self.session);
+        let (tx, rx) = mpsc::channel();
+        self.topology_probe = Some(rx);
+        self.topology_probe_at = Some(now);
+        std::thread::spawn(move || {
+            let _ = tx.send(session.snapshot());
+        });
+    }
+
+    fn drain_topology_probe(&mut self) {
+        let Some(rx) = self.topology_probe.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(snapshot)) => {
+                self.topology_probe = None;
+                self.topology_probe_at = None;
+                self.reconcile_snapshot(&snapshot, false);
+            }
+            Ok(Err(error)) => {
+                self.topology_probe = None;
+                self.topology_probe_at = None;
+                tracing::warn!(
+                    target = "muxterm::herdr",
+                    workspace = %self.workspace_id,
+                    error = %format_args!("{error:#}"),
+                    "Herdr 拓扑快照刷新失败"
+                );
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.topology_probe = None;
+                self.topology_probe_at = None;
+            }
         }
     }
 
@@ -1843,6 +2096,10 @@ impl HerdrRuntime {
     fn initialize_stream_slots(&mut self) {
         self.ensure_stream_channels();
         for pane in &self.panes {
+            // restore 失败的 pane 没有 terminal，开流只会得到 not found。
+            if self.pane_restore_errors.contains_key(&pane.id) {
+                continue;
+            }
             let Some(herdr_pane) = self.pane_to_herdr_pane.get(&pane.id).cloned() else {
                 continue;
             };
@@ -1877,6 +2134,15 @@ impl HerdrRuntime {
             }
         });
         for pane in &self.panes {
+            if self.pane_restore_errors.contains_key(&pane.id) {
+                if let Some(slot) = self.stream_slots.get_mut(&pane.id) {
+                    slot.state = SlotState::Absent;
+                    slot.stream = None;
+                    slot.actual_mode = None;
+                    slot.drop_pending_input("restore-failed");
+                }
+                continue;
+            }
             let Some(herdr_pane) = self.pane_to_herdr_pane.get(&pane.id).cloned() else {
                 continue;
             };
@@ -1911,6 +2177,11 @@ impl HerdrRuntime {
             .iter()
             .filter_map(|pane| {
                 let slot = self.stream_slots.get(&pane.id)?;
+                // restore 失败的 pane 永远不开流；等下一次快照把它清掉或
+                // 恢复到有 terminal 的状态。
+                if self.pane_restore_errors.contains_key(&pane.id) {
+                    return None;
+                }
                 if slot.state == SlotState::Stopped
                     || slot.state == SlotState::Degraded
                     // Backoff 只能由 maybe_start_pending_retries 在 retry_at 到期后解除。
@@ -2020,6 +2291,17 @@ impl HerdrRuntime {
     /// 递增 generation → 关旧流（Drop 发 Detach）→ 启动新流（async worker；
     /// 调用线程只登记 Starting）。generation 递增必须先于旧流 shutdown。
     fn start_stream_replacing(&mut self, pane: PaneId, mode: StreamMode, takeover: bool) {
+        // restore 失败的 pane 只有占位记录，没有 terminal：重试多少次都是
+        // `terminal ... not found`，而每次重试都会新建一条 SSH channel。
+        if self.pane_restore_errors.contains_key(&pane) {
+            if let Some(slot) = self.stream_slots.get_mut(&pane) {
+                slot.state = SlotState::Absent;
+                slot.stream = None;
+                slot.actual_mode = None;
+                slot.drop_pending_input("restore-failed");
+            }
+            return;
+        }
         let never_started = self
             .stream_slots
             .get(&pane)
@@ -2444,6 +2726,9 @@ impl HerdrRuntime {
     fn drain_stream(&mut self) {
         let now = Instant::now();
         let mut pending_actions: Vec<(PaneId, SlotAction, String)> = Vec::new();
+        // 循环里持着 self.stream_rx 的借用，不能直接调用 &mut self 方法；
+        // 先记标记，循环结束再请求快照。
+        let mut topology_refresh_requested = false;
         let Some(rx) = &self.stream_rx else {
             return;
         };
@@ -2774,17 +3059,36 @@ impl HerdrRuntime {
                     event_ordinal,
                     reason,
                 } => {
+                    let reason_str = reason.clone().unwrap_or_default();
+                    let is_takeover = PaneStreamSlot::is_takeover(&reason_str);
+                    let action = {
+                        let Some(slot) = self.stream_slots.get_mut(&pane) else {
+                            continue;
+                        };
+                        if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
+                            continue;
+                        }
+                        let action = classify_stream_end(slot, is_takeover, false);
+                        slot.stream = None;
+                        slot.actual_mode = None;
+                        action
+                    };
+                    let target_missing = stream_end_target_missing(&reason_str);
+                    if target_missing {
+                        // 目标已不存在：先要一份权威快照，别按普通断线重连。
+                        topology_refresh_requested = true;
+                    }
+                    if target_missing && self.pane_restore_errors.contains_key(&pane) {
+                        if let Some(slot) = self.stream_slots.get_mut(&pane) {
+                            slot.state = SlotState::Absent;
+                            slot.drop_pending_input("restore-failed");
+                            slot.transitions.push("stop:target-missing".into());
+                        }
+                        continue;
+                    }
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
-                    if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
-                        continue;
-                    }
-                    let reason_str = reason.clone().unwrap_or_default();
-                    let is_takeover = PaneStreamSlot::is_takeover(&reason_str);
-                    let action = classify_stream_end(slot, is_takeover, false);
-                    slot.stream = None;
-                    slot.actual_mode = None;
                     match action {
                         SlotAction::TakenOver => {
                             slot.control_rearm = ControlRearm::SuppressedAfterTakeover;
@@ -2825,16 +3129,34 @@ impl HerdrRuntime {
                     event_ordinal,
                     message,
                 } => {
+                    let is_takeover = PaneStreamSlot::is_takeover(&message);
+                    let action = {
+                        let Some(slot) = self.stream_slots.get_mut(&pane) else {
+                            continue;
+                        };
+                        if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
+                            continue;
+                        }
+                        let action = classify_stream_end(slot, is_takeover, false);
+                        slot.stream = None;
+                        slot.actual_mode = None;
+                        action
+                    };
+                    let target_missing = stream_end_target_missing(&message);
+                    if target_missing {
+                        topology_refresh_requested = true;
+                    }
+                    if target_missing && self.pane_restore_errors.contains_key(&pane) {
+                        if let Some(slot) = self.stream_slots.get_mut(&pane) {
+                            slot.state = SlotState::Absent;
+                            slot.drop_pending_input("restore-failed");
+                            slot.transitions.push("stop:target-missing".into());
+                        }
+                        continue;
+                    }
                     let Some(slot) = self.stream_slots.get_mut(&pane) else {
                         continue;
                     };
-                    if !slot.is_current(generation) || !slot.accept_ordinal(event_ordinal) {
-                        continue;
-                    }
-                    let is_takeover = PaneStreamSlot::is_takeover(&message);
-                    let action = classify_stream_end(slot, is_takeover, false);
-                    slot.stream = None;
-                    slot.actual_mode = None;
                     match action {
                         SlotAction::TakenOver => {
                             slot.control_rearm = ControlRearm::SuppressedAfterTakeover;
@@ -2897,6 +3219,9 @@ impl HerdrRuntime {
                 }
                 _ => {}
             }
+        }
+        if topology_refresh_requested {
+            self.request_topology_refresh();
         }
     }
 
@@ -3126,6 +3451,15 @@ impl HerdrRuntime {
         self.pending_index_seeds.clear();
         self.event_start = None;
         self.event_restart_pending = false;
+        self.event_retry_at = None;
+        self.event_failures = 0;
+        self.event_live_since = None;
+        self.topology_probe = None;
+        self.topology_probe_at = None;
+        self.topology_refresh_due = false;
+        self.mutation_io = None;
+        self.axis_resize_tx = None;
+        self.axis_resize_rx = None;
         let cancelled: Vec<_> = self.mutation_queue.queue.drain(..).collect();
         for pending in cancelled {
             Self::push_control(
@@ -3214,7 +3548,19 @@ impl HerdrRuntime {
         }
         if dead {
             self.event_stream = None;
-            self.restart_event_stream();
+            // 连续断开也要退避：SSH 抖动时立即重订阅会形成连接风暴。
+            self.event_failures = self.event_failures.saturating_add(1);
+            let delay = Self::event_retry_delay(self.event_failures);
+            self.event_retry_at = Some(Instant::now() + delay);
+            self.event_restart_pending = true;
+            self.request_topology_refresh();
+            tracing::warn!(
+                target = "muxterm::herdr",
+                workspace = %self.workspace_id,
+                failures = self.event_failures,
+                retry_ms = delay.as_millis() as u64,
+                "Herdr event subscription 断开（将退避重连）"
+            );
         }
     }
 
@@ -3268,6 +3614,7 @@ impl HerdrRuntime {
             self.herdr_pane_to_pane.clear();
             self.tab_to_herdr_tab.clear();
             self.pane_to_herdr_pane.clear();
+            self.pane_restore_errors.clear();
             self.active_tab = None;
             self.active_pane = None;
             self.stop_all_streams();
@@ -3545,6 +3892,7 @@ impl HerdrRuntime {
             operation_id,
             generation: self.lifecycle_generation,
             is_probe: false,
+            started_at: Instant::now(),
             receiver,
         });
         std::thread::spawn(move || {
@@ -3608,6 +3956,13 @@ impl HerdrRuntime {
             })();
             let _ = tx.send(result);
         });
+        tracing::info!(
+            target = "muxterm::herdr",
+            workspace = %self.workspace_id,
+            operation_id,
+            kind = ?kind,
+            "Herdr mutation 已派发（等待权威收敛）"
+        );
         Ok(())
     }
 
@@ -3619,6 +3974,13 @@ impl HerdrRuntime {
     ) -> Result<()> {
         match result {
             Ok(value) => {
+                tracing::info!(
+                    target = "muxterm::herdr",
+                    workspace = %self.workspace_id,
+                    operation_id,
+                    kind = ?kind,
+                    "Herdr mutation 远端已接受"
+                );
                 // 响应只填 expected ids，不直接推最终拓扑。
                 if let Some(head) = self.mutation_queue.head_mut() {
                     if head.mutation_id == operation_id {
@@ -3684,7 +4046,7 @@ impl HerdrRuntime {
                     kind,
                     MutationResult::Failed {
                         stage: MutationStage::Dispatch,
-                        reason: err.to_string(),
+                        reason: format!("{err:#}"),
                     },
                 );
                 Err(err)
@@ -3718,9 +4080,20 @@ impl HerdrRuntime {
             ControlEvent::MutationSettled {
                 operation_id,
                 kind,
-                result,
+                result: result.clone(),
             },
         );
+        if let MutationResult::Failed { stage, reason } = &result {
+            tracing::warn!(
+                target = "muxterm::herdr",
+                workspace = %self.workspace_id,
+                operation_id,
+                kind = ?kind,
+                stage = ?stage,
+                reason = %reason,
+                "Herdr mutation 未完成"
+            );
+        }
         self.mutation_queue.pop_head();
     }
 
@@ -3883,6 +4256,26 @@ impl HerdrRuntime {
             return;
         }
         self.drain_mutation_io();
+        // worker 卡死兜底：释放 mutation_io，否则队列永远无法前进。
+        if self.mutation_io.as_ref().is_some_and(|io| {
+            let too_old = now.duration_since(io.started_at) >= MUTATION_IO_WATCHDOG;
+            let orphaned = self
+                .mutation_queue
+                .in_flight()
+                .is_none_or(|head| head.mutation_id != io.operation_id);
+            too_old || orphaned
+        }) {
+            let io = self.mutation_io.take().expect("checked above");
+            tracing::warn!(
+                target = "muxterm::herdr",
+                workspace = %self.workspace_id,
+                operation_id = io.operation_id,
+                is_probe = io.is_probe,
+                waited_ms = now.duration_since(io.started_at).as_millis() as u64,
+                "Herdr mutation worker 超时/已失效，释放队列闸门"
+            );
+            self.request_topology_refresh();
+        }
         // 上一请求即使超时也要等 worker 退出，避免堆积后台请求。
         if self.mutation_io.is_none()
             && !self.mutation_queue.has_in_flight()
@@ -3891,7 +4284,7 @@ impl HerdrRuntime {
             if let Err(err) = self.dispatch_next_mutation(now) {
                 tracing::warn!(
                     target = "muxterm::herdr",
-                    error = %err,
+                    error = %format_args!("{err:#}"),
                     "mutation 派发失败（已 settle Failed）"
                 );
             }
@@ -3930,6 +4323,7 @@ impl HerdrRuntime {
                 operation_id,
                 generation: self.lifecycle_generation,
                 is_probe: true,
+                started_at: Instant::now(),
                 receiver,
             });
             std::thread::spawn(move || {
@@ -4188,6 +4582,80 @@ fn numeric_suffix(id: &str) -> u32 {
             })
         })
         .unwrap_or(0)
+}
+
+/// 流结束原因是否说明目标 pane/terminal 已经不存在。
+///
+/// Herdr 在 pane 已关闭、或 restore 失败没有 terminal 时返回
+/// `terminal ... not found` / `pane ... not found`。这类错误不能按普通
+/// 网络故障无限重连：先要一份权威快照把目标清掉。
+fn stream_end_target_missing(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    reason.contains("not found") || reason.contains("pane_not_found")
+}
+
+/// 一组 pane 在某个轴上的格子跨度（rect 包围盒）。
+///
+/// Herdr 的 ratio 按整个节点算，所以节点跨度必须取**所有**子树叶子：
+/// first 的右边界与 second 的左边界相邻，没有额外分隔列。
+fn split_extent_cells_from(record: &LayoutRecord, leaves: &[&str], dir: SplitDir) -> Option<u16> {
+    let mut start: Option<u16> = None;
+    let mut end: Option<u16> = None;
+    for leaf in leaves {
+        let rect = record
+            .panes
+            .iter()
+            .find(|pane| pane.pane_id == *leaf)
+            .map(|pane| pane.rect)?;
+        let (from, to) = match dir {
+            SplitDir::Horizontal => (rect.x, rect.x.saturating_add(rect.width)),
+            SplitDir::Vertical => (rect.y, rect.y.saturating_add(rect.height)),
+        };
+        start = Some(start.map_or(from, |value| value.min(from)));
+        end = Some(end.map_or(to, |value| value.max(to)));
+    }
+    let extent = end? - start?;
+    (extent > 0).then_some(extent)
+}
+
+/// 分隔条拖动写回（阻塞版，只允许在后台 worker 里调用）。
+fn resize_pane_axis_blocking(
+    session: &HerdrSession,
+    record: Option<&LayoutRecord>,
+    herdr_tab: &str,
+    dir: SplitDir,
+    herdr_pane: &str,
+    size: u16,
+) -> Result<serde_json::Value, String> {
+    let exported = session
+        .call("layout.export", serde_json::json!({ "tab_id": herdr_tab }))
+        .map_err(|error| format!("Herdr layout.export 失败: {error:#}"))?;
+    let root = exported
+        .get("layout")
+        .and_then(|layout| layout.get("root"))
+        .ok_or_else(|| "Herdr layout.export 缺 root".to_string())?;
+    let tree = ExportNode::from_json(root)
+        .ok_or_else(|| "Herdr layout.export root 无法解析".to_string())?;
+    let (path, node) = tree
+        .find_split(herdr_pane, dir)
+        .ok_or_else(|| format!("pane {herdr_pane} 所在的 {dir:?} 分隔条不存在"))?;
+    let mut leaves = Vec::new();
+    node.collect_leaves(&mut leaves);
+    let record = record.ok_or_else(|| format!("分隔条 {path:?} 的布局记录尚未到达"))?;
+    let extent = split_extent_cells_from(record, &leaves, dir)
+        .ok_or_else(|| format!("分隔条 {path:?} 的格子跨度未知（布局还没落定）"))?;
+    let extent = extent.max(2);
+    let ratio = (f32::from(size) / f32::from(extent)).clamp(0.05, 0.95);
+    session
+        .call(
+            "layout.set_split_ratio",
+            serde_json::json!({
+                "tab_id": herdr_tab,
+                "path": path,
+                "ratio": ratio,
+            }),
+        )
+        .map_err(|error| format!("Herdr layout.set_split_ratio 失败: {error:#}"))
 }
 
 /// Hello 默认 80×24，或分配已经高于 24 行时仍送来的 24 行帧。
@@ -4905,10 +5373,8 @@ impl Runtime for HerdrRuntime {
                         reason: format!("pane {target} 缺 Herdr id"),
                     });
                 };
-                match self.resize_pane_axis(tab, *dir, &herdr_pane, *size) {
-                    Ok(()) => Ok(TaskOutcome::Done),
-                    Err(reason) => Ok(TaskOutcome::Rejected { reason }),
-                }
+                self.enqueue_axis_resize(tab, *dir, herdr_pane, *size);
+                Ok(TaskOutcome::Done)
             }
             Task::RenameWorkspace { name } => {
                 if name.trim().is_empty() {
@@ -5503,15 +5969,26 @@ impl Runtime for HerdrRuntime {
     fn drain_events(&mut self, out: &mut RuntimeBatch) {
         self.poll_runtime_update();
         self.drain_close_results();
+        self.drain_topology_probe();
         self.drain_event_start();
         self.drain_event_stream();
         self.drain_index_seeds();
         self.drain_pane_pid_probe();
         self.maybe_probe_pane_pids(Instant::now());
         self.drain_stream();
+        self.drain_axis_resize_results();
         self.drain_start_results();
         self.pump_stream_start_queue_watchdog(Instant::now());
         let now = Instant::now();
+        if self.event_stream.is_some()
+            && self
+                .event_live_since
+                .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(5))
+        {
+            self.event_failures = 0;
+        }
+        self.maybe_retry_event_subscription(now);
+        self.maybe_refresh_topology(now);
         self.degrade_stalled_streams(now);
         self.maybe_start_pending_retries(now);
         self.expire_layout_settle(now);
@@ -6166,6 +6643,7 @@ mod tests {
                 agent_session: None,
                 scroll: None,
                 revision,
+                restore_error: None,
             }],
             layouts: vec![],
             agents: include_agent
@@ -10085,6 +10563,165 @@ mod tests {
         run_observe_removal_scenario(false);
     }
 
+    /// restore 失败的 pane 只是占位记录：没有可 attach 的 terminal。
+    /// 它必须不开流、不 seed，也不能进入 events.subscribe 的 pane scope。
+    #[test]
+    fn restore_failed_pane_is_inert_and_named() {
+        let mut runtime =
+            HerdrRuntime::new(Arc::new(HerdrSession::new("test", "/unused-restore")), "w1");
+        runtime.preferred_client_size = Some((80, 24));
+        let snap = SessionSnapshot::from_json(&serde_json::json!({
+            "version": "0.9.5",
+            "protocol": 22,
+            "workspaces": [{ "workspace_id": "w1", "label": "restore" }],
+            "tabs": [{ "tab_id": "w1:t1", "workspace_id": "w1", "label": "one" }],
+            "panes": [{
+                "pane_id": "w1:p1",
+                "tab_id": "w1:t1",
+                "workspace_id": "w1",
+                "terminal_id": "term-1",
+                "restore_error": "Saved directory is unavailable.",
+            }],
+            "layouts": [],
+            "agents": [],
+        }))
+        .expect("snapshot");
+
+        runtime.reconcile_snapshot(&snap, false);
+        assert_eq!(runtime.panes.len(), 1);
+        assert_eq!(runtime.panes[0].title, "restore failed");
+        assert_eq!(
+            runtime
+                .pane_restore_errors
+                .get(&PaneId(1))
+                .map(String::as_str),
+            Some("Saved directory is unavailable.")
+        );
+        assert!(
+            runtime.attachable_herdr_panes().is_empty(),
+            "restore failed pane must not be included in events.subscribe"
+        );
+
+        runtime.initialize_stream_slots();
+        runtime.reconcile_stream_modes();
+        assert_eq!(
+            runtime.test_stream_starts(PaneId(1)),
+            0,
+            "no stream may be started for a pane without a terminal"
+        );
+        assert!(runtime
+            .stream_slots
+            .get(&PaneId(1))
+            .is_none_or(|slot| slot.state != SlotState::Starting));
+    }
+
+    #[test]
+    fn event_retry_delay_backs_off_and_caps() {
+        assert_eq!(
+            HerdrRuntime::event_retry_delay(1),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            HerdrRuntime::event_retry_delay(2),
+            Duration::from_millis(500)
+        );
+        assert_eq!(HerdrRuntime::event_retry_delay(20), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn missing_target_reasons_are_recognized() {
+        assert!(stream_end_target_missing(
+            "terminal attach ended: terminal term_1 not found"
+        ));
+        assert!(stream_end_target_missing(
+            "terminal session control failed: terminal target w4:pBF not found"
+        ));
+        assert!(!stream_end_target_missing("terminal attach taken over"));
+        assert!(!stream_end_target_missing("socket channel EOF"));
+    }
+
+    /// 事件订阅死掉时，周期/显式 snapshot 必须能把已经删掉的 pane 清出去。
+    /// 这条是「在 Herdr 关掉 pane，Muxterm 里还在」的回归测试。
+    #[test]
+    fn topology_probe_prunes_a_pane_that_is_gone_from_the_snapshot() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("muxterm-topology-probe-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "session.snapshot");
+                let response = serde_json::json!({
+                    "id": request["id"],
+                    "result": { "snapshot": {
+                        "version": "0.9.5",
+                        "protocol": 22,
+                        "workspaces": [{ "workspace_id": "w1" }],
+                        "tabs": [],
+                        "panes": [],
+                        "layouts": [],
+                        "agents": [],
+                    }},
+                });
+                stream
+                    .write_all((response.to_string() + "\n").as_bytes())
+                    .unwrap();
+                stream.flush().ok();
+            }
+        });
+
+        let mut runtime = HerdrRuntime::new(Arc::new(HerdrSession::new("test", &socket)), "w1");
+        runtime.status = BackendStatus::Connected;
+        runtime.tabs = vec![TabInfo {
+            id: TabId(1),
+            name: "one".into(),
+            active: true,
+        }];
+        runtime.panes = vec![PaneInfo {
+            id: PaneId(1),
+            tab: TabId(1),
+            active: true,
+            title: "stale".into(),
+            cols: 80,
+            rows: 24,
+        }];
+        runtime.active_tab = Some(TabId(1));
+        runtime.active_pane = Some(PaneId(1));
+        runtime.tab_to_herdr_tab.insert(TabId(1), "w1:t1".into());
+        runtime.pane_to_herdr_pane.insert(PaneId(1), "w1:p1".into());
+        runtime.herdr_pane_to_pane.insert("w1:p1".into(), PaneId(1));
+
+        runtime.request_topology_refresh();
+        runtime.maybe_refresh_topology(Instant::now());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            runtime.drain_topology_probe();
+            if runtime.panes.is_empty() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "topology probe did not reconcile"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(runtime.stream_slots.is_empty());
+        server.join().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// mock API server：只应答 pane.read，返回固定 ANSI 文本。
     fn mock_pane_read_server(socket_path: &std::path::Path, text: &'static str) {
         use std::io::{BufRead, Write};
@@ -10329,6 +10966,7 @@ mod tests {
             operation_id: old_id,
             generation: runtime.lifecycle_generation,
             is_probe: false,
+            started_at: Instant::now(),
             receiver,
         });
         runtime.stop_all_streams();
@@ -10342,10 +10980,11 @@ mod tests {
             HashSet::new(),
             now,
         );
-        tx.send(Ok(MutationIoValue::Dispatched(serde_json::json!({
+        // detach 已清掉旧的 mutation_io（worker 结果没人接收）：晚到结果既
+        // 不能更新新 runtime，也不该让测试 panic。
+        let _ = tx.send(Ok(MutationIoValue::Dispatched(serde_json::json!({
             "tab": {"tab_id": "w1:t99"}, "pane": {"pane_id": "w1:p99"}
-        }))))
-        .unwrap();
+        }))));
         runtime.drain_mutation_io();
         let next = runtime.mutation_queue.in_flight().unwrap();
         assert_eq!(next.mutation_id, next_id);
