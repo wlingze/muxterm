@@ -3,7 +3,7 @@
 #
 # 依赖：
 #   - 已构建的 ./build/windows/muxterm.exe（先跑 scripts/build-gpui-windows.sh --release）
-#   - Inno Setup 6.3+（GitHub windows-latest 自带；本地可用 winget install JRSoftware.InnoSetup）
+#   - Inno Setup 6.5+（GitHub windows-latest 自带；本地可用 winget install JRSoftware.InnoSetup）
 #
 # 用法（Git Bash）:
 #   ./scripts/build-installer-windows.sh
@@ -83,7 +83,7 @@ find_iscc() {
 }
 
 if ! ISCC_BIN="$(find_iscc)"; then
-  echo "ERROR: 找不到 ISCC.exe（Inno Setup 6.3+）" >&2
+  echo "ERROR: 找不到 ISCC.exe（Inno Setup 6.5+）" >&2
   echo "       安装: winget install JRSoftware.InnoSetup" >&2
   echo "       或设置 ISCC=/path/to/ISCC.exe" >&2
   exit 1

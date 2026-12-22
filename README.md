@@ -153,7 +153,7 @@ workflow 注入，本地构建回退 `Cargo.toml` 版本号。
 | `scripts/build-gpui-macos.sh [--release]` | macOS GPUI `Muxterm.app`（发布前端） |
 | `scripts/build-gpui-linux.sh [--release]` | Linux GPUI 二进制 + `.desktop` + 图标 |
 | `scripts/build-gpui-windows.sh [--release]` | Windows GPUI `muxterm.exe`（Git Bash） |
-| `scripts/build-installer-windows.sh` | Windows 安装包 `muxterm-windows-x86_64-setup.exe`（Inno Setup 6.3+） |
+| `scripts/build-installer-windows.sh` | Windows 安装包 `muxterm-windows-x86_64-setup.exe`（Inno Setup 6.5+） |
 | `scripts/build-linux.sh [--release]` | Linux GTK4 桌面前端（历史实现） |
 | `scripts/build-tui.sh [--release]` | 纯终端 TUI（CI / 无头，跨平台） |
 | `scripts/build-cli.sh [--release]` | C ABI 库 + CLI 二进制 |
