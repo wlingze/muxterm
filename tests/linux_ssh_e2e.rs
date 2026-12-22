@@ -103,6 +103,7 @@ fn linux_ssh_attach_shows_preexist_token() {
             },
             intent: ClientOpenIntent::AttachOnly,
             template: None,
+            namespace: None,
             activate: true,
         });
         let open_deadline = Instant::now() + SSH_TIMEOUT;

@@ -73,6 +73,7 @@ fn resolve_existing_candidate_matches_herdr_workspace_id_not_name() {
         },
         intent: ResolveIntent::AttachOnly,
         template: None,
+        namespace: None,
         activate: true,
     };
 
@@ -481,9 +482,59 @@ fn provisional_herdr_project_with_multiple_namespaces_requires_a_choice() {
     assert!(matches!(
         error,
         ResolveError::NamespaceChoiceRequired { candidates, .. }
-            if candidates == ["alpha (/run/alpha.sock)", "beta (/run/beta.sock)"]
+            if candidates.iter().map(|candidate| candidate.summary()).collect::<Vec<_>>()
+                == ["alpha (/run/alpha.sock)", "beta (/run/beta.sock)"]
     ));
     assert_eq!(create_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn open_request_namespace_choice_resolves_project_in_the_selected_namespace() {
+    use crate::projects::{ProjectTarget, TargetRuntime, TargetTransport};
+
+    let (catalog, create_calls, created_specs) = herdr_resolver_catalog(
+        vec![
+            RuntimeNamespace {
+                name: "beta".into(),
+                socket: Some("/run/beta.sock".into()),
+            },
+            RuntimeNamespace {
+                name: "alpha".into(),
+                socket: Some("/run/alpha.sock".into()),
+            },
+        ],
+        Vec::new(),
+    );
+    let mut connections = ConnectionRegistry::new();
+    let project = Project::new(
+        "ga-ssa-scan",
+        "ga-ssa-scan",
+        ProjectTarget::new(
+            TargetRuntime::Herdr,
+            TargetTransport::Ssh {
+                name: "ryzen".into(),
+            },
+            "~/Developer/yaklang-workspace/ga-ssa-scan",
+        ),
+    );
+    let request = OpenRequest {
+        candidate: CandidateRef::Project {
+            project_id: "ga-ssa-scan".into(),
+        },
+        intent: ResolveIntent::CreateIfMissing,
+        template: None,
+        namespace: Some("beta".into()),
+        activate: true,
+    };
+
+    let resolved = catalog
+        .resolve_open_request(&mut connections, &request, &[project])
+        .unwrap();
+
+    assert_eq!(create_calls.load(Ordering::SeqCst), 1);
+    let created_specs = created_specs.lock().unwrap();
+    assert_eq!(created_specs[0].session, "beta");
+    assert_eq!(resolved.canonical.session.as_deref(), Some("beta"));
 }
 
 #[test]
@@ -1258,6 +1309,7 @@ fn candidate_resolver_maps_project_and_worktree_provenance() {
         },
         intent: ResolveIntent::CreateIfMissing,
         template: None,
+        namespace: None,
         activate: true,
     };
     let resolved_project = catalog
@@ -1289,6 +1341,7 @@ fn candidate_resolver_maps_project_and_worktree_provenance() {
         },
         intent: ResolveIntent::AttachOnly,
         template: Some("override".into()),
+        namespace: None,
         activate: true,
     };
     let resolved_worktree = catalog
@@ -1348,6 +1401,7 @@ fn tmux_generic_worktree_session_is_project_slash_worktree() {
                 },
                 intent: ResolveIntent::CreateIfMissing,
                 template: None,
+                namespace: None,
                 activate: true,
             },
             &[project],
@@ -1403,6 +1457,7 @@ fn candidate_resolver_rehydrates_existing_identity_without_display_fields() {
         },
         intent: ResolveIntent::AttachOnly,
         template: None,
+        namespace: None,
         activate: true,
     };
     let resolved = catalog
@@ -1430,6 +1485,7 @@ fn candidate_resolver_rehydrates_existing_identity_without_display_fields() {
         },
         intent: ResolveIntent::AttachOnly,
         template: None,
+        namespace: None,
         activate: true,
     };
     let resolved_all_view = catalog
@@ -1541,6 +1597,7 @@ async fn candidate_resolver_rehydrates_recent_from_core_descriptor() {
         candidate: CandidateRef::Recent { key },
         intent: ResolveIntent::AttachOnly,
         template: None,
+        namespace: None,
         activate: true,
     };
     let recent = pool
@@ -1737,6 +1794,7 @@ fn resolve_existing_candidate_opens_an_unopened_herdr_worktree() {
         },
         intent: ResolveIntent::CreateIfMissing,
         template: None,
+        namespace: None,
         activate: true,
     };
     let resolved = catalog
@@ -1803,6 +1861,7 @@ fn resolve_existing_candidate_rejects_a_removed_herdr_worktree() {
         },
         intent: ResolveIntent::CreateIfMissing,
         template: None,
+        namespace: None,
         activate: true,
     };
     let error = catalog

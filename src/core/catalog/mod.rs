@@ -30,8 +30,8 @@ pub use crate::transport::Connect;
 #[allow(unused_imports)] // 给 FFI / 测试用的公开类型
 pub use inventory::{Inventory, InventorySnapshot, Reach};
 pub use resolver::{
-    config_to_spec, descriptor_to_spec, ResolveError, ResolveErrorStage, ResolvedTarget,
-    ResolvedTargetDescriptor,
+    config_to_spec, descriptor_to_spec, NamespaceChoice, ResolveError, ResolveErrorStage,
+    ResolvedTarget, ResolvedTargetDescriptor,
 };
 
 type DiscoveryJob = (String, Option<Arc<dyn TargetConnection>>, Vec<ChannelKind>);
@@ -480,7 +480,10 @@ impl Catalog {
                                                 identity,
                                                 candidates: choices
                                                     .iter()
-                                                    .map(namespace_summary)
+                                                    .map(|namespace| resolver::NamespaceChoice {
+                                                        name: namespace.name.clone(),
+                                                        socket: namespace.socket.clone(),
+                                                    })
                                                     .collect(),
                                             },
                                         );
@@ -599,8 +602,13 @@ impl Catalog {
                     .ok_or_else(|| resolver::ResolveError::ProjectNotFound {
                         id: project_id.clone(),
                     })?;
-                let project_target =
+                let mut project_target =
                     ResolvedTargetDescriptor::from_project_target(&project.name, &project.target);
+                // 用户从 namespace 选择列表明确选中的会话：覆盖 Project 里缺失/
+                // 旧的 session，再走同一条 resolver。`default` 也必须是用户选的。
+                if let Some(namespace) = normalized_optional(&request.namespace) {
+                    project_target.session = Some(namespace);
+                }
                 let mut resolved =
                     self.resolve_descriptor(connections, &project_target, request.intent)?;
                 resolved.spec.provenance = Some(project.provenance());
@@ -641,6 +649,9 @@ impl Catalog {
                     provider.worktree_session_name(project.id.as_str(), worktree.id.as_str())
                 }) {
                     target.session = Some(session);
+                }
+                if let Some(namespace) = normalized_optional(&request.namespace) {
+                    target.session = Some(namespace);
                 }
 
                 let mut resolved = self.resolve_descriptor(connections, &target, request.intent)?;
@@ -1163,13 +1174,6 @@ fn normalize_namespaces(namespaces: &mut Vec<crate::runtime::RuntimeNamespace>) 
             .then_with(|| left.socket.cmp(&right.socket))
     });
     namespaces.dedup();
-}
-
-fn namespace_summary(namespace: &crate::runtime::RuntimeNamespace) -> String {
-    match namespace.socket.as_deref() {
-        Some(socket) => format!("{} ({socket})", namespace.name),
-        None => namespace.name.clone(),
-    }
 }
 
 fn existing_identity_matches(

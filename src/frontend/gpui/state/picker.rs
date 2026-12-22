@@ -7,15 +7,63 @@ use crate::frontend::gpui::chrome::panel_view::{
 use crate::frontend::gpui::model::directory::{
     DirectoryListingResponse, DirectorySuggestionController,
 };
+use crate::frontend::gpui::model::panel::PanelTab;
 use crate::frontend::gpui::model::target::{TargetRuntime, TargetTransport};
 use crate::frontend::gpui::model::workspace_picker::{
-    same_target, CreateDraft, PickerStage, ProjectList,
+    same_target, CreateDraft, NamespaceOption, PickerStage, ProjectList,
 };
 use crate::frontend::utils::corebridge::{
-    ClientCandidateRef, ClientExistingCandidateRef, ClientOpenIntent, ClientOpenRequest,
-    ClientOpenedWorkspace, CoreBridge,
+    ClientCandidateRef, ClientError, ClientExistingCandidateRef, ClientOpenIntent,
+    ClientOpenRequest, ClientOpenedWorkspace, ClientTarget, CoreBridge,
 };
 use futures::StreamExt;
+
+/// 发起一次打开时留下的原始请求。
+///
+/// Core 返回 `namespace_choice_required` 时必须用同一份身份（Project /
+/// worktree / target）重试，只是在上面补一个用户选中的 namespace；不能
+/// 按显示文案重建请求，也不能默认选 `default`。
+#[derive(Debug, Clone)]
+pub(super) enum PendingOpen {
+    Candidate(ClientOpenRequest),
+    Target {
+        target: ClientTarget,
+        intent: ClientOpenIntent,
+    },
+}
+
+impl PendingOpen {
+    /// 在保留原始身份的前提下补上用户选中的 namespace，并生成重试命令。
+    fn with_namespace(mut self, choice: NamespaceOption) -> (Self, ClientCommand) {
+        match &mut self {
+            PendingOpen::Candidate(request) => {
+                request.namespace = Some(choice.name);
+                let command = ClientCommand::OpenCandidate {
+                    request: request.clone(),
+                };
+                (self, command)
+            }
+            PendingOpen::Target { target, intent } => {
+                target.session = Some(choice.name);
+                if choice.socket.is_some() {
+                    target.socket = choice.socket;
+                }
+                let command = ClientCommand::OpenTarget {
+                    target: target.clone(),
+                    intent: *intent,
+                };
+                (self, command)
+            }
+        }
+    }
+}
+
+/// 一次 `poll_open` 的失败：可读原因 + 可选的 namespace 候选。
+#[derive(Debug)]
+pub(super) struct OpenFailure {
+    pub message: String,
+    pub namespaces: Vec<NamespaceOption>,
+}
 
 impl GpuiApp {
     pub(super) fn projected_panel_rows(&self) -> Vec<PanelRow> {
@@ -138,6 +186,7 @@ impl GpuiApp {
                 }
                 (PickerStage::Path(_), PanelRow::Action(PickerAction::OpenThisDirectory)) => true,
                 (PickerStage::Confirm(_), PanelRow::Action(PickerAction::Create)) => true,
+                (PickerStage::Namespace { .. }, PanelRow::Namespace { .. }) => true,
                 _ => false,
             })
             .unwrap_or(0);
@@ -178,6 +227,7 @@ impl GpuiApp {
             PickerStage::Sessions(_) => "Filter tmux and herdr",
             PickerStage::Path(_) => "Filter path",
             PickerStage::Confirm(_) => "Workspace name",
+            PickerStage::Namespace { .. } => "Choose Herdr namespace",
         }
     }
 
@@ -439,6 +489,9 @@ impl GpuiApp {
                     cx,
                 );
             }
+            PanelRow::Namespace { name, socket } => {
+                self.retry_open_with_namespace(NamespaceOption { name, socket }, cx);
+            }
             PanelRow::Action(action) => self.navigate_picker(action, cx),
             // 分组标题 / 状态说明不是动作行。
             PanelRow::Heading { .. } | PanelRow::Status(_) => {}
@@ -452,14 +505,15 @@ impl GpuiApp {
         detail: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.commands.push(ClientCommand::OpenCandidate {
-            request: ClientOpenRequest {
-                candidate,
-                intent,
-                template: None,
-                activate: true,
-            },
-        });
+        let request = ClientOpenRequest {
+            candidate,
+            intent,
+            template: None,
+            namespace: None,
+            activate: true,
+        };
+        self.retryable_open = Some(PendingOpen::Candidate(request.clone()));
+        self.commands.push(ClientCommand::OpenCandidate { request });
         self.open_pending = true;
         self.open_started = Some(std::time::Instant::now());
         self.open_title = Some(title);
@@ -539,10 +593,14 @@ impl GpuiApp {
                 if let PickerStage::Confirm(draft) = &self.panel.picker.stage {
                     match draft.config() {
                         Ok(config) => {
-                            self.commands.push(ClientCommand::OpenTarget {
-                                target: self.client_target_with_app_socket(&config),
-                                intent: ClientOpenIntent::CreateIfMissing,
+                            let target = self.client_target_with_app_socket(&config);
+                            let intent = ClientOpenIntent::CreateIfMissing;
+                            self.retryable_open = Some(PendingOpen::Target {
+                                target: target.clone(),
+                                intent,
                             });
+                            self.commands
+                                .push(ClientCommand::OpenTarget { target, intent });
                             self.open_pending = true;
                             self.open_started = Some(std::time::Instant::now());
                             self.panel.picker.error = None;
@@ -919,12 +977,14 @@ impl GpuiApp {
                 // Core 自己 30s 就会回错；这里只是最后的安全网。
                 self.open_pending = false;
                 self.open_started = None;
+                self.retryable_open = None;
                 self.panel.picker.error = Some("Open timed out; Core did not answer".into());
                 dirty = true;
             }
             OpenPollOutcome::Adopted(workspace) => {
                 self.open_pending = false;
                 self.open_started = None;
+                self.retryable_open = None;
                 self.open_title = None;
                 self.open_detail = None;
                 // 用户主动重新打开同一个 target：撤销关闭墓碑。
@@ -940,14 +1000,51 @@ impl GpuiApp {
                 self.close_panel(cx);
                 dirty = true;
             }
-            OpenPollOutcome::Failed(error) => {
+            OpenPollOutcome::Failed(failure) => {
                 self.open_pending = false;
                 self.open_started = None;
-                self.panel.picker.error = Some(format!("Open failed: {error}"));
+                let retry = self.retryable_open.take();
+                let Some(pending) = retry.filter(|_| !failure.namespaces.is_empty()) else {
+                    self.panel.picker.error = Some(format!("Open failed: {}", failure.message));
+                    dirty = true;
+                    return dirty;
+                };
+                // 多个运行中的 Herdr namespace：不是错误，把候选交给用户选。
+                // 保留原请求，选中后只补 namespace 再走同一条打开路径。
+                let title = self
+                    .open_title
+                    .clone()
+                    .or_else(|| self.open_detail.clone())
+                    .unwrap_or_default();
+                self.panel.show(PanelTab::Workspaces);
+                self.panel.model.input.clear();
+                self.panel.picker.navigate(PickerStage::Namespace {
+                    title,
+                    choices: failure.namespaces,
+                });
+                self.retryable_open = Some(pending);
+                self.reset_panel_selection();
                 dirty = true;
             }
         }
         dirty
+    }
+
+    /// 用户在 namespace 选择列表里选中一项：在原始请求上补 `namespace` 重试。
+    fn retry_open_with_namespace(&mut self, choice: NamespaceOption, cx: &mut Context<Self>) {
+        let Some(pending) = self.retryable_open.take() else {
+            return;
+        };
+        let (updated, command) = pending.with_namespace(choice);
+        self.commands.push(command);
+        self.retryable_open = Some(updated);
+        self.open_pending = true;
+        self.open_started = Some(std::time::Instant::now());
+        self.panel.picker.navigate(PickerStage::Root);
+        self.panel.model.input.clear();
+        self.panel.picker.error = None;
+        self.reset_panel_selection();
+        cx.notify();
     }
     pub fn panel_operation_pending(&self) -> bool {
         self.open_pending || self.projects_pending
@@ -970,6 +1067,7 @@ impl GpuiApp {
     pub(crate) fn clear_open_pending(&mut self) {
         self.open_pending = false;
         self.open_started = None;
+        self.retryable_open = None;
         self.open_title = None;
         self.open_detail = None;
     }
@@ -1216,10 +1314,14 @@ impl GpuiApp {
                 .to_string(),
         );
         self.open_detail = Some(config.path.clone());
-        self.commands.push(ClientCommand::OpenTarget {
-            target: self.client_target_with_app_socket(&config),
-            intent: ClientOpenIntent::CreateIfMissing,
+        let target = self.client_target_with_app_socket(&config);
+        let intent = ClientOpenIntent::CreateIfMissing;
+        self.retryable_open = Some(PendingOpen::Target {
+            target: target.clone(),
+            intent,
         });
+        self.commands
+            .push(ClientCommand::OpenTarget { target, intent });
         cx.notify();
     }
 
@@ -1313,7 +1415,7 @@ pub(super) enum OpenPollOutcome {
     Pending,
     TimedOut,
     Adopted(ClientOpenedWorkspace),
-    Failed(String),
+    Failed(OpenFailure),
 }
 
 /// Core 的回答优先于前端自己的截止时间。
@@ -1328,7 +1430,13 @@ pub(super) fn classify_open_poll(
 ) -> OpenPollOutcome {
     match result {
         Ok(Some(workspace)) => OpenPollOutcome::Adopted(workspace),
-        Err(error) => OpenPollOutcome::Failed(format!("{error:#}")),
+        Err(error) => {
+            let namespaces = namespace_options(&error);
+            OpenPollOutcome::Failed(OpenFailure {
+                message: format!("{error:#}"),
+                namespaces,
+            })
+        }
         Ok(None) => {
             if started.is_some_and(|started| now.duration_since(started) > OPEN_TIMEOUT) {
                 OpenPollOutcome::TimedOut
@@ -1337,6 +1445,38 @@ pub(super) fn classify_open_poll(
             }
         }
     }
+}
+
+/// 从 Core 的结构化错误信封里取出 namespace 候选。
+///
+/// 只有 `namespace_choice_required` 且带 `namespaces` 数组时才返回非空；
+/// 其他错误仍按普通失败显示。
+fn namespace_options(error: &anyhow::Error) -> Vec<NamespaceOption> {
+    #[derive(serde::Deserialize)]
+    struct NamespaceWire {
+        name: String,
+        #[serde(default)]
+        socket: Option<String>,
+    }
+
+    let Some(client) = error.downcast_ref::<ClientError>() else {
+        return Vec::new();
+    };
+    if client.code.as_deref() != Some("namespace_choice_required") {
+        return Vec::new();
+    }
+    let Some(raw) = client.details.get("namespaces") else {
+        return Vec::new();
+    };
+    serde_json::from_value::<Vec<NamespaceWire>>(raw.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|choice| !choice.name.trim().is_empty())
+        .map(|choice| NamespaceOption {
+            name: choice.name,
+            socket: choice.socket,
+        })
+        .collect()
 }
 
 /// 目录列表实际要查的路径。
@@ -1444,10 +1584,132 @@ mod tests {
             std::time::Instant::now(),
             Err(error),
         ) {
-            OpenPollOutcome::Failed(reason) => {
-                assert!(reason.contains("already pending"), "{reason}")
+            OpenPollOutcome::Failed(failure) => {
+                assert!(
+                    failure.message.contains("already pending"),
+                    "{}",
+                    failure.message
+                )
             }
             other => panic!("Core 的拒绝要落成可显示的失败：{other:?}"),
+        }
+    }
+
+    /// 选择 namespace 重试时不能丢掉 Project / worktree 身份，只补上 session。
+    #[test]
+    fn retrying_a_project_open_keeps_its_identity_and_adds_the_namespace() {
+        let request = ClientOpenRequest {
+            candidate: ClientCandidateRef::Project {
+                project_id: "ga-ssa-scan".into(),
+            },
+            intent: ClientOpenIntent::CreateIfMissing,
+            template: Some("work".into()),
+            namespace: None,
+            activate: true,
+        };
+        let (updated, command) = PendingOpen::Candidate(request).with_namespace(NamespaceOption {
+            name: "dsh-ga-main-compare".into(),
+            socket: Some("/home/wlz/.config/herdr/sessions/dsh-ga-main-compare/herdr.sock".into()),
+        });
+        match (updated, command) {
+            (PendingOpen::Candidate(saved), ClientCommand::OpenCandidate { request }) => {
+                assert_eq!(
+                    request.candidate,
+                    ClientCandidateRef::Project {
+                        project_id: "ga-ssa-scan".into()
+                    }
+                );
+                assert_eq!(request.intent, ClientOpenIntent::CreateIfMissing);
+                assert_eq!(request.template.as_deref(), Some("work"));
+                assert_eq!(request.namespace.as_deref(), Some("dsh-ga-main-compare"));
+                assert_eq!(saved.namespace, request.namespace);
+            }
+            other => panic!("应该重试同一个 Project 候选：{other:?}"),
+        }
+    }
+
+    /// TargetConfig 路径（目标编辑窗口）重试时同样把选中的 session/socket 写进目标。
+    #[test]
+    fn retrying_a_target_open_uses_the_selected_namespace() {
+        let target = ClientTarget {
+            name: "ga-ssa-scan".into(),
+            runtime: "herdr".into(),
+            transport: "ssh".into(),
+            target: Some("ryzen".into()),
+            path: "~/Developer/yaklang-workspace/ga-ssa-scan".into(),
+            session: None,
+            socket: None,
+            workspace_id: None,
+        };
+        let (updated, command) = PendingOpen::Target {
+            target,
+            intent: ClientOpenIntent::CreateIfMissing,
+        }
+        .with_namespace(NamespaceOption {
+            name: "default".into(),
+            socket: Some("/home/wlz/.config/herdr/herdr.sock".into()),
+        });
+        match (updated, command) {
+            (
+                PendingOpen::Target { target, .. },
+                ClientCommand::OpenTarget {
+                    target: retried,
+                    intent,
+                },
+            ) => {
+                assert_eq!(intent, ClientOpenIntent::CreateIfMissing);
+                assert_eq!(retried.name, "ga-ssa-scan");
+                assert_eq!(retried.target.as_deref(), Some("ryzen"));
+                assert_eq!(retried.path, "~/Developer/yaklang-workspace/ga-ssa-scan");
+                assert_eq!(retried.session.as_deref(), Some("default"));
+                assert_eq!(
+                    retried.socket.as_deref(),
+                    Some("/home/wlz/.config/herdr/herdr.sock")
+                );
+                assert_eq!(target.session, retried.session);
+            }
+            other => panic!("应该重试同一个 Target 并补上 namespace：{other:?}"),
+        }
+    }
+
+    /// GC 的 `namespace_choice_required` 错误信封必须解出结构化候选；
+    /// 前端据此进入选择列表，而不是把一串候选文案当普通错误显示。
+    #[test]
+    fn namespace_choice_error_yields_structured_options() {
+        let mut details = std::collections::BTreeMap::new();
+        details.insert(
+            "namespaces".to_string(),
+            serde_json::json!([
+                {"name": "default", "socket": "/home/wlz/.config/herdr/herdr.sock"},
+                {"name": "dsh-ga-main-compare", "socket": "/home/wlz/.config/herdr/sessions/dsh-ga-main-compare/herdr.sock"},
+            ]),
+        );
+        let error = anyhow::Error::new(ClientError {
+            code: Some("namespace_choice_required".into()),
+            stage: Some("identity".into()),
+            message: "需要选择正在运行的 Runtime namespace".into(),
+            details,
+        });
+        match classify_open_poll(
+            Some(std::time::Instant::now()),
+            std::time::Instant::now(),
+            Err(error),
+        ) {
+            OpenPollOutcome::Failed(failure) => {
+                assert_eq!(
+                    failure
+                        .namespaces
+                        .iter()
+                        .map(|choice| choice.name.as_str())
+                        .collect::<Vec<_>>(),
+                    ["default", "dsh-ga-main-compare"]
+                );
+                assert_eq!(
+                    failure.namespaces[0].socket.as_deref(),
+                    Some("/home/wlz/.config/herdr/herdr.sock")
+                );
+            }
+            other => panic!("namespace 选择响应进入失败分支：{other:?}"),
         }
     }
 }

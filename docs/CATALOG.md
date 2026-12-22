@@ -142,6 +142,13 @@ Muxterm::open
 
 `AttachOnly` 是普通重连和旧配置迁移。只有用户本次明确新建才允许 `CreateIfMissing`。
 
+Herdr namespace 必须明确：Project / Worktree 没有 `session` 且目标上在跑多个
+namespace 时，resolver 返回 `NamespaceChoiceRequired`（空候选是
+`NoRunningNamespace`），不会静默选 `default`。FFI 错误信封除 `code` /
+`stage` / `message` 外还带结构化 `namespaces: [{name, socket}]`；前端让用户
+选择后把选中的 name 写进 `OpenRequest.namespace` 重试同一次打开（Candidate
+身份不变）。
+
 Workspace 显示名取 Candidate / Project 的用户可见名称，不能把 Herdr named session 误当 Project 名。
 identity key 包含 transport target、runtime、session、target-side socket 与 workspace_id；
 Project name/path 只是显示/项目元数据，不是 attach identity。

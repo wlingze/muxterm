@@ -379,6 +379,8 @@ pub struct GpuiApp {
     /// 连接页说明（runtime · transport，必要时带路径）：Core 不报阶段，
     /// 这行就是用户判断「在连哪台机器」的唯一线索。
     open_detail: Option<String>,
+    /// 本次打开的原始请求：Core 要求选择 Herdr namespace 时用它重试。
+    retryable_open: Option<picker::PendingOpen>,
     projects_pending: bool,
     aggregate: Option<crate::frontend::gpui::chrome::panel_view::AggregateKind>,
     /// 侧栏四段的展开状态。
@@ -546,6 +548,7 @@ impl GpuiApp {
             open_started: None,
             open_title: None,
             open_detail: None,
+            retryable_open: None,
             projects_pending: false,
             aggregate: None,
             sidebar_expansion:
@@ -1569,6 +1572,7 @@ impl GpuiApp {
             open_started: None,
             open_title: None,
             open_detail: None,
+            retryable_open: None,
             projects_pending: false,
             aggregate: None,
             sidebar_expansion:
@@ -3522,10 +3526,14 @@ impl GpuiApp {
         self.open_title = Some(config.name.clone());
         self.open_detail =
             Some(crate::frontend::gpui::model::quick_connect::QuickConnect::subtitle(&config));
-        self.commands.push(ClientCommand::OpenTarget {
-            target: self.client_target_with_app_socket(&config),
-            intent: crate::frontend::utils::corebridge::ClientOpenIntent::CreateIfMissing,
+        let target = self.client_target_with_app_socket(&config);
+        let intent = crate::frontend::utils::corebridge::ClientOpenIntent::CreateIfMissing;
+        self.retryable_open = Some(picker::PendingOpen::Target {
+            target: target.clone(),
+            intent,
         });
+        self.commands
+            .push(ClientCommand::OpenTarget { target, intent });
         self.target_editor = None;
         self.target_editor_error = None;
         cx.notify();

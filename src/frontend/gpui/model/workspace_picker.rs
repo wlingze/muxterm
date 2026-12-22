@@ -48,6 +48,13 @@ impl CreateDraft {
     }
 }
 
+/// 一个可供用户选择的 Herdr namespace（Core 发现结果）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamespaceOption {
+    pub name: String,
+    pub socket: Option<String>,
+}
+
 /// Stage 改变时递增 generation；同一 host 的旧请求也不能覆盖新一轮导航。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum PickerStage {
@@ -57,6 +64,11 @@ pub enum PickerStage {
     Sessions(TargetTransport),
     Path(TargetTransport),
     Confirm(CreateDraft),
+    /// Herdr 项目在多个运行中的 namespace 里创建时，必须让用户明确选一个。
+    Namespace {
+        title: String,
+        choices: Vec<NamespaceOption>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +116,7 @@ impl WorkspacePicker {
             PickerStage::Sessions(_) => PickerStage::Hosts,
             PickerStage::Path(host) => PickerStage::Sessions(host.clone()),
             PickerStage::Confirm(draft) => PickerStage::Path(draft.transport.clone()),
+            PickerStage::Namespace { .. } => PickerStage::Root,
         };
         self.navigate(stage);
     }

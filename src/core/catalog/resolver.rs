@@ -18,6 +18,31 @@ pub enum ResolveErrorStage {
     RuntimeConnect,
 }
 
+/// 一个可选的 Herdr namespace 及其 target-side socket。
+///
+/// `Debug` 保持旧的摘要形状（`"name (socket)"`），错误文案与现有测试都不变；
+/// FFI 错误信封用结构化字段把它交给前端做选择列表。
+#[derive(Clone, PartialEq, Eq)]
+pub struct NamespaceChoice {
+    pub name: String,
+    pub socket: Option<String>,
+}
+
+impl NamespaceChoice {
+    pub fn summary(&self) -> String {
+        match self.socket.as_deref() {
+            Some(socket) => format!("{} ({socket})", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for NamespaceChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&self.summary(), f)
+    }
+}
+
 /// Structured failures produced while resolving or constructing a product
 /// workspace. FFI converts this domain error into an error envelope; callers
 /// must not infer a local fallback from its display text.
@@ -89,7 +114,7 @@ pub enum ResolveError {
     #[error("需要选择正在运行的 Runtime namespace（identity={identity}）：{candidates:?}")]
     NamespaceChoiceRequired {
         identity: String,
-        candidates: Vec<String>,
+        candidates: Vec<NamespaceChoice>,
     },
     #[error("workspace identity 不完整（identity={identity}）：{reason}")]
     InvalidIdentity { identity: String, reason: String },
@@ -98,6 +123,14 @@ pub enum ResolveError {
 }
 
 impl ResolveError {
+    /// 需要用户选择的 namespace 候选（仅 `namespace_choice_required`）。
+    pub fn namespace_choices(&self) -> Option<&[NamespaceChoice]> {
+        match self {
+            Self::NamespaceChoiceRequired { candidates, .. } => Some(candidates),
+            _ => None,
+        }
+    }
+
     pub fn stage(&self) -> ResolveErrorStage {
         match self {
             Self::Discovery { .. } => ResolveErrorStage::Discovery,
@@ -371,6 +404,7 @@ mod tests {
             },
             intent: ResolveIntent::CreateIfMissing,
             template: Some("review".into()),
+            namespace: None,
             activate: true,
         };
         let json = serde_json::to_value(&request).unwrap();

@@ -195,6 +195,12 @@ pub struct OpenRequest {
     pub intent: ResolveIntent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// 可选 Runtime namespace（Herdr named session）。
+    ///
+    /// 只在用户从「选择 namespace」列表里明确选定后由前端补上；Core 绝不把
+    /// `default` 当成缺省值。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     #[serde(default = "default_activate")]
     pub activate: bool,
 }
@@ -305,6 +311,7 @@ mod tests {
             },
             intent: ResolveIntent::CreateIfMissing,
             template: Some("review".into()),
+            namespace: None,
             activate: true,
         };
         let json = serde_json::to_value(&request).unwrap();
