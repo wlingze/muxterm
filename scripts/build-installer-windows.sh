@@ -94,13 +94,20 @@ echo "==> ISCC: $ISCC_BIN"
 echo "==> app version: $APP_VERSION (package $PACKAGE_VERSION, numeric $NUMERIC_VERSION)"
 echo "==> input: $INPUT_DIR"
 
+# Git Bash/MSYS2 auto-converts arguments that look like POSIX paths, which
+# rewrites /D... and /O... into drive paths so ISCC sees multiple script
+# filenames. Convert every path explicitly and disable MSYS argument conversion.
+ISCC_SCRIPT="$(cygpath -w "$ROOT/installer/windows/muxterm.iss")"
+ISCC_INPUT_DIR="$(cygpath -w "$INPUT_DIR")"
+ISCC_OUT_DIR="$(cygpath -w "$OUT_DIR")"
+MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1 \
 "$ISCC_BIN" \
   "/DAppVersion=$APP_VERSION" \
   "/DPackageVersion=$PACKAGE_VERSION" \
   "/DAppVersionNumeric=$NUMERIC_VERSION" \
-  "/DInputDir=$(cygpath -w "$INPUT_DIR")" \
-  "/O$(cygpath -w "$OUT_DIR")" \
-  "$ROOT/installer/windows/muxterm.iss"
+  "/DInputDir=$ISCC_INPUT_DIR" \
+  "/O$ISCC_OUT_DIR" \
+  "$ISCC_SCRIPT"
 
 VERSIONED="$OUT_DIR/muxterm-windows-x86_64-setup-$PACKAGE_VERSION.exe"
 STABLE="$OUT_DIR/muxterm-windows-x86_64-setup.exe"
