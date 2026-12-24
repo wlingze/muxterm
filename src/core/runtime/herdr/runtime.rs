@@ -453,6 +453,28 @@ fn new_tab_params(
     params
 }
 
+/// `pane.split` 必须显式带目标 pane 与 workspace：Herdr server 的全局焦点
+/// 可能停在另一个 workspace（Muxterm 创建 workspace 用 `focus: false`），
+/// 只给 `direction` 时服务端会切到当前焦点 pane，导致在别的 workspace 里分屏。
+fn split_pane_params(
+    workspace_id: &str,
+    target_pane_id: &str,
+    direction: &str,
+    cwd: Option<&str>,
+    locale: Option<&str>,
+) -> serde_json::Value {
+    let mut params = serde_json::json!({
+        "workspace_id": workspace_id,
+        "target_pane_id": target_pane_id,
+        "direction": direction,
+    });
+    if let Some(cwd) = cwd {
+        params["cwd"] = serde_json::json!(cwd);
+    }
+    super::locale::set_process_locale(&mut params, locale);
+    params
+}
+
 /// 把鼠标 DECSET 接到这一轮留下的最后一帧后面。没有 full frame 时返回 false。
 fn append_mouse_mode_to_last_frame(
     events: &mut std::collections::VecDeque<RuntimeBatch>,
@@ -3925,17 +3947,14 @@ impl HerdrRuntime {
                             Some(SplitDir::Vertical) => "down",
                             None => return Err(anyhow!("SplitPane 缺 direction")),
                         };
-                        let mut params = serde_json::json!({
-                            "pane_id": target,
-                            "direction": direction,
-                        });
-                        if let Some(cwd) = workdir.as_deref().and_then(|raw| {
+                        let cwd = workdir.as_deref().and_then(|raw| {
                             herdr_launch_directory(raw, session.is_ssh(), remote_home.as_deref())
-                        }) {
-                            params["cwd"] = serde_json::json!(cwd);
-                        }
-                        super::locale::set_process_locale(
-                            &mut params,
+                        });
+                        let params = split_pane_params(
+                            &workspace_id,
+                            &target,
+                            direction,
+                            cwd.as_deref(),
                             session.process_utf8_locale(),
                         );
                         session.call("pane.split", params)
@@ -8451,6 +8470,93 @@ mod tests {
         assert_eq!(params["cwd"], "/home/wlz/projects/legion");
         assert_eq!(params["focus"], true);
         assert!(params.get("label").is_none());
+    }
+
+    #[test]
+    fn split_pane_wire_targets_explicit_pane_and_workspace() {
+        let params = split_pane_params("w28", "w28:p1", "right", Some("/tmp"), None);
+        assert_eq!(params["workspace_id"], "w28");
+        assert_eq!(params["target_pane_id"], "w28:p1");
+        assert_eq!(params["direction"], "right");
+        assert_eq!(params["cwd"], "/tmp");
+        assert!(
+            params.get("pane_id").is_none(),
+            "pane.split 不认 pane_id；缺 target_pane_id 时 Herdr 会落到服务端焦点 pane"
+        );
+    }
+
+    #[test]
+    fn split_pane_dispatch_sends_target_and_workspace_on_the_wire() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixListener;
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("muxterm-herdr-split-wire-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("api.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let response = if request["method"] == "pane.split" {
+                    r#"{"result":{"pane":{"pane_id":"w28:p2"}}}"#
+                } else {
+                    r#"{"result":{}}"#
+                };
+                stream
+                    .write_all(format!("{response}\n").as_bytes())
+                    .unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        let mut runtime = HerdrRuntime::new(Arc::new(HerdrSession::new("test", &socket)), "w28");
+        runtime.status = BackendStatus::Connected;
+        runtime.tabs.push(TabInfo {
+            id: TabId(1),
+            name: "one".into(),
+            active: true,
+        });
+        runtime.tab_to_herdr_tab.insert(TabId(1), "w28:t1".into());
+        runtime.panes.push(PaneInfo {
+            id: PaneId(1),
+            tab: TabId(1),
+            active: true,
+            title: "pane".into(),
+            cols: 80,
+            rows: 24,
+        });
+        runtime
+            .pane_to_herdr_pane
+            .insert(PaneId(1), "w28:p1".into());
+        runtime
+            .execute(&Task::SplitPane {
+                target: Some(PaneId(1)),
+                dir: SplitDir::Horizontal,
+                command: None,
+                workdir: None,
+            })
+            .expect("SplitPane 入队");
+        runtime.tick_mutations(Instant::now());
+        let requests = server.join().unwrap();
+        let split = requests
+            .iter()
+            .find(|request| request["method"] == "pane.split")
+            .expect("必须发出 pane.split");
+        assert_eq!(split["params"]["workspace_id"], "w28");
+        assert_eq!(split["params"]["target_pane_id"], "w28:p1");
+        assert_eq!(split["params"]["direction"], "right");
+        assert!(split["params"].get("pane_id").is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

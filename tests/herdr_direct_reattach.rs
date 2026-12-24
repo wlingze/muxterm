@@ -210,14 +210,18 @@ fn concurrent_two_pane_reopen_preserves_scrollback() {
         return;
     }
     let herdr = IsolatedHerdr::start("concurrent-reopen");
-    let (_workspace_id, _tab, wire_pane1) = herdr.create_workspace("/tmp", "concurrent-reopen");
+    let (workspace_id, _tab, wire_pane1) = herdr.create_workspace("/tmp", "concurrent-reopen");
     let session = HerdrSession::new(herdr.name(), herdr.socket_path());
 
     // 建第二个 pane（right split）。
     let split = session
         .call(
             "pane.split",
-            serde_json::json!({ "pane_id": wire_pane1, "direction": "right" }),
+            serde_json::json!({
+                "workspace_id": workspace_id,
+                "target_pane_id": wire_pane1,
+                "direction": "right"
+            }),
         )
         .expect("pane.split 失败");
     let wire_pane2 = split

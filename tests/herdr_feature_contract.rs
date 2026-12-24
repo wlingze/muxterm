@@ -714,6 +714,124 @@ fn herdr_runtime_split_pane_down_updates_vertical_layout() {
         .expect("Herdr task split shutdown 应成功");
 }
 
+/// 服务端全局焦点停在别的 workspace 时，SplitPane 仍必须切到目标 workspace
+/// 的目标 pane。旧 wire 参数用了 `pane_id`（Herdr API 只认 `workspace_id` +
+/// `target_pane_id`），服务端找不到目标就退回全局焦点 pane，导致在 2 号
+/// workspace 按 Cmd-D 却把新 pane 建到另一个 workspace。
+#[test]
+fn herdr_split_pane_targets_its_own_workspace_not_server_focus() {
+    if !herdr_available() {
+        eprintln!("skip: 无 herdr 二进制");
+        return;
+    }
+
+    let herdr = IsolatedHerdr::start("split-workspace-target");
+    let (focused_ws, _focused_tab, focused_pane) =
+        herdr.create_workspace("/tmp", "mux-split-focus-other");
+    let (target_ws, _target_tab, target_pane) = herdr.create_workspace("/tmp", "mux-split-target");
+    let session = Arc::new(HerdrSession::new(herdr.name(), herdr.socket_path()));
+    session
+        .call(
+            "workspace.focus",
+            serde_json::json!({ "workspace_id": &focused_ws }),
+        )
+        .expect("把 Herdr 全局焦点放回另一个 workspace");
+    assert_eq!(
+        session.snapshot().expect("snapshot").focused_workspace_id,
+        Some(focused_ws.clone()),
+        "前置条件：服务端全局焦点在另一个 workspace"
+    );
+
+    let runtime = HerdrRuntime::new(Arc::clone(&session), &target_ws);
+    let mut workspace = Workspace::new(
+        WorkspaceId::new("local", None, herdr.name(), "herdr", &target_ws),
+        "herdr-split-workspace-target".to_string(),
+        Box::new(runtime),
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .expect("tokio");
+    rt.block_on(workspace.connect())
+        .expect("attach 目标 Herdr workspace");
+
+    let target = workspace
+        .state()
+        .active_pane()
+        .expect("目标 workspace 应有 active pane")
+        .id;
+    let outcome = workspace
+        .execute(Task::SplitPane {
+            target: Some(target),
+            dir: SplitDir::Horizontal,
+            command: None,
+            workdir: None,
+        })
+        .expect("SplitPane 入队");
+    match outcome {
+        muxterm::test_support::core::protocol::task::TaskOutcome::Accepted { .. } => {}
+        other => panic!("SplitPane 必须 Accepted，实际 {other:?}"),
+    };
+
+    let tab = workspace.state().tabs()[0].id;
+    let deadline = Instant::now() + HERDR_TIMEOUT;
+    let mut target_layout = None;
+    while Instant::now() < deadline {
+        let _ = workspace.refresh();
+        let local_split = matches!(
+            workspace.state().layout(&tab).map(|layout| &layout.tree),
+            Some(LayoutNode::Split {
+                dir: SplitDir::Horizontal,
+                ..
+            })
+        );
+        let layout = session.pane_layout(&target_pane).ok();
+        if local_split
+            && layout
+                .as_ref()
+                .is_some_and(|layout| layout.panes.len() == 2)
+        {
+            target_layout = layout;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let target_layout = target_layout.unwrap_or_else(|| {
+        panic!(
+            "SplitPane 必须落在目标 workspace 且反映到本地布局; target={:?}; focused={:?}; local={:?}",
+            session.pane_layout(&target_pane).map(|layout| layout.panes),
+            session.pane_layout(&focused_pane).map(|layout| layout.panes),
+            workspace.state().layout(&tab).map(|layout| &layout.tree),
+        )
+    });
+    assert_eq!(
+        target_layout.panes.len(),
+        2,
+        "新 pane 必须落在目标 workspace 的 layout 里"
+    );
+    assert!(
+        target_layout
+            .panes
+            .iter()
+            .all(|pane| pane.pane_id.starts_with(&format!("{target_ws}:"))),
+        "目标 layout 不得混入其他 workspace 的 pane: {:?}",
+        target_layout.panes
+    );
+    let focused_layout = session
+        .pane_layout(&focused_pane)
+        .expect("焦点 workspace tab layout");
+    assert_eq!(
+        focused_layout.panes.len(),
+        1,
+        "服务端焦点 workspace 不应被误切分: {:?}",
+        focused_layout.panes
+    );
+
+    rt.block_on(workspace.shutdown())
+        .expect("Herdr task split shutdown 应成功");
+}
+
 /// 本地 Herdr 单 pane 输入契约：模拟 VTE 每次 commit 一个字符，最后单独
 /// commit Enter。bracketed-paste 开启时，`pane.send_input` 会把 Enter 当作
 /// 粘贴内容；只有 WriteRaw 走 `pane.send_text` 才会真的提交命令。
