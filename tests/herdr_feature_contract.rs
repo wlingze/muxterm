@@ -91,7 +91,17 @@ fn herdr_pane_axis_resize_persists_in_the_server_layout() {
             size: 90,
         })
         .expect("resize task");
-    let after = split(&session);
+    // 写回在后台 worker 执行，不能假设刚入队就已经落到服务端。
+    let deadline = Instant::now() + HERDR_TIMEOUT;
+    let mut after = split(&session);
+    while Instant::now() < deadline {
+        workspace.refresh();
+        after = split(&session);
+        if (after.ratio - 0.756).abs() < 0.02 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(
         (after.ratio - 0.756).abs() < 0.02,
         "分隔条提交必须写进 Herdr 布局：{}",
@@ -113,17 +123,25 @@ fn herdr_pane_axis_resize_persists_in_the_server_layout() {
             .execute(Task::SwitchTab { target: active })
             .expect("switch back");
     }
-    let layout = workspace
-        .state()
-        .layout(&workspace.state().tabs()[0].id)
-        .expect("layout after tab round-trip");
-    let LayoutNode::Split { ratio, dir, .. } = layout.tree else {
-        panic!("tab round-trip must keep the split: {:?}", layout.tree);
-    };
-    assert_eq!(dir, SplitDir::Horizontal);
+    let deadline = Instant::now() + HERDR_TIMEOUT;
+    let mut last_tree = None;
+    let mut kept_ratio = None;
+    while Instant::now() < deadline {
+        workspace.refresh();
+        if let Some(layout) = workspace.state().layout(&workspace.state().tabs()[0].id) {
+            last_tree = Some(layout.tree.clone());
+            if let LayoutNode::Split { ratio, dir, .. } = &layout.tree {
+                if *dir == SplitDir::Horizontal && (*ratio as i32 - 756).abs() <= 20 {
+                    kept_ratio = Some(*ratio);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     assert!(
-        (ratio as i32 - 756).abs() <= 20,
-        "切 tab 回来比例不能回退：{ratio}"
+        kept_ratio.is_some(),
+        "切 tab 回来比例不能回退：{last_tree:?}"
     );
 }
 
